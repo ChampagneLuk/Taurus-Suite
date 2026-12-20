@@ -1,6 +1,6 @@
 # Taurus Suite v3.1 — All-in-One Spicetify Extension + Native Windows WASAPI Audio Engine
 
-A complete, lightweight, 100% English suite for Spotify Desktop built to work both as a **Spicetify Marketplace extension** (Windows / macOS / Linux) and paired with the optional **native Windows x64 in-process WASAPI audio engine (`version.dll`)** for true Auto-Lossless FLAC/WAV replacement and studio-grade real-time DSP.
+A complete, lightweight, 100% suite for Spotify Desktop built to work both as a **Spicetify  extension** (Windows / macOS / Linux) and paired with the optional **native Windows x64 in-process WASAPI audio engine (`version.dll`)** for true Auto-Lossless FLAC/WAV replacement and studio-grade real-time DSP.
 
 ![Taurus Suite v3.1 Preview](assets/preview.png)
 
