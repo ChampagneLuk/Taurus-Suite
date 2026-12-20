@@ -126,10 +126,11 @@ jobs:
           Includes native audio engines (`version.dll` WASAPI on Windows, `taurus-audio-daemon` CoreAudio Process Tap on macOS), Python Lossless/Motion/Scrobble/Tunnel helper, 7-room HRIRs, TaurusGlass theme, and the complete Spicetify v4.0 extension.
           EOF
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$WIN_ZIP" "$MAC_TAR" --clobber
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$WIN_ZIP" "$MAC_TAR" --repo "${GITHUB_REPOSITORY}" --clobber
           else
             gh release create "$TAG" "$WIN_ZIP" "$MAC_TAR" \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "Taurus Suite $TAG" \
               --notes "$NOTES" \
               --latest
