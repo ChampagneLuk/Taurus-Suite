@@ -1,4 +1,4 @@
-# Taurus Suite v4.0 — All-in-One Spicetify Extension & Native Windows WASAPI / macOS CoreAudio Engine
+# Taurus Suite — All-in-One Spicetify Extension & Native Windows WASAPI / macOS CoreAudio Engine
 
 [![1-Line Windows Installer](https://img.shields.io/badge/1--Line_Windows_Installer-PowerShell-1ed760?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/blob/main/web-install.ps1)
 [![1-Line macOS Installer](https://img.shields.io/badge/1--Line_macOS_14.2%2B_Installer-CoreAudio-0ea5e9?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/blob/main/web-install.sh)
