@@ -1,0 +1,1629 @@
+"""
+Taurus PC Suite - Soulseek Lossless Downloader Helper (Pure Python stdlib)
+- Native Soulseek wire protocol client (server.slsknet.org:2242, compatible with Taurus SLSoulseek.m)
+- Windows DPAPI credential encryption (%APPDATA%\\TaurusReverb\\soulseek.json)
+- Loopback-only HTTP API on 127.0.0.1:49733 for taurus-suite.js
+- Auto-exits immediately when parent Spotify.exe terminates (--parent-pid)
+"""
+
+import argparse
+import base64
+import ctypes
+from ctypes import wintypes
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import random
+import re
+import select
+import socket
+import struct
+import sys
+import threading
+import time
+import unicodedata
+import zlib
+
+SLSK_HOST = "server.slsknet.org"
+SLSK_PORT = 2242
+CONTROL_PORT = 49731
+DEFAULT_PORT = 49733
+
+MAX_CANDIDATES = 6
+SEARCH_SECONDS = 14.0
+SEARCH_EXTRA_SECONDS = 10.0
+WAIT_SLOT_FREE = 60.0
+WAIT_QUEUED = 90.0
+STALL_SECONDS = 30.0
+MAX_FILE_BYTES = 500 * 1000 * 1000
+
+
+def get_config_dir() -> str:
+    appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+    path = os.path.join(appdata, "TaurusReverb")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def get_lossless_dir() -> str:
+    path = os.path.join(get_config_dir(), "lossless")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def get_creds_path() -> str:
+    return os.path.join(get_config_dir(), "soulseek.json")
+
+
+# ---- Windows DPAPI credential protection ----
+
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+_crypt32 = ctypes.windll.crypt32
+_kernel32 = ctypes.windll.kernel32
+_crypt32.CryptProtectData.argtypes = [
+    ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB),
+]
+_crypt32.CryptProtectData.restype = wintypes.BOOL
+_crypt32.CryptUnprotectData.argtypes = [
+    ctypes.POINTER(DATA_BLOB), ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB),
+]
+_crypt32.CryptUnprotectData.restype = wintypes.BOOL
+_kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+_kernel32.LocalFree.restype = ctypes.c_void_p
+
+CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+def dpapi_protect(plaintext: bytes) -> bytes:
+    if not plaintext:
+        return b""
+    buf = ctypes.create_string_buffer(plaintext, len(plaintext))
+    in_blob = DATA_BLOB(len(plaintext), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = DATA_BLOB()
+    if not _crypt32.CryptProtectData(
+        ctypes.byref(in_blob), "TaurusSoulseek", None, None, None,
+        CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)
+    ):
+        raise OSError("CryptProtectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        _kernel32.LocalFree(out_blob.pbData)
+
+
+def dpapi_unprotect(ciphertext: bytes) -> bytes:
+    if not ciphertext:
+        return b""
+    buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+    in_blob = DATA_BLOB(len(ciphertext), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = DATA_BLOB()
+    if not _crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None,
+        CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)
+    ):
+        raise OSError("CryptUnprotectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        _kernel32.LocalFree(out_blob.pbData)
+
+
+def load_credentials():
+    path = get_creds_path()
+    if not os.path.isfile(path):
+        return None, None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        user = (data.get("username") or "").strip()
+        b64 = data.get("dpapi_b64") or ""
+        if not user or not b64:
+            return None, None
+        pw = dpapi_unprotect(base64.b64decode(b64)).decode("utf-8")
+        return user, pw
+    except Exception:
+        return None, None
+
+
+def save_credentials(username: str, password: str):
+    enc = dpapi_protect(password.encode("utf-8"))
+    payload = {
+        "username": username.strip(),
+        "dpapi_b64": base64.b64encode(enc).decode("ascii"),
+    }
+    tmp = get_creds_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp, get_creds_path())
+
+
+def clear_credentials():
+    path = get_creds_path()
+    if os.path.exists(path):
+        os.remove(path)
+
+
+# ---- Track matching & scoring (port of Taurus SLSoulseek.m / TrackMatcher) ----
+
+def _fold_diacritics(text: str) -> str:
+    nfd = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in nfd if not unicodedata.combining(ch)).lower()
+
+
+def _alnum(text: str) -> str:
+    return "".join(ch.lower() for ch in text if ch.isalnum())
+
+
+_TITLE_NOISE_PATTERNS = [
+    re.compile(r"\([^)]*\)", re.IGNORECASE),
+    re.compile(r"\[[^\]]*\]", re.IGNORECASE),
+    re.compile(r"\b(feat|ft|featuring)\.?\s.*$", re.IGNORECASE),
+    re.compile(
+        r"\s-\s.*\b(remaster|remastered|version|edit|mix|mono|stereo|live|recorded|"
+        r"single|radio|acoustic|demo|bonus|deluxe|explicit|instrumental|from|session|take)\b.*$",
+        re.IGNORECASE,
+    ),
+]
+
+
+def normalize_title(title: str) -> str:
+    folded = _fold_diacritics(title)
+    text = folded
+    for pat in _TITLE_NOISE_PATTERNS:
+        text = pat.sub(" ", text)
+    res = _alnum(text)
+    return res if res else _alnum(folded)
+
+
+def normalize_name(name: str) -> str:
+    text = _fold_diacritics(name).replace("&", " and ").strip()
+    if text.startswith("the ") and len(text) > 4:
+        text = text[4:]
+    return _alnum(text)
+
+
+_ARTIST_SEP = re.compile(
+    r"\s*(,|;|/|&|\+|\bfeat\b\.?|\bft\b\.?|\bfeaturing\b|\bwith\b|\bvs\b\.?|\bx\b|\band\b)\s*",
+    re.IGNORECASE,
+)
+
+
+def artist_keys(credit: str) -> set:
+    keys = set()
+    whole = normalize_name(credit)
+    if whole:
+        keys.add(whole)
+    marked = _ARTIST_SEP.sub("\n", credit or "")
+    for part in marked.split("\n"):
+        k = normalize_name(part)
+        if len(k) >= 2:
+            keys.add(k)
+    return keys
+
+
+_VARIANT_PATTERNS = [
+    ("live", re.compile(r"\blive\b")),
+    ("remix", re.compile(r"\b(re-?mix(es|ed)?|rmx)\b")),
+    ("karaoke", re.compile(r"\bkaraoke\b")),
+    ("instrumental", re.compile(r"\binstrumentals?\b")),
+    ("acapella", re.compile(r"\ba\s?cap+ell+a\b")),
+    ("cover", re.compile(r"\bcovers?\b")),
+    ("tribute", re.compile(r"\btribute\b")),
+    ("nightcore", re.compile(r"\bnightcore\b")),
+    ("sped up", re.compile(r"\bsped\s?up\b")),
+    ("slowed", re.compile(r"\bslowed\b")),
+    ("acoustic", re.compile(r"\bacoustic\b")),
+    ("unplugged", re.compile(r"\bunplugged\b")),
+    ("demo", re.compile(r"\bdemo\b")),
+    ("8bit", re.compile(r"\b8[\s-]?bit\b")),
+    ("extended", re.compile(r"\bextended\b")),
+]
+
+
+def variant_words(text: str) -> set:
+    folded = " " + re.sub(r"[_.]", " ", (text or "").lower()) + " "
+    return {name for name, pat in _VARIANT_PATTERNS if pat.search(folded)}
+
+
+def build_search_query(artist: str, title: str, include_artist: bool = True) -> str:
+    clean = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title or "")
+    clean = re.sub(r"\s-\s.*$", " ", clean)
+    clean = re.sub(r"\b(feat|ft|featuring)\.?\s.*$", " ", clean, flags=re.IGNORECASE)
+    text = f"{artist} {clean}" if (include_artist and artist) else clean
+    words = []
+    for w in text.split():
+        if "'" in w or "\u2019" in w:
+            continue
+        trimmed = "".join(ch for ch in w if ch.isalnum())
+        if trimmed:
+            words.append(trimmed)
+    return " ".join(words)
+
+
+def safe_filename(artist: str, title: str, ext: str = "flac") -> str:
+    raw = f"{artist} - {title}" if artist else title
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "-", raw).strip(" .")
+    if not cleaned:
+        cleaned = "Track"
+    if len(cleaned) > 150:
+        cleaned = cleaned[:150].rstrip(" .")
+    return f"{cleaned}.{ext}"
+
+
+class SLResult:
+    __slots__ = (
+        "username", "path", "raw_path", "title", "ext", "file_size",
+        "bitrate", "duration", "sample_rate", "bit_depth",
+        "slot_free", "speed", "queue_len", "score",
+    )
+
+    def __init__(self):
+        self.username = ""
+        self.path = ""
+        self.raw_path = b""
+        self.title = ""
+        self.ext = ""
+        self.file_size = 0
+        self.bitrate = 0
+        self.duration = 0.0
+        self.sample_rate = 0
+        self.bit_depth = 0
+        self.slot_free = False
+        self.speed = 0
+        self.queue_len = 0
+        self.score = -10**9
+
+
+def score_candidate(res: SLResult, artists: set, wanted_title: str,
+                    wanted_variants: set, wanted_duration: float):
+    if res.ext not in ("flac", "wav"):
+        return None
+    if 0 < res.file_size <= 400_000:
+        return None
+    if not wanted_title:
+        return None
+    file_title = normalize_title(res.title)
+    if wanted_title not in file_title:
+        return None
+
+    score = 0
+    residual = file_title
+    for artist in sorted(artists):
+        if len(artist) < 2:
+            continue
+        if artist in residual:
+            residual = residual.replace(artist, "", 1)
+            break
+    residual = residual.lstrip("0123456789")
+    if residual == wanted_title:
+        score += 20
+    elif residual.startswith(wanted_title) or residual.endswith(wanted_title):
+        score += 8
+        if len(residual) - len(wanted_title) > 14:
+            score -= 10
+    elif len(wanted_title) < 8:
+        return None
+
+    haystack = f"{res.path} {res.title}"
+    norm_hay = normalize_name(haystack)
+    if any(len(a) >= 2 and a in norm_hay for a in artists):
+        score += 10
+    else:
+        score -= 15
+
+    vwords = variant_words(haystack)
+    for v in vwords:
+        if v not in wanted_variants:
+            return None
+    if wanted_variants and not (vwords & wanted_variants):
+        score -= 10
+
+    if wanted_duration > 0:
+        if res.duration > 0:
+            diff = abs(res.duration - wanted_duration)
+            if diff <= 2:
+                score += 15
+            elif diff <= 5:
+                score += 10
+            elif diff <= 10:
+                score += 3
+            elif diff <= 20:
+                score -= 10
+            else:
+                return None
+        else:
+            score -= 3
+
+    if res.sample_rate > 192000:
+        return None
+    score += 32 if res.ext == "flac" else 24
+    if res.sample_rate > 96000:
+        score -= 8
+    if res.slot_free:
+        score += 12
+    score -= min(res.queue_len, 400) // 20
+    if res.speed > 1_000_000:
+        score += 4
+    return score
+
+
+def rank_candidates(offered, title: str, artist: str, duration: float):
+    wanted_title = normalize_title(title)
+    artists = artist_keys(artist)
+    wanted_variants = variant_words(title)
+    scored = []
+    for res in offered:
+        s = score_candidate(res, artists, wanted_title, wanted_variants, duration)
+        if s is None:
+            continue
+        res.score = s
+        scored.append(res)
+    scored.sort(key=lambda r: r.score, reverse=True)
+    best = []
+    seen_users = set()
+    for res in scored:
+        if res.username in seen_users:
+            continue
+        seen_users.add(res.username)
+        best.append(res)
+        if len(best) >= MAX_CANDIDATES:
+            break
+    return best
+
+
+# ---- FLAC ID3v2 header stripper ----
+
+def find_flac_offset(path: str) -> int:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(10)
+            if len(head) >= 4 and head[:4] == b"fLaC":
+                return 0
+            if len(head) == 10 and head[:3] == b"ID3":
+                tag = ((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F)
+                tag += 10 + (10 if (head[5] & 0x10) else 0)
+                f.seek(tag)
+                if f.read(4) == b"fLaC":
+                    return tag
+    except OSError:
+        return -1
+    return -1
+
+
+def strip_file_head(path: str, offset: int) -> bool:
+    if offset <= 0:
+        return True
+    tmp = path + ".cut"
+    try:
+        with open(path, "rb") as fin, open(tmp, "wb") as fout:
+            fin.seek(offset)
+            while True:
+                chunk = fin.read(65536)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def is_valid_wav(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            h = f.read(12)
+            return len(h) == 12 and h[:4] == b"RIFF" and h[8:12] == b"WAVE"
+    except OSError:
+        return False
+
+
+# ---- Soulseek wire protocol helpers ----
+
+def sl_put_u8(v: int) -> bytes:
+    return struct.pack("<B", v & 0xFF)
+
+
+def sl_put_u32(v: int) -> bytes:
+    return struct.pack("<I", v & 0xFFFFFFFF)
+
+
+def sl_put_u64(v: int) -> bytes:
+    return struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF)
+
+
+def sl_put_bytes(b: bytes) -> bytes:
+    return sl_put_u32(len(b)) + b
+
+
+def sl_put_str(s: str) -> bytes:
+    return sl_put_bytes(s.encode("utf-8"))
+
+
+def sl_frame(body: bytes) -> bytes:
+    return sl_put_u32(len(body)) + body
+
+
+def sl_msg(code: int, payload: bytes = b"") -> bytes:
+    return sl_frame(sl_put_u32(code) + payload)
+
+
+def sl_addr_str(val: int) -> str:
+    return f"{(val >> 24) & 255}.{(val >> 16) & 255}.{(val >> 8) & 255}.{val & 255}"
+
+
+def sl_decode_text(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="replace")
+
+
+class SLReader:
+    def __init__(self, data: bytes, offset: int = 0):
+        self.data = data
+        self.off = offset
+        self.bad = False
+
+    def u8(self) -> int:
+        if self.bad or self.off + 1 > len(self.data):
+            self.bad = True
+            return 0
+        v = self.data[self.off]
+        self.off += 1
+        return v
+
+    def u32(self) -> int:
+        if self.bad or self.off + 4 > len(self.data):
+            self.bad = True
+            return 0
+        v = struct.unpack_from("<I", self.data, self.off)[0]
+        self.off += 4
+        return v
+
+    def u64(self) -> int:
+        if self.bad or self.off + 8 > len(self.data):
+            self.bad = True
+            return 0
+        v = struct.unpack_from("<Q", self.data, self.off)[0]
+        self.off += 8
+        return v
+
+    def raw_bytes(self) -> bytes:
+        n = self.u32()
+        if self.bad or n > len(self.data) - self.off:
+            self.bad = True
+            return b""
+        b = self.data[self.off:self.off + n]
+        self.off += n
+        return b
+
+    def text(self) -> str:
+        return sl_decode_text(self.raw_bytes())
+
+
+def sl_read_exact(sock: socket.socket, n: int, stop_fn) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < n:
+        if stop_fn():
+            return b""
+        try:
+            r, _, _ = select.select([sock], [], [], 0.25)
+            if not r:
+                continue
+            part = sock.recv(n - len(chunks))
+            if not part:
+                return b""
+            chunks.extend(part)
+        except OSError:
+            return b""
+    return bytes(chunks)
+
+
+def sl_read_frame(sock: socket.socket, stop_fn) -> bytes:
+    hdr = sl_read_exact(sock, 4, stop_fn)
+    if len(hdr) != 4:
+        return b""
+    length = struct.unpack("<I", hdr)[0]
+    if length == 0 or length > 16 * 1024 * 1024:
+        return b""
+    return sl_read_exact(sock, length, stop_fn)
+
+
+class PendingTransfer:
+    def __init__(self, user, filename, raw_name, dest, size, deadline):
+        self.user = user
+        self.filename = filename
+        self.raw_name = raw_name
+        self.dest = dest
+        self.size = size
+        self.token = 0
+        self.state = 0  # 0 queued, 1 ready, 2 done, 3 failed
+        self.transferring = False
+        self.reason = ""
+        self.deadline = deadline
+
+
+class SoulseekSession:
+    def __init__(self, progress_cb=None, cancel_ev: threading.Event = None):
+        self.sock = None
+        self.me = ""
+        self.closed = False
+        self.lost = False
+        self.cancel_ev = cancel_ev or threading.Event()
+        self.progress_cb = progress_cb
+        self._send_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._results = []
+        self._search_token = 0
+        self._searching = False
+        self._addresses = {}
+        self._waiters = {}
+        self._pending = {}
+        self._peer_slots = threading.Semaphore(32)
+
+    def stopped(self) -> bool:
+        return self.closed or self.cancel_ev.is_set()
+
+    def close(self):
+        self.closed = True
+        s = self.sock
+        self.sock = None
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def _send_server(self, frame: bytes) -> bool:
+        with self._send_lock:
+            if not self.sock:
+                return False
+            try:
+                self.sock.sendall(frame)
+                return True
+            except OSError:
+                return False
+
+    def login(self, username: str, password: str) -> str:
+        self.me = username
+        try:
+            self.sock = socket.create_connection((SLSK_HOST, SLSK_PORT), timeout=12.0)
+            self.sock.settimeout(None)
+        except OSError:
+            return "No se pudo conectar con server.slsknet.org:2242."
+
+        md5_hex = hashlib.md5((username + password).encode("utf-8")).hexdigest()
+        payload = (
+            sl_put_str(username)
+            + sl_put_str(password)
+            + sl_put_u32(160)
+            + sl_put_str(md5_hex)
+            + sl_put_u32(1)
+        )
+        if not self._send_server(sl_msg(1, payload)):
+            return "No se pudo enviar el login a Soulseek."
+
+        deadline = time.monotonic() + 20.0
+        answer = sl_read_frame(self.sock, lambda: self.stopped() or time.monotonic() > deadline)
+        if not answer:
+            return "Soulseek no respondió al login."
+        r = SLReader(answer)
+        if r.u32() != 1:
+            return "Respuesta inesperada del servidor Soulseek."
+        if r.u8() == 0:
+            reason = r.text()
+            if reason == "INVALIDPASS":
+                return "Contraseña de Soulseek incorrecta."
+            if reason == "INVALIDUSERNAME":
+                return "Nombre de usuario de Soulseek inválido."
+            return f"Soulseek rechazó el login ({reason})."
+
+        self._send_server(sl_msg(28, sl_put_u32(2)))  # SetStatus online
+        self._send_server(sl_msg(35, sl_put_u32(0) + sl_put_u32(0)))  # SharedFoldersFiles
+        t = threading.Thread(target=self._server_loop, daemon=True)
+        t.start()
+        return ""
+
+    def _server_loop(self):
+        while not self.closed and self.sock:
+            body = sl_read_frame(self.sock, lambda: self.closed)
+            if not body:
+                break
+            r = SLReader(body)
+            code = r.u32()
+            if code == 3:  # GetPeerAddress
+                user = r.text()
+                ip_val = r.u32()
+                port = r.u32()
+                if r.bad or not user:
+                    continue
+                with self._lock:
+                    self._addresses[user] = (sl_addr_str(ip_val), port)
+                    ev = self._waiters.get(user)
+                if ev:
+                    ev.set()
+            elif code == 18:  # ConnectToPeer
+                user = r.text()
+                ptype = r.text()
+                ip_val = r.u32()
+                port = r.u32()
+                token = r.u32()
+                if r.bad or not user or not ptype:
+                    continue
+                self._spawn_peer_connect(user, ptype, sl_addr_str(ip_val), port, token)
+            elif code == 41:  # Relogged elsewhere
+                self.lost = True
+                break
+        if not self.closed:
+            self.lost = True
+
+    def _spawn_peer_connect(self, user: str, ptype: str, ip: str, port: int, token: int):
+        is_file = (ptype == "F")
+        if not is_file and ptype != "P":
+            return
+        if not is_file and not self._peer_slots.acquire(blocking=False):
+            return
+
+        def worker():
+            try:
+                if self.stopped() or not port or ip == "0.0.0.0":
+                    return
+                try:
+                    ps = socket.create_connection((ip, port), timeout=8.0)
+                    ps.settimeout(None)
+                except OSError:
+                    return
+                try:
+                    pierce = sl_frame(sl_put_u8(0) + sl_put_u32(token))
+                    ps.sendall(pierce)
+                    if is_file:
+                        self._handle_file_conn(ps, user)
+                    else:
+                        self._peer_loop(ps, user, search_only=True)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        ps.close()
+                    except OSError:
+                        pass
+            finally:
+                if not is_file:
+                    self._peer_slots.release()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pending_for(self, user: str):
+        with self._lock:
+            return self._pending.get(user)
+
+    def _finish_pending(self, user: str, state: int, reason: str = ""):
+        with self._lock:
+            p = self._pending.get(user)
+            if p and p.state < 2:
+                p.state = state
+                p.reason = reason
+
+    def _peer_loop(self, sock: socket.socket, user: str, search_only: bool):
+        limit = time.monotonic() + 12.0
+
+        def stop_fn():
+            if self.stopped():
+                return True
+            p = self._pending_for(user)
+            if p:
+                if p.state >= 2:
+                    return True
+                if not p.transferring and time.monotonic() > p.deadline:
+                    return True
+                return False
+            return search_only and time.monotonic() > limit
+
+        while not stop_fn():
+            body = sl_read_frame(sock, stop_fn)
+            if not body:
+                return
+            r = SLReader(body)
+            code = r.u32()
+            if code == 9:  # FileSearchResponse
+                self._parse_search_response(body[4:])
+                if not self._pending_for(user):
+                    return
+            elif code == 40:  # TransferRequest
+                direction = r.u32()
+                token = r.u32()
+                filename = r.text()
+                size = r.u64() if direction == 1 else 0
+                if not r.bad:
+                    self._handle_transfer_request(sock, user, direction, token, filename, size)
+            elif code == 44:  # PlaceInQueueResponse
+                r.text()
+                place = r.u32()
+                if not r.bad and self.progress_cb:
+                    self.progress_cb("queued", 0.0, f"En cola con {user} (#{place})", 0, 0)
+            elif code == 46:  # UploadFailed
+                self._finish_pending(user, 3, "El peer no pudo enviar el archivo.")
+            elif code == 50:  # UploadDenied
+                r.text()
+                reason = r.text()
+                self._finish_pending(user, 3, f"Rechazado por peer: {reason}" if reason else "Rechazado por peer.")
+
+    def _handle_transfer_request(self, sock, user, direction, token, filename, size):
+        with self._lock:
+            p = self._pending.get(user)
+            match = bool(p and direction == 1 and p.state == 0 and p.filename == filename)
+            if match:
+                p.token = token
+                p.size = size
+                p.state = 1
+                p.deadline = time.monotonic() + 60.0
+        ans = sl_put_u32(token) + sl_put_u8(1 if match else 0)
+        if not match:
+            ans += sl_put_str("Cancelled")
+        try:
+            sock.sendall(sl_msg(41, ans))
+        except OSError:
+            pass
+
+    def _parse_search_response(self, packed: bytes):
+        try:
+            decomp = zlib.decompressobj()
+            data = decomp.decompress(packed, 8 * 1024 * 1024)
+        except zlib.error:
+            return
+        r = SLReader(data)
+        name = r.text()
+        token = r.u32()
+        count = r.u32()
+        if r.bad or not name or count > 5000:
+            return
+        with self._lock:
+            wanted = self._searching and token == self._search_token
+        if not wanted:
+            return
+
+        files = []
+        for _ in range(count):
+            r.u8()
+            raw = r.raw_bytes()
+            fsize = r.u64()
+            r.text()  # ext field (unreliable)
+            nattr = r.u32()
+            if r.bad or nattr > 32:
+                return
+            res = SLResult()
+            for _ in range(nattr):
+                atype = r.u32()
+                aval = r.u32()
+                if atype == 0:
+                    res.bitrate = aval
+                elif atype == 1:
+                    res.duration = float(aval)
+                elif atype == 4:
+                    res.sample_rate = aval
+                elif atype == 5:
+                    res.bit_depth = aval
+            if r.bad:
+                return
+            path = sl_decode_text(raw)
+            slashed = path.replace("\\", "/")
+            base = slashed.rsplit("/", 1)[-1]
+            ext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
+            if ext not in ("flac", "wav"):
+                continue
+            res.username = name
+            res.path = path
+            res.raw_path = raw
+            res.ext = ext
+            res.file_size = fsize
+            res.title = base.rsplit(".", 1)[0] if "." in base else base
+            files.append(res)
+
+        slot_free = bool(r.u8())
+        speed = r.u32()
+        qlen = r.u32()
+        tail_ok = not r.bad
+        for f in files:
+            f.slot_free = tail_ok and slot_free
+            f.speed = speed
+            f.queue_len = qlen
+        if files:
+            with self._lock:
+                if self._searching:
+                    self._results.extend(files)
+
+    def search(self, query: str, wait_sec: float = SEARCH_SECONDS, enough: int = 12):
+        token = random.getrandbits(31)
+        with self._lock:
+            self._results.clear()
+            self._search_token = token
+            self._searching = True
+        self._send_server(sl_msg(26, sl_put_u32(token) + sl_put_str(query)))
+        started = time.monotonic()
+        while not self.stopped():
+            time.sleep(0.25)
+            elapsed = time.monotonic() - started
+            with self._lock:
+                have = len(self._results)
+            if elapsed >= wait_sec:
+                break
+            if elapsed >= 6.0 and have >= enough:
+                break
+        with self._lock:
+            self._searching = False
+            return list(self._results)
+
+    def _address_of(self, user: str):
+        ev = threading.Event()
+        with self._lock:
+            self._addresses.pop(user, None)
+            self._waiters[user] = ev
+        self._send_server(sl_msg(3, sl_put_str(user)))
+        ev.wait(timeout=10.0)
+        with self._lock:
+            self._waiters.pop(user, None)
+            return self._addresses.get(user)
+
+    def _handle_file_conn(self, sock: socket.socket, user: str):
+        def stop_fn():
+            p = self._pending_for(user)
+            return self.stopped() or not p or p.state >= 2
+
+        raw_tok = sl_read_exact(sock, 4, stop_fn)
+        if len(raw_tok) != 4:
+            return
+        token = struct.unpack("<I", raw_tok)[0]
+        with self._lock:
+            p = self._pending.get(user)
+            mine = bool(p and p.state == 1 and p.token == token)
+            if mine:
+                p.transferring = True
+        if not mine:
+            return
+
+        try:
+            sock.sendall(sl_put_u64(0))
+        except OSError:
+            self._finish_pending(user, 3, "Se cortó la conexión de transferencia.")
+            return
+
+        expected = p.size
+        if expected == 0 or expected > MAX_FILE_BYTES:
+            self._finish_pending(user, 3, "Tamaño de archivo inválido.")
+            return
+
+        part_path = p.dest + ".part"
+        received = 0
+        last_byte = time.monotonic()
+        last_report = 0.0
+        failure = ""
+        try:
+            with open(part_path, "wb") as fh:
+                while received < expected:
+                    if self.stopped():
+                        failure = "Cancelado."
+                        break
+                    r, _, _ = select.select([sock], [], [], 0.5)
+                    if not r:
+                        if time.monotonic() - last_byte > STALL_SECONDS:
+                            failure = "Transferencia detenida (timeout)."
+                            break
+                        continue
+                    want = min(65536, expected - received)
+                    chunk = sock.recv(want)
+                    if not chunk:
+                        failure = "El peer cerró la transferencia antes de terminar."
+                        break
+                    fh.write(chunk)
+                    received += len(chunk)
+                    last_byte = time.monotonic()
+                    now = time.monotonic()
+                    if self.progress_cb and (received >= expected or now - last_report >= 0.25):
+                        last_report = now
+                        self.progress_cb(
+                            "downloading",
+                            received / float(expected),
+                            f"Descargando de {user} ({received / 1048576:.1f}/{expected / 1048576:.1f} MB)",
+                            received,
+                            expected,
+                        )
+        except OSError:
+            failure = "Error escribiendo el archivo en disco."
+
+        if not failure:
+            if p.dest.lower().endswith(".flac"):
+                off = find_flac_offset(part_path)
+                if off < 0:
+                    failure = "El archivo descargado no es un FLAC válido."
+                elif off > 0 and not strip_file_head(part_path, off):
+                    failure = "No se pudo limpiar la cabecera ID3 del FLAC."
+            elif p.dest.lower().endswith(".wav"):
+                if not is_valid_wav(part_path):
+                    failure = "El archivo descargado no es un WAV válido."
+
+        if not failure:
+            try:
+                os.replace(part_path, p.dest)
+            except OSError:
+                failure = "No se pudo guardar el archivo final."
+
+        if failure:
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            self._finish_pending(user, 3, failure)
+        else:
+            self._finish_pending(user, 2, "")
+
+    def download(self, cand: SLResult, dest_path: str) -> str:
+        if self.lost:
+            return "Tu cuenta de Soulseek inició sesión en otro dispositivo/app."
+        p = PendingTransfer(
+            cand.username, cand.path, cand.raw_path, dest_path, cand.file_size,
+            time.monotonic() + (WAIT_SLOT_FREE if cand.slot_free else WAIT_QUEUED),
+        )
+        with self._lock:
+            self._pending[cand.username] = p
+
+        failure = ""
+        addr = self._address_of(cand.username)
+        if not addr or addr[0] == "0.0.0.0" or not addr[1]:
+            failure = f"{cand.username} está desconectado."
+        else:
+            ip, port = addr
+            try:
+                ps = socket.create_connection((ip, port), timeout=10.0)
+                ps.settimeout(None)
+                try:
+                    init = sl_frame(sl_put_u8(1) + sl_put_str(self.me) + sl_put_str("P") + sl_put_u32(0))
+                    qmsg = sl_msg(43, sl_put_bytes(cand.raw_path))
+                    ps.sendall(init + qmsg)
+                    if self.progress_cb:
+                        self.progress_cb("queued", 0.0, f"Solicitando a {cand.username}...", 0, cand.file_size)
+                    self._peer_loop(ps, cand.username, search_only=False)
+                finally:
+                    try:
+                        ps.close()
+                    except OSError:
+                        pass
+            except OSError:
+                failure = f"No se pudo conectar con {cand.username} (firewall)."
+
+        with self._lock:
+            state = p.state
+            reason = p.reason
+            self._pending.pop(cand.username, None)
+
+        if state == 2:
+            return ""
+        try:
+            os.remove(dest_path + ".part")
+        except OSError:
+            pass
+        if failure:
+            return failure
+        if reason:
+            return reason
+        if self.stopped():
+            return "Cancelado."
+        return "El peer no abrió la transferencia a tiempo."
+
+
+def lossless_disk_mb() -> float:
+    total = 0
+    d = get_lossless_dir()
+    try:
+        for fn in os.listdir(d):
+            p = os.path.join(d, fn)
+            if os.path.isfile(p):
+                total += os.path.getsize(p)
+    except OSError:
+        pass
+    return round(total / 1048576.0, 1)
+
+
+# ---- #43 RGB / Ambilight Bridge (WLED, OpenRGB, Philips Hue) ----
+
+def rgb_to_hue_xy(r: int, g: int, b: int):
+    rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
+    rf = ((rf + 0.055) / 1.055) ** 2.4 if rf > 0.04045 else rf / 12.92
+    gf = ((gf + 0.055) / 1.055) ** 2.4 if gf > 0.04045 else gf / 12.92
+    bf = ((bf + 0.055) / 1.055) ** 2.4 if bf > 0.04045 else bf / 12.92
+    X = rf * 0.664511 + gf * 0.154324 + bf * 0.162028
+    Y = rf * 0.283881 + gf * 0.668433 + bf * 0.047685
+    Z = rf * 0.000088 + gf * 0.072310 + bf * 0.986039
+    s = X + Y + Z
+    if s < 1e-6:
+        return [0.3127, 0.3290]
+    return [round(X / s, 4), round(Y / s, 4)]
+
+
+class RgbBridge:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.cfg = {
+            "enabled": False,
+            "mode": "cover",  # cover | beat
+            "wledIp": "",
+            "openRgbHost": "",
+            "openRgbPort": 6742,
+            "hueIp": "",
+            "hueKey": "",
+        }
+        self._last_sent = 0.0
+
+    def configure(self, patch: dict):
+        with self._lock:
+            for k in ("enabled", "mode", "wledIp", "openRgbHost", "openRgbPort", "hueIp", "hueKey"):
+                if k in patch:
+                    self.cfg[k] = patch[k]
+            return dict(self.cfg)
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self.cfg)
+
+    def push_color(self, r: int, g: int, b: int, bass: float = 1.0):
+        with self._lock:
+            c = dict(self.cfg)
+        if not c.get("enabled"):
+            return
+        now = time.monotonic()
+        if now - self._last_sent < 0.12:
+            return
+        self._last_sent = now
+        scale = max(0.25, min(1.0, 0.35 + 0.65 * float(bass))) if c.get("mode") == "beat" else 1.0
+        rr = max(0, min(255, int(r * scale)))
+        gg = max(0, min(255, int(g * scale)))
+        bb = max(0, min(255, int(b * scale)))
+        threading.Thread(target=self._dispatch, args=(c, rr, gg, bb), daemon=True).start()
+
+    def _dispatch(self, c: dict, r: int, g: int, b: int):
+        wled = str(c.get("wledIp") or "").strip()
+        if wled:
+            try:
+                conn = http.client.HTTPConnection(wled, 80, timeout=1.2)
+                body = json.dumps({"on": True, "bri": 210, "seg": [{"col": [[r, g, b]]}]}).encode("utf-8")
+                conn.request("POST", "/json/state", body, {"Content-Type": "application/json"})
+                conn.getresponse().read()
+                conn.close()
+            except Exception:
+                pass
+        hue_ip = str(c.get("hueIp") or "").strip()
+        hue_key = str(c.get("hueKey") or "").strip()
+        if hue_ip and hue_key:
+            try:
+                conn = http.client.HTTPConnection(hue_ip, 80, timeout=1.2)
+                xy = rgb_to_hue_xy(r, g, b)
+                body = json.dumps({"on": True, "xy": xy, "bri": 200, "transitiontime": 2}).encode("utf-8")
+                conn.request("PUT", f"/api/{hue_key}/groups/0/action", body, {"Content-Type": "application/json"})
+                conn.getresponse().read()
+                conn.close()
+            except Exception:
+                pass
+        orgb = str(c.get("openRgbHost") or "").strip()
+        if orgb:
+            try:
+                port = int(c.get("openRgbPort") or 6742)
+                with socket.create_connection((orgb, port), timeout=1.0) as s:
+                    # OpenRGB SDK: SetClientName (id=50) + UpdateSingleLED/UpdateLEDs broadcast on device 0
+                    name = b"TaurusSuite\x00"
+                    s.sendall(b"ORGB" + struct.pack("<III", 0, 50, len(name)) + name)
+                    # Packet 1050 (UpdateLEDs) for device 0 with 64 LEDs packed as RGBX
+                    led_count = 64
+                    data = struct.pack("<IH", 4 + 2 + led_count * 4, led_count) + bytes([r, g, b, 0]) * led_count
+                    s.sendall(b"ORGB" + struct.pack("<III", 0, 1050, len(data)) + data)
+            except Exception:
+                pass
+
+
+RGB_BRIDGE = RgbBridge()
+
+
+# ---- Download Manager (+ #16 Batch Playlist Queue) & Loopback HTTP API ----
+
+class DownloadManager:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._thread = None
+        self._queue_thread = None
+        self._queue_paused = False
+        self._queue_items = []
+        self._queue_total = 0
+        self._queue_done = 0
+        self._queue_failed = 0
+        self._queue_max_gb = 10.0
+        self.job = {
+            "state": "idle",  # idle | searching | queued | downloading | done | error | cancelled
+            "track": "",
+            "file": "",
+            "progress": 0.0,
+            "detail": "",
+            "error": "",
+            "bytesDone": 0,
+            "bytesTotal": 0,
+        }
+
+    def snapshot(self):
+        user, _ = load_credentials()
+        with self._lock:
+            return {
+                "configured": bool(user),
+                "username": user or "",
+                "job": dict(self.job),
+                "queue": {
+                    "paused": self._queue_paused,
+                    "remaining": len(self._queue_items),
+                    "total": self._queue_total,
+                    "completed": self._queue_done,
+                    "failed": self._queue_failed,
+                    "maxGb": self._queue_max_gb,
+                    "diskUsedMb": lossless_disk_mb(),
+                    "next": [f"{x.get('artist','')} - {x.get('title','')}" for x in self._queue_items[:5]],
+                },
+                "rgb": RGB_BRIDGE.snapshot(),
+            }
+
+    def _set_job(self, **kw):
+        with self._lock:
+            self.job.update(kw)
+
+    def cancel(self):
+        self._cancel.set()
+        with self._lock:
+            if self.job["state"] in ("searching", "queued", "downloading"):
+                self.job["state"] = "cancelled"
+                self.job["detail"] = "Cancelado por el usuario"
+
+    def pause_queue(self):
+        with self._lock:
+            self._queue_paused = True
+
+    def resume_queue(self):
+        with self._lock:
+            self._queue_paused = False
+
+    def clear_queue(self):
+        with self._lock:
+            self._queue_items.clear()
+            self._queue_total = 0
+            self._queue_done = 0
+            self._queue_failed = 0
+            self._queue_paused = False
+        self.cancel()
+
+    def enqueue_tracks(self, tracks: list, max_gb: float = 10.0):
+        user, pw = load_credentials()
+        if not user or not pw:
+            return False, "Configura tu cuenta de Soulseek primero."
+        added = 0
+        with self._lock:
+            self._queue_max_gb = max(0.5, min(500.0, float(max_gb)))
+            self._queue_paused = False
+            for tr in tracks[:250]:
+                t = str(tr.get("title") or "").strip()
+                a = str(tr.get("artist") or "").strip()
+                d = float(tr.get("durationSec") or 0.0)
+                if not t:
+                    continue
+                fn = safe_filename(a, t, "flac")
+                if os.path.isfile(os.path.join(get_lossless_dir(), fn)):
+                    continue
+                self._queue_items.append({"title": t, "artist": a, "durationSec": d})
+                added += 1
+            self._queue_total += added
+            need_start = (self._queue_thread is None or not self._queue_thread.is_alive())
+        if need_start and added > 0:
+            self._queue_thread = threading.Thread(target=self._run_queue_worker, daemon=True)
+            self._queue_thread.start()
+        return True, f"{added} pistas añadidas a la cola Soulseek"
+
+    def _download_one_with_session(self, sess: SoulseekSession, title: str, artist: str,
+                                   duration_sec: float, hint_sec: float, auto_attach: bool) -> bool:
+        track_label = f"{artist} - {title}" if artist else title
+        self._set_job(
+            state="searching", track=track_label, file="", progress=0.0,
+            detail="Buscando en Soulseek...", error="", bytesDone=0, bytesTotal=0,
+        )
+        q1 = build_search_query(artist, title, include_artist=True)
+        self._set_job(state="searching", detail=f"Buscando FLAC: {q1}")
+        offered = sess.search(q1, SEARCH_SECONDS, 12)
+        cands = rank_candidates(offered, title, artist, duration_sec)
+        if not cands and artist and not self._cancel.is_set():
+            q2 = build_search_query(artist, title, include_artist=False)
+            if q2 and q2 != q1:
+                self._set_job(state="searching", detail=f"Ampliando búsqueda: {q2}")
+                offered2 = sess.search(q2, SEARCH_EXTRA_SECONDS, 8)
+                cands = rank_candidates(offered2, title, artist, duration_sec)
+
+        if self._cancel.is_set():
+            self._set_job(state="cancelled", detail="Cancelado")
+            return False
+        if not cands:
+            self._set_job(state="error", error="No se encontró ningún FLAC coincidente en Soulseek.", detail="")
+            return False
+
+        last_err = ""
+        for idx, cand in enumerate(cands):
+            if self._cancel.is_set():
+                self._set_job(state="cancelled", detail="Cancelado")
+                return False
+            fname = safe_filename(artist, title, cand.ext)
+            dest = os.path.join(get_lossless_dir(), fname)
+            rate_lbl = f"{cand.bit_depth}b/{cand.sample_rate // 1000}kHz" if cand.sample_rate else cand.ext.upper()
+            self._set_job(
+                state="queued", progress=0.0,
+                detail=f"Peer {idx + 1}/{len(cands)}: {cand.username} ({rate_lbl})",
+                bytesDone=0, bytesTotal=cand.file_size,
+            )
+            err = sess.download(cand, dest)
+            if not err:
+                self._set_job(
+                    state="done", file=fname, progress=1.0,
+                    detail=f"FLAC listo ({rate_lbl})", error="",
+                    bytesDone=cand.file_size, bytesTotal=cand.file_size,
+                )
+                if auto_attach:
+                    notify_engine_attach(fname, hint_sec)
+                return True
+            last_err = err
+            if sess.lost:
+                break
+
+        if not self._cancel.is_set():
+            self._set_job(state="error", error=last_err or "Ningún peer completó la transferencia.", detail="")
+        return False
+
+    def _run_queue_worker(self):
+        user, pw = load_credentials()
+        if not user or not pw:
+            return
+        self._cancel = threading.Event()
+        sess = SoulseekSession(
+            progress_cb=lambda st, frac, det, done, tot: self._set_job(
+                state=st, progress=round(frac, 4), detail=det, bytesDone=done, bytesTotal=tot
+            ),
+            cancel_ev=self._cancel,
+        )
+        try:
+            err = sess.login(user, pw)
+            if err:
+                self._set_job(state="error", error=err, detail="")
+                return
+            while True:
+                with self._lock:
+                    if not self._queue_items:
+                        break
+                    paused = self._queue_paused
+                    max_mb = self._queue_max_gb * 1024.0
+                if paused:
+                    time.sleep(0.5)
+                    continue
+                if lossless_disk_mb() >= max_mb:
+                    self._set_job(state="error", error=f"Límite de disco alcanzado ({max_mb/1024:.1f} GB). Cola pausada.")
+                    with self._lock:
+                        self._queue_paused = True
+                    continue
+                with self._lock:
+                    if not self._queue_items:
+                        break
+                    item = self._queue_items.pop(0)
+                self._cancel.clear()
+                ok = self._download_one_with_session(
+                    sess, item["title"], item["artist"], item["durationSec"], -1.0, False
+                )
+                with self._lock:
+                    if ok:
+                        self._queue_done += 1
+                    else:
+                        self._queue_failed += 1
+                if sess.lost:
+                    break
+        finally:
+            sess.close()
+
+    def start_download(self, title: str, artist: str, duration_sec: float, hint_sec: float, auto_attach: bool):
+        user, pw = load_credentials()
+        if not user or not pw:
+            self._set_job(state="error", error="Configura tu cuenta gratuita de Soulseek primero.", detail="")
+            return False, "No hay cuenta de Soulseek configurada."
+
+        self.cancel()
+        prev = self._thread
+        if prev and prev.is_alive():
+            prev.join(timeout=1.0)
+
+        self._cancel = threading.Event()
+        track_label = f"{artist} - {title}" if artist else title
+        self._set_job(
+            state="searching", track=track_label, file="", progress=0.0,
+            detail="Conectando a Soulseek...", error="", bytesDone=0, bytesTotal=0,
+        )
+
+        def run():
+            sess = SoulseekSession(
+                progress_cb=lambda st, frac, det, done, tot: self._set_job(
+                    state=st, progress=round(frac, 4), detail=det, bytesDone=done, bytesTotal=tot
+                ),
+                cancel_ev=self._cancel,
+            )
+            try:
+                err = sess.login(user, pw)
+                if err:
+                    self._set_job(state="error", error=err, detail="")
+                    return
+                self._download_one_with_session(sess, title, artist, duration_sec, hint_sec, auto_attach)
+            finally:
+                sess.close()
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        return True, ""
+
+
+def notify_engine_attach(filename: str, hint_sec: float):
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", CONTROL_PORT, timeout=3.0)
+        body = json.dumps({"file": filename, "hintSec": hint_sec}).encode("utf-8")
+        conn.request("POST", "/api/lossless/attach", body, {"Content-Type": "application/json"})
+        conn.getresponse().read()
+        conn.close()
+    except Exception:
+        pass
+
+
+MANAGER = DownloadManager()
+
+
+class SlskHttpHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        return  # Keep helper silent
+
+    def _send_json(self, status: int, obj: dict):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        cl = int(self.headers.get("Content-Length") or "0")
+        if cl <= 0 or cl > 131072:
+            return {}
+        raw = self.rfile.read(cl)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {}
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path in ("/slsk/status", "/"):
+            self._send_json(200, MANAGER.snapshot())
+        else:
+            self._send_json(404, {"error": "not_found"})
+
+    def do_POST(self):
+        data = self._read_json()
+        if self.path == "/slsk/account":
+            user = str(data.get("username") or "").strip()
+            pw = str(data.get("password") or "")
+            if not user or not pw:
+                self._send_json(400, {"ok": False, "error": "Usuario y contraseña requeridos."})
+                return
+            if not data.get("skipVerify"):
+                sess = SoulseekSession()
+                try:
+                    err = sess.login(user, pw)
+                finally:
+                    sess.close()
+                if err:
+                    self._send_json(401, {"ok": False, "error": err})
+                    return
+            try:
+                save_credentials(user, pw)
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": f"Error DPAPI: {e}"})
+                return
+            snap = MANAGER.snapshot()
+            snap["ok"] = True
+            self._send_json(200, snap)
+        elif self.path == "/slsk/logout":
+            MANAGER.cancel()
+            clear_credentials()
+            snap = MANAGER.snapshot()
+            snap["ok"] = True
+            self._send_json(200, snap)
+        elif self.path == "/slsk/download":
+            title = str(data.get("title") or "").strip()
+            artist = str(data.get("artist") or "").strip()
+            dur = float(data.get("durationSec") or 0.0)
+            hint = float(data.get("hintSec") if data.get("hintSec") is not None else -1.0)
+            auto_attach = bool(data.get("autoAttach", True))
+            if not title:
+                self._send_json(400, {"ok": False, "error": "Falta el título de la canción."})
+                return
+            ok, err = MANAGER.start_download(title, artist, dur, hint, auto_attach)
+            snap = MANAGER.snapshot()
+            snap["ok"] = ok
+            if err:
+                snap["error"] = err
+            self._send_json(200 if ok else 400, snap)
+        elif self.path == "/slsk/cancel":
+            MANAGER.cancel()
+            snap = MANAGER.snapshot()
+            snap["ok"] = True
+            self._send_json(200, snap)
+        elif self.path == "/slsk/queue":
+            tracks = data.get("tracks") or []
+            max_gb = float(data.get("maxGb") or 10.0)
+            ok, msg = MANAGER.enqueue_tracks(tracks, max_gb)
+            snap = MANAGER.snapshot()
+            snap["ok"] = ok
+            snap["message"] = msg
+            self._send_json(200 if ok else 400, snap)
+        elif self.path == "/slsk/queue/pause":
+            MANAGER.pause_queue()
+            self._send_json(200, MANAGER.snapshot())
+        elif self.path == "/slsk/queue/resume":
+            MANAGER.resume_queue()
+            self._send_json(200, MANAGER.snapshot())
+        elif self.path == "/slsk/queue/clear":
+            MANAGER.clear_queue()
+            self._send_json(200, MANAGER.snapshot())
+        elif self.path == "/rgb/config":
+            cfg = RGB_BRIDGE.configure(data)
+            self._send_json(200, {"ok": True, "rgb": cfg})
+        elif self.path == "/rgb/color":
+            RGB_BRIDGE.push_color(
+                int(data.get("r") or 0),
+                int(data.get("g") or 0),
+                int(data.get("b") or 0),
+                float(data.get("bass") or 1.0),
+            )
+            self._send_json(200, {"ok": True})
+        else:
+            self._send_json(404, {"error": "not_found"})
+
+
+def watch_parent_pid(parent_pid: int, server: ThreadingHTTPServer):
+    if parent_pid <= 0:
+        return
+    SYNCHRONIZE = 0x00100000
+    h = _kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
+    if not h:
+        os._exit(0)
+    try:
+        while True:
+            res = _kernel32.WaitForSingleObject(h, 1000)
+            if res == 0:  # WAIT_OBJECT_0 -> parent exited
+                MANAGER.cancel()
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+                os._exit(0)
+    finally:
+        _kernel32.CloseHandle(h)
+
+
+def run_self_test():
+    # 1. DPAPI roundtrip
+    secret = b"taurus-dpapi-test-!@#123"
+    ct = dpapi_protect(secret)
+    assert ct != secret and dpapi_unprotect(ct) == secret, "DPAPI roundtrip failed"
+
+    # 2. TrackMatcher scoring & variant filtering
+    r_good = SLResult()
+    r_good.username, r_good.ext, r_good.file_size = "peerA", "flac", 32_000_000
+    r_good.path = r"Music\Daft Punk\Discovery\01 One More Time.flac"
+    r_good.title = "01 One More Time"
+    r_good.duration, r_good.sample_rate, r_good.bit_depth = 320.0, 44100, 16
+    r_good.slot_free, r_good.speed, r_good.queue_len = True, 2_000_000, 0
+
+    r_live = SLResult()
+    r_live.username, r_live.ext, r_live.file_size = "peerB", "flac", 35_000_000
+    r_live.path = r"Music\Daft Punk\Alive 2007\01 One More Time (Live).flac"
+    r_live.title = "01 One More Time (Live)"
+    r_live.duration, r_live.sample_rate, r_live.bit_depth = 321.0, 44100, 16
+    r_live.slot_free = True
+
+    cands = rank_candidates([r_live, r_good], "One More Time - 2001 Remaster", "Daft Punk", 320.0)
+    assert len(cands) == 1 and cands[0].username == "peerA", f"Unexpected ranking: {cands}"
+
+    # 3. IP decoding + ID3v2 strip check
+    assert sl_addr_str(0x7F000001) == "127.0.0.1"
+    tmp_flac = os.path.join(get_lossless_dir(), "_test_id3.flac")
+    try:
+        # 10-byte ID3v2 header with syncsafe size = 4 + 4 dummy bytes + "fLaC" + payload
+        with open(tmp_flac, "wb") as f:
+            f.write(b"ID3\x03\x00\x00\x00\x00\x00\x04ABCDfLaC123456")
+        assert find_flac_offset(tmp_flac) == 14
+        assert strip_file_head(tmp_flac, 14)
+        assert find_flac_offset(tmp_flac) == 0
+        with open(tmp_flac, "rb") as f:
+            assert f.read() == b"fLaC123456"
+    finally:
+        if os.path.exists(tmp_flac):
+            os.remove(tmp_flac)
+
+    # 4. RGB XY conversion + disk cap helper check
+    xy = rgb_to_hue_xy(30, 215, 96)
+    assert 0.1 < xy[0] < 0.4 and 0.4 < xy[1] < 0.8, f"Invalid Hue XY: {xy}"
+    assert lossless_disk_mb() >= 0.0
+
+    print("ALL SOULSEEK + RGB HELPER UNIT TESTS PASSED")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--parent-pid", type=int, default=0)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return
+
+    server = None
+    for _ in range(25):
+        try:
+            ThreadingHTTPServer.allow_reuse_address = True
+            server = ThreadingHTTPServer(("127.0.0.1", args.port), SlskHttpHandler)
+            break
+        except OSError:
+            time.sleep(0.2)
+    if server is None:
+        sys.exit(1)
+
+    if args.parent_pid > 0:
+        threading.Thread(target=watch_parent_pid, args=(args.parent_pid, server), daemon=True).start()
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        MANAGER.cancel()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

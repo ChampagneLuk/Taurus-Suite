@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1018"/>
+      <stop offset="55%" stop-color="#13222e"/>
+      <stop offset="100%" stop-color="#090c10"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1ed760"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="420" rx="24" fill="url(#bg)"/>
+  <rect x="44" y="42" width="712" height="336" rx="20" fill="rgba(255,255,255,0.05)" stroke="rgba(255,255,255,0.14)"/>
+  <text x="76" y="114" fill="#ffffff" font-family="Segoe UI, sans-serif" font-size="40" font-weight="800">Taurus Suite v3.0</text>
+  <rect x="448" y="84" width="152" height="32" rx="9" fill="url(#accent)"/>
+  <text x="464" y="105" fill="#04120a" font-family="Segoe UI, sans-serif" font-size="14" font-weight="800">LOSSLESS · DSP</text>
+  <text x="76" y="156" fill="rgba(255,255,255,0.72)" font-family="Segoe UI, sans-serif" font-size="18">50 Tweaks for Spotify Desktop · Spicetify Extension + Native Windows WASAPI Engine</text>
+  <g font-family="Segoe UI, sans-serif" font-size="14" font-weight="600" fill="#e2e8f0">
+    <rect x="76" y="188" width="204" height="42" rx="10" fill="rgba(30,215,96,0.16)" stroke="#1ed760"/>
+    <text x="94" y="214">FLAC Lossless + Soulseek</text>
+    <rect x="296" y="188" width="210" height="42" rx="10" fill="rgba(56,189,248,0.14)" stroke="#38bdf8"/>
+    <text x="314" y="214">Reverb · Karaoke · 432Hz</text>
+    <rect x="522" y="188" width="200" height="42" rx="10" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.18)"/>
+    <text x="540" y="214">15-Band EQ · 7 HRIRs</text>
+    <rect x="76" y="246" width="204" height="42" rx="10" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.18)"/>
+    <text x="94" y="272">LRCLIB Lyrics + Fullscreen</text>
+    <rect x="296" y="246" width="210" height="42" rx="10" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.18)"/>
+    <text x="314" y="272">Local Wrapped + Tags</text>
+    <rect x="522" y="246" width="200" height="42" rx="10" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.18)"/>
+    <text x="540" y="272">HUD · OBS · RPC · LAN</text>
+  </g>
+  <rect x="76" y="318" width="646" height="8" rx="4" fill="rgba(255,255,255,0.12)"/>
+  <rect x="76" y="318" width="440" height="8" rx="4" fill="url(#accent)"/>
+</svg>

@@ -1,0 +1,30 @@
+[
+  {
+    "name": "Taurus Suite v3",
+    "description": "All-in-one Spotify Desktop suite: Lossless FLAC/WAV replacement + Soulseek, full WASAPI DSP (9-preset Reverb, Karaoke, 432Hz Pitch/Slowed, Spatial, BS2B, 15-band EQ/AutoEq, 7-room HRIR, Lo-Fi, Exciter, Multiband, Native Ambient), lightweight LRCLIB Lyrics, Cinematic Fullscreen, Local Wrapped & 10k PlayLog, True Shuffle, AutoMix DJ, A-B Loop, Themes (TaurusGlass/AMOLED), OBS Widget, Discord RPC, Mini-HUD & Web Jam LAN.",
+    "preview": "assets/preview.svg",
+    "main": "dist/taurus-suite.js",
+    "readme": "README.md",
+    "branch": "main",
+    "authors": [
+      {
+        "name": "ChampagneLuk",
+        "url": "https://github.com/ChampagneLuk"
+      }
+    ],
+    "tags": [
+      "audio",
+      "dsp",
+      "lossless",
+      "reverb",
+      "equalizer",
+      "lyrics",
+      "fullscreen",
+      "stats",
+      "ambient",
+      "theme",
+      "obs",
+      "discord"
+    ]
+  }
+]

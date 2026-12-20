@@ -1,0 +1,49 @@
+name: Build & Verify Taurus Suite v3
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Bundle Spicetify extension & verify JS syntax
+        run: python scripts/bundle_ext.py
+      - name: Generate built-in HRIR files
+        run: python scripts/gen_hrir.py
+      - name: Build version.dll & run C++ DSP + Lossless tests
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          ml64 /nologo /c /Fo build\version_proxy.obj src\version_proxy.asm
+          cl /nologo /O2 /MT /guard:cf /c /Fo:build\bs2b.obj vendor\libbs2b\bs2b.c
+          cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /WX- /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /Fo:build\ /Fe:build\version.dll src\dllmain.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp src\lossless_engine.cpp src\system_features.cpp src\wasapi_hook.cpp src\web_jam.cpp src\control_server.cpp build\version_proxy.obj build\bs2b.obj /link /DLL /DEF:src\version.def /GUARD:CF /OPT:REF /OPT:ICF ole32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib psapi.lib
+          cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /Fo:build\ /Fe:build\test_dsp.exe tests\test_dsp.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp build\bs2b.obj
+          build\test_dsp.exe
+          cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /WX- /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /Fo:build\ /Fe:build\test_lossless.exe tests\test_lossless.cpp src\log_util.cpp src\lossless_engine.cpp
+          build\test_lossless.exe
+      - name: Run Soulseek + RGB helper unit tests
+        run: python scripts/soulseek_helper.py --self-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taurus-suite-win64
+          path: |
+            build/version.dll
+            dist/taurus-suite.js
+            scripts/soulseek_helper.py
+            install.ps1
+            uninstall.ps1
+            theme/TaurusGlass/**
