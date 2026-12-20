@@ -20,9 +20,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
+#include <locale>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace taurus {
 
@@ -32,19 +35,129 @@ SRWLOCK g_jamLock = SRWLOCK_INIT;
 std::string g_trackStateJson = "{\"title\":\"Waiting for Spotify\",\"artist\":\"\",\"album\":\"\",\"cover\":\"\",\"isPlaying\":false,\"positionMs\":0,\"durationMs\":0,\"volume\":1,\"lyric\":\"\"}";
 std::deque<std::string> g_cmdQueue;
 
+struct ChatMsg {
+    uint64_t id = 0;
+    uint64_t ts = 0;
+    std::string user;
+    std::string text;
+};
+std::deque<ChatMsg> g_chatLog;
+uint64_t g_chatSeq = 0;
+
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_lanStreamEnabled{false};
-SOCKET g_jamSock = INVALID_SOCKET;
+std::atomic<SOCKET> g_jamSock{INVALID_SOCKET};
 HANDLE g_jamThread = nullptr;
 
-// Lock-free broadcast ring for #46 LAN Audio Streaming (GET /stream.wav)
+// Lock-free broadcast ring for LAN / Tunnel Audio Streaming (GET /stream.wav)
 constexpr uint32_t kStreamRingFrames = 1u << 17; // 131,072 stereo frames (~2.9s)
 constexpr uint32_t kStreamRingMask = kStreamRingFrames - 1;
 int16_t g_streamRing[kStreamRingFrames * 2]{};
 std::atomic<uint64_t> g_streamWrite{0};
 std::atomic<uint32_t> g_streamRate{44100};
 std::atomic<int> g_streamClients{0};
+
+std::string JamJsonEsc(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char ch : s) {
+        if (ch == '"' || ch == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(ch)); }
+        else if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else if (ch >= 32) out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
+bool SendBytesAll(SOCKET s, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, data + sent, static_cast<int>(len - sent), 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Strict flat-object field extraction so untrusted guest JSON is never injected raw into DrainWebJamCommandsJson().
+bool ExtractSimpleStr(const std::string& js, const char* key, std::string& out, size_t maxLen = 256) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t p = js.find(needle);
+    if (p == std::string::npos) return false;
+    p = js.find(':', p + needle.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
+    if (p >= js.size() || js[p] != '"') return false;
+    ++p;
+    std::string res;
+    res.reserve(std::min<size_t>(maxLen, 64));
+    while (p < js.size() && js[p] != '"') {
+        char ch = js[p++];
+        if (ch == '\\' && p < js.size()) {
+            char esc = js[p++];
+            if (esc == 'n') ch = '\n';
+            else if (esc == 'r') ch = '\r';
+            else if (esc == 't') ch = '\t';
+            else ch = esc;
+        }
+        if (res.size() < maxLen) res.push_back(ch);
+    }
+    if (p >= js.size() || js[p] != '"') return false;
+    out = res;
+    return true;
+}
+
+bool ExtractSimpleNum(const std::string& js, const char* key, double& out) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t p = js.find(needle);
+    if (p == std::string::npos) return false;
+    p = js.find(':', p + needle.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
+    if (p >= js.size()) return false;
+    char* end = nullptr;
+    double v = std::strtod(js.c_str() + p, &end);
+    if (end == js.c_str() + p || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+// Re-serialize guest commands strictly from an allowlist to prevent JSON array injection.
+std::string SanitizeGuestCommandJson(const std::string& body) {
+    std::string action;
+    if (!ExtractSimpleStr(body, "action", action, 32)) return "";
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    if (action == "prev" || action == "next" || action == "toggle" || action == "play" || action == "pause") {
+        os << "{\"action\":\"" << action << "\"}";
+        return os.str();
+    }
+    if (action == "seek") {
+        double ms = 0.0;
+        if (!ExtractSimpleNum(body, "positionMs", ms)) return "";
+        long long pos = static_cast<long long>(std::max(0.0, std::min(36000000.0, ms)));
+        os << "{\"action\":\"seek\",\"positionMs\":" << pos << "}";
+        return os.str();
+    }
+    if (action == "volume") {
+        double vol = 1.0;
+        if (!ExtractSimpleNum(body, "volume", vol)) return "";
+        vol = std::max(0.0, std::min(1.0, vol));
+        os << "{\"action\":\"volume\",\"volume\":" << vol << "}";
+        return os.str();
+    }
+    if (action == "queue") {
+        std::string uri;
+        if (!ExtractSimpleStr(body, "uri", uri, 256) || uri.empty()) return "";
+        os << "{\"action\":\"queue\",\"uri\":\"" << JamJsonEsc(uri) << "\"}";
+        return os.str();
+    }
+    return "";
+}
 
 DWORD WINAPI LanStreamClientProc(LPVOID param) {
     SOCKET c = reinterpret_cast<SOCKET>(param);
@@ -74,8 +187,9 @@ DWORD WINAPI LanStreamClientProc(LPVOID param) {
     std::memcpy(wav + 34, &bits, 2);  std::memcpy(wav + 36, "data", 4);
     std::memcpy(wav + 40, &infData, 4);
 
-    bool ok = (send(c, hdr.data(), static_cast<int>(hdr.size()), 0) > 0)
-           && (send(c, reinterpret_cast<const char*>(wav), 44, 0) == 44);
+    // Loop send so partial writes on WAN/tunnel sockets never corrupt the 44-byte WAV header.
+    bool ok = SendBytesAll(c, hdr.data(), hdr.size())
+           && SendBytesAll(c, reinterpret_cast<const char*>(wav), sizeof(wav));
 
     uint64_t rd = g_streamWrite.load(std::memory_order_acquire);
     int16_t chunk[2048 * 2];
@@ -91,64 +205,67 @@ DWORD WINAPI LanStreamClientProc(LPVOID param) {
             chunk[2 * i + 1] = g_streamRing[2 * idx + 1];
         }
         rd += take;
-        int bytes = static_cast<int>(take * 4);
-        const char* p = reinterpret_cast<const char*>(chunk);
-        while (bytes > 0) {
-            int n = send(c, p, bytes, 0);
-            if (n <= 0) { ok = false; break; }
-            p += n; bytes -= n;
-        }
+        ok = SendBytesAll(c, reinterpret_cast<const char*>(chunk), static_cast<size_t>(take) * 4);
     }
     closesocket(c);
     g_streamClients.fetch_sub(1, std::memory_order_release);
     return 0;
 }
 
-// Sleek embedded dark Liquid Glass mobile Web Jam page
+// Sleek embedded dark Liquid Glass mobile Web Jam + H2 Live Chat page
 const char* kWebJamHtml = R"HTML(<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
-<title>Taurus Web Jam</title>
+<title>Taurus Listen Together</title>
 <style>
   :root{--accent:#1ed760;--bg:#0b0c10;}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
   body{margin:0;min-height:100vh;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-    background:var(--bg);display:flex;align-items:center;justify-content:center;padding:18px;overflow-x:hidden;}
+    background:var(--bg);display:flex;align-items:center;justify-content:center;padding:16px;overflow-x:hidden;}
   .bg{position:fixed;inset:-40px;background-size:cover;background-position:center;filter:blur(48px) saturate(180%) brightness(0.42);z-index:-1;transition:background-image .5s ease;}
-  .card{width:100%;max-width:410px;padding:22px;border-radius:26px;background:rgba(24,26,32,0.62);
+  .card{width:100%;max-width:420px;padding:20px;border-radius:26px;background:rgba(24,26,32,0.68);
     backdrop-filter:blur(28px) saturate(160%);-webkit-backdrop-filter:blur(28px) saturate(160%);
     border:1px solid rgba(255,255,255,0.14);box-shadow:0 24px 64px rgba(0,0,0,0.65);}
-  .badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:rgba(255,255,255,.72);margin-bottom:14px;}
+  .hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;}
+  .badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:rgba(255,255,255,.78);}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);}
-  .cover{width:100%;aspect-ratio:1/1;border-radius:18px;object-fit:cover;background:rgba(255,255,255,0.06);box-shadow:0 16px 38px rgba(0,0,0,0.48);margin-bottom:16px;}
-  .title{font-size:20px;font-weight:800;letter-spacing:-0.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .artist{font-size:14px;color:rgba(255,255,255,0.68);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .lyric{margin:14px 0 10px;padding:10px 12px;border-radius:12px;background:rgba(255,255,255,0.07);font-size:13.5px;line-height:1.35;color:#fff;min-height:40px;display:flex;align-items:center;justify-content:center;text-align:center;}
-  .prog-wrap{margin:12px 0;}
+  .pill{font-size:10.5px;padding:3px 9px;border-radius:999px;background:rgba(30,215,96,0.16);color:#8ff3b3;font-weight:700;}
+  .cover{width:100%;aspect-ratio:1/1;border-radius:18px;object-fit:cover;background:rgba(255,255,255,0.06);box-shadow:0 16px 38px rgba(0,0,0,0.48);margin-bottom:14px;}
+  .title{font-size:19px;font-weight:800;letter-spacing:-0.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .artist{font-size:13.5px;color:rgba(255,255,255,0.68);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .lyric{margin:12px 0 10px;padding:9px 12px;border-radius:12px;background:rgba(255,255,255,0.07);font-size:13px;line-height:1.35;color:#fff;min-height:38px;display:flex;align-items:center;justify-content:center;text-align:center;}
+  .prog-wrap{margin:10px 0;}
   .range{width:100%;accent-color:var(--accent);cursor:pointer;}
   .times{display:flex;justify-content:space-between;font-size:11px;color:rgba(255,255,255,0.55);font-variant-numeric:tabular-nums;}
-  .ctrls{display:flex;align-items:center;justify-content:center;gap:18px;margin:14px 0;}
-  .btn{border:none;border-radius:50%;background:rgba(255,255,255,0.12);color:#fff;width:48px;height:48px;font-size:18px;cursor:pointer;display:grid;place-items:center;}
-  .btn.play{width:62px;height:62px;background:#fff;color:#000;font-size:22px;}
+  .ctrls{display:flex;align-items:center;justify-content:center;gap:18px;margin:12px 0;}
+  .btn{border:none;border-radius:50%;background:rgba(255,255,255,0.12);color:#fff;width:46px;height:46px;font-size:18px;cursor:pointer;display:grid;place-items:center;}
+  .btn.play{width:58px;height:58px;background:#fff;color:#000;font-size:21px;}
   .btn:active{transform:scale(0.94);}
-  .vol-row{display:flex;align-items:center;gap:10px;margin:10px 0 16px;font-size:12px;color:rgba(255,255,255,0.68);}
-  .queue-row{display:flex;gap:8px;margin-top:8px;}
-  .queue-in{flex:1;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,0.14);background:rgba(0,0,0,0.35);color:#fff;font-size:13px;outline:none;}
-  .queue-btn{padding:10px 14px;border-radius:12px;border:none;background:var(--accent);color:#000;font-weight:700;font-size:13px;cursor:pointer;}
-  .msg{font-size:11.5px;color:var(--accent);margin-top:8px;min-height:16px;text-align:center;}
-  canvas{width:100%;height:32px;display:block;margin-top:6px;}
+  .vol-row{display:flex;align-items:center;gap:10px;margin:8px 0 12px;font-size:12px;color:rgba(255,255,255,0.68);}
+  .row{display:flex;gap:8px;margin-top:8px;}
+  .inp{flex:1;padding:9px 11px;border-radius:11px;border:1px solid rgba(255,255,255,0.14);background:rgba(0,0,0,0.38);color:#fff;font-size:12.5px;outline:none;}
+  .act{padding:9px 13px;border-radius:11px;border:none;background:var(--accent);color:#000;font-weight:700;font-size:12.5px;cursor:pointer;white-space:nowrap;}
+  .chat-box{margin-top:12px;padding:10px;border-radius:14px;background:rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.08);}
+  .chat-log{max-height:120px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;margin-bottom:8px;font-size:12px;}
+  .chat-item{line-height:1.3;word-break:break-word;color:rgba(255,255,255,0.88);}
+  .chat-user{font-weight:700;color:#1ed760;margin-right:5px;}
+  .msg{font-size:11.5px;color:var(--accent);margin-top:6px;min-height:15px;text-align:center;}
+  canvas{width:100%;height:30px;display:block;margin-top:6px;}
 </style>
 </head>
 <body>
 <div class="bg" id="bg"></div>
 <div class="card">
-  <div class="badge"><span class="dot"></span> Taurus Web Jam · LAN</div>
+  <div class="hdr">
+    <div class="badge"><span class="dot"></span> Taurus Listen Together</div>
+    <span class="pill" id="listeners">0 streaming</span>
+  </div>
   <img class="cover" id="cover" alt=""/>
   <div class="title" id="title">Connecting...</div>
   <div class="artist" id="artist"></div>
-  <canvas id="spec" width="320" height="32"></canvas>
+  <canvas id="spec" width="320" height="30"></canvas>
   <div class="lyric" id="lyric">No synced lyrics</div>
   <div class="prog-wrap">
     <input type="range" class="range" id="seek" min="0" max="1000" value="0"/>
@@ -164,19 +281,29 @@ const char* kWebJamHtml = R"HTML(<!doctype html>
     <input type="range" class="range" id="vol" min="0" max="100" value="100"/>
     <span id="volTxt">100%</span>
   </div>
-  <div class="queue-row">
-    <input class="queue-in" id="qInput" placeholder="Paste Spotify track URL or URI..."/>
-    <button class="queue-btn" onclick="addQueue()">+ Queue</button>
+  <div class="row">
+    <input class="inp" id="qInput" placeholder="Paste Spotify track URL or URI..."/>
+    <button class="act" onclick="addQueue()">+ Queue</button>
   </div>
-  <div style="margin-top:12px">
-    <div style="font-size:11px;color:rgba(255,255,255,0.62);margin-bottom:4px">Live LAN Audio Stream (Party Sync)</div>
+  <div style="margin-top:11px">
+    <div style="font-size:11px;color:rgba(255,255,255,0.62);margin-bottom:4px">Live Party Audio Stream (LAN / Tunnel)</div>
     <audio id="lanAudio" controls preload="none" src="/stream.wav" style="width:100%;height:34px"></audio>
+  </div>
+  <div class="chat-box">
+    <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.7);margin-bottom:6px">Room Chat</div>
+    <div class="chat-log" id="chatLog"><div style="color:rgba(255,255,255,0.45)">Say hi to the room...</div></div>
+    <div class="row" style="margin-top:0">
+      <input class="inp" id="chatName" style="max-width:96px" placeholder="Name" value="Guest"/>
+      <input class="inp" id="chatMsg" placeholder="Message..." onkeydown="if(event.key==='Enter')sendChat()"/>
+      <button class="act" onclick="sendChat()">Send</button>
+    </div>
   </div>
   <div class="msg" id="msg"></div>
 </div>
 <script>
-let seeking=false, volDrag=false, curDur=0;
+let seeking=false, volDrag=false, curDur=0, lastChatId=0;
 const fmt=ms=>{const s=Math.max(0,Math.floor(ms/1000));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+const safeImgUrl=u=>{try{const p=new URL(u,location.href);return (p.protocol==='https:'||p.protocol==='http:')?p.href:'';}catch{return '';}};
 async function sendCmd(obj){
   try{await fetch('/jam/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});}catch{}
 }
@@ -188,8 +315,20 @@ async function addQueue(){
   const m=document.getElementById('msg'); m.textContent='Added to Spotify queue';
   setTimeout(()=>m.textContent='',2500);
 }
+async function sendChat(){
+  const u=(document.getElementById('chatName').value||'Guest').trim().slice(0,24);
+  const inp=document.getElementById('chatMsg');
+  const t=inp.value.trim().slice(0,240);
+  if(!t) return;
+  inp.value='';
+  try{
+    await fetch('/jam/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user:u,text:t})});
+    pollChat();
+  }catch{}
+}
 const seekEl=document.getElementById('seek');
 seekEl.addEventListener('pointerdown',()=>seeking=true);
+window.addEventListener('pointerup',()=>{seeking=false;volDrag=false;});
 seekEl.addEventListener('change',()=>{seeking=false; if(curDur>0) sendCmd({action:'seek',positionMs:Math.round((seekEl.value/1000)*curDur)});});
 const volEl=document.getElementById('vol');
 volEl.addEventListener('pointerdown',()=>volDrag=true);
@@ -203,12 +342,13 @@ async function pollState(){
     const d=await r.json();
     document.getElementById('title').textContent=d.title||'Spotify paused';
     document.getElementById('artist').textContent=d.artist||'';
-    if(d.cover){
-      document.getElementById('cover').src=d.cover;
-      document.getElementById('bg').style.backgroundImage='url("'+d.cover+'")';
+    const safeCover=safeImgUrl(d.cover||'');
+    if(safeCover){
+      document.getElementById('cover').src=safeCover;
+      document.getElementById('bg').style.backgroundImage='url('+JSON.stringify(safeCover)+')';
     }
-    document.getElementById('playBtn').innerHTML=d.isPlaying?'&#10074;&#10074;':'&#9654;';
-    document.getElementById('lyric').textContent=d.lyric||'Playing on PC';
+    document.getElementById('playBtn').textContent=d.isPlaying?'\u275A\u275A':'\u25B6';
+    document.getElementById('lyric').textContent=d.lyric||'Playing on Host';
     curDur=d.durationMs||0;
     document.getElementById('pos').textContent=fmt(d.positionMs||0);
     document.getElementById('dur').textContent=fmt(curDur);
@@ -218,6 +358,28 @@ async function pollState(){
       volEl.value=String(vp);
       document.getElementById('volTxt').textContent=vp+'%';
     }
+  }catch{}
+}
+async function pollChat(){
+  try{
+    const r=await fetch('/jam/chat',{cache:'no-store'});
+    if(!r.ok) return;
+    const d=await r.json();
+    document.getElementById('listeners').textContent=(d.streamClients||0)+' streaming';
+    const msgs=d.messages||[];
+    if(!msgs.length) return;
+    const topId=msgs[msgs.length-1].id||0;
+    if(topId===lastChatId) return;
+    lastChatId=topId;
+    const box=document.getElementById('chatLog');
+    box.textContent='';
+    for(const m of msgs){
+      const row=document.createElement('div'); row.className='chat-item';
+      const u=document.createElement('span'); u.className='chat-user'; u.textContent=m.user+':';
+      const t=document.createElement('span'); t.textContent=m.text;
+      row.appendChild(u); row.appendChild(t); box.appendChild(row);
+    }
+    box.scrollTop=box.scrollHeight;
   }catch{}
 }
 async function pollSpec(){
@@ -230,18 +392,21 @@ async function pollSpec(){
     const b=d.bands||[], w=cv.width/Math.max(1,b.length);
     ctx.fillStyle='rgba(30,215,96,0.78)';
     for(let i=0;i<b.length;i++){
-      const h=Math.max(2,b[i]*cv.height);
+      const v=Number.isFinite(b[i])?b[i]:0;
+      const h=Math.max(2,v*cv.height);
       ctx.fillRect(i*w+2,cv.height-h,Math.max(2,w-4),h);
     }
   }catch{}
 }
 setInterval(pollState,800); pollState();
+setInterval(pollChat,1500); pollChat();
 setInterval(pollSpec,110);
 </script>
 </body></html>)HTML";
 
 void SendResp(SOCKET c, int code, const char* status, const char* ctype, const std::string& body) {
     std::ostringstream os;
+    os.imbue(std::locale::classic());
     os << "HTTP/1.1 " << code << " " << status << "\r\n"
        << "Access-Control-Allow-Origin: *\r\n"
        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
@@ -256,21 +421,17 @@ void SendResp(SOCKET c, int code, const char* status, const char* ctype, const s
         os << "Content-Length: 0\r\n\r\n";
     }
     std::string raw = os.str();
-    size_t sent = 0;
-    while (sent < raw.size()) {
-        int n = send(c, raw.data() + sent, static_cast<int>(raw.size() - sent), 0);
-        if (n <= 0) break;
-        sent += static_cast<size_t>(n);
-    }
+    SendBytesAll(c, raw.data(), raw.size());
 }
 
 std::string SerializeSpectrumJson() {
     SpectrumSnapshot sp = ComputeLiveSpectrum();
     std::ostringstream os;
+    os.imbue(std::locale::classic());
     os << "{\"rms\":" << sp.rms << ",\"peak\":" << sp.peak << ",\"bands\":[";
     for (uint32_t i = 0; i < kSpectrumBins; ++i) {
         if (i > 0) os << ",";
-        os << sp.bands[i];
+        os << (std::isfinite(sp.bands[i]) ? sp.bands[i] : 0.0f);
     }
     os << "]}";
     return os.str();
@@ -295,16 +456,22 @@ bool HandleJamClient(SOCKET c) {
             if (headerEnd != std::string::npos) {
                 std::string lo = req.substr(0, headerEnd);
                 for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                size_t p = lo.find("content-length:");
+                size_t p = lo.find("\r\ncontent-length:");
                 if (p != std::string::npos) {
-                    clen = static_cast<size_t>(std::strtoul(lo.c_str() + p + 15, nullptr, 10));
+                    const char* val = lo.c_str() + p + 17;
+                    while (*val == ' ' || *val == '\t') ++val;
+                    if (!std::isdigit(static_cast<unsigned char>(*val))) {
+                        SendResp(c, 400, "Bad Request", "application/json", "{\"error\":\"bad_cl\"}");
+                        return true;
+                    }
+                    clen = static_cast<size_t>(std::strtoul(val, nullptr, 10));
                     if (clen > 2048) { SendResp(c, 413, "Payload Too Large", "application/json", "{}"); return true; }
                 }
             }
         }
         if (headerEnd != std::string::npos && req.size() >= headerEnd + 4 + clen) break;
     }
-    if (headerEnd == std::string::npos) return true;
+    if (headerEnd == std::string::npos || req.size() < headerEnd + 4 + clen) return true;
 
     size_t le = req.find("\r\n");
     std::string fl = req.substr(0, le);
@@ -314,6 +481,8 @@ bool HandleJamClient(SOCKET c) {
 
     std::string method = fl.substr(0, sp1);
     std::string path = fl.substr(sp1 + 1, sp2 - sp1 - 1);
+    size_t qpos = path.find('?');
+    if (qpos != std::string::npos) path.resize(qpos);
     std::string body = req.substr(headerEnd + 4, clen);
 
     if (method == "OPTIONS") {
@@ -324,8 +493,19 @@ bool HandleJamClient(SOCKET c) {
         SendResp(c, 200, "OK", "application/json", GetWebJamTrackState());
     } else if (method == "GET" && path == "/jam/spectrum") {
         SendResp(c, 200, "OK", "application/json", SerializeSpectrumJson());
+    } else if (method == "GET" && path == "/jam/chat") {
+        SendResp(c, 200, "OK", "application/json", GetWebJamChatJson());
+    } else if (method == "POST" && path == "/jam/chat") {
+        std::string user = "Guest", text;
+        ExtractSimpleStr(body, "user", user, 24);
+        if (ExtractSimpleStr(body, "text", text, 240) && !text.empty()) {
+            PushWebJamChat(user.empty() ? "Guest" : user, text);
+            SendResp(c, 200, "OK", "application/json", "{\"ok\":true}");
+        } else {
+            SendResp(c, 400, "Bad Request", "application/json", "{\"ok\":false}");
+        }
     } else if (method == "GET" && path == "/stream.wav") {
-        if (!g_lanStreamEnabled.load(std::memory_order_acquire) || g_streamClients.load(std::memory_order_acquire) >= 6) {
+        if (!g_lanStreamEnabled.load(std::memory_order_acquire) || g_streamClients.load(std::memory_order_acquire) >= 8) {
             SendResp(c, 503, "Service Unavailable", "text/plain", "LAN Audio Stream disabled or full");
             return true;
         }
@@ -335,10 +515,13 @@ bool HandleJamClient(SOCKET c) {
         g_streamClients.fetch_sub(1, std::memory_order_release);
         SendResp(c, 500, "Internal Server Error", "text/plain", "Thread error");
     } else if (method == "POST" && path == "/jam/command") {
-        if (!body.empty() && body.front() == '{' && body.back() == '}') {
-            PushWebJamCommand(body);
+        std::string cleanCmd = SanitizeGuestCommandJson(body);
+        if (!cleanCmd.empty()) {
+            PushWebJamCommand(cleanCmd);
+            SendResp(c, 200, "OK", "application/json", "{\"ok\":true}");
+        } else {
+            SendResp(c, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid_command\"}");
         }
-        SendResp(c, 200, "OK", "application/json", "{\"ok\":true}");
     } else {
         SendResp(c, 404, "Not Found", "application/json", "{\"error\":\"not_found\"}");
     }
@@ -352,16 +535,16 @@ DWORD WINAPI JamServerProc(LPVOID) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) { WSACleanup(); return 1; }
 
-    BOOL reuse = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    BOOL excl = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(kWebJamPort);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY); // LAN accessible when explicitly enabled
+    addr.sin_addr.s_addr = htonl(INADDR_ANY); // LAN + Cloudflare tunnel accessible when enabled
 
     if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
-        listen(s, 8) == SOCKET_ERROR) {
+        listen(s, 12) == SOCKET_ERROR) {
         LogPrintf("WebJam bind/listen :%u failed err=%d", kWebJamPort, WSAGetLastError());
         closesocket(s);
         WSACleanup();
@@ -369,18 +552,20 @@ DWORD WINAPI JamServerProc(LPVOID) {
         return 1;
     }
 
-    g_jamSock = s;
+    g_jamSock.store(s, std::memory_order_release);
     g_running.store(true, std::memory_order_release);
-    LogPrintf("WebJam LAN server listening on 0.0.0.0:%u", kWebJamPort);
+    LogPrintf("WebJam Listen Together server listening on 0.0.0.0:%u", kWebJamPort);
 
     while (!g_stop.load(std::memory_order_acquire)) {
+        SOCKET cur = g_jamSock.load(std::memory_order_acquire);
+        if (cur == INVALID_SOCKET) break;
         fd_set rfds;
         FD_ZERO(&rfds);
-        FD_SET(s, &rfds);
-        timeval tv{0, 250000};
+        FD_SET(cur, &rfds);
+        timeval tv{0, 200000};
         int sel = select(0, &rfds, nullptr, nullptr, &tv);
-        if (sel > 0 && FD_ISSET(s, &rfds)) {
-            SOCKET client = accept(s, nullptr, nullptr);
+        if (sel > 0 && FD_ISSET(cur, &rfds)) {
+            SOCKET client = accept(cur, nullptr, nullptr);
             if (client != INVALID_SOCKET) {
                 if (HandleJamClient(client)) {
                     closesocket(client);
@@ -389,11 +574,17 @@ DWORD WINAPI JamServerProc(LPVOID) {
         }
     }
 
-    closesocket(s);
-    g_jamSock = INVALID_SOCKET;
+    SOCKET toClose = g_jamSock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
+    if (toClose != INVALID_SOCKET) closesocket(toClose);
+
+    // Wait briefly for active streaming client threads to exit before WSACleanup().
+    for (int i = 0; i < 60 && g_streamClients.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(25);
+    }
+
     g_running.store(false, std::memory_order_release);
     WSACleanup();
-    LogPrintf("WebJam LAN server stopped");
+    LogPrintf("WebJam server stopped");
     return 0;
 }
 
@@ -412,12 +603,10 @@ bool SetWebJamRunning(bool enabled) {
         return g_jamThread != nullptr;
     } else {
         g_stop.store(true, std::memory_order_release);
-        if (g_jamSock != INVALID_SOCKET) {
-            closesocket(g_jamSock);
-            g_jamSock = INVALID_SOCKET;
-        }
+        SOCKET toClose = g_jamSock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
+        if (toClose != INVALID_SOCKET) closesocket(toClose);
         if (g_jamThread) {
-            WaitForSingleObject(g_jamThread, 1000);
+            WaitForSingleObject(g_jamThread, 2000);
             CloseHandle(g_jamThread);
             g_jamThread = nullptr;
         }
@@ -479,7 +668,7 @@ std::string GetWebJamTrackState() {
 
 void PushWebJamCommand(const std::string& jsonCmd) {
     AcquireSRWLockExclusive(&g_jamLock);
-    if (g_cmdQueue.size() < 32) {
+    if (g_cmdQueue.size() < 48) {
         g_cmdQueue.push_back(jsonCmd);
     }
     ReleaseSRWLockExclusive(&g_jamLock);
@@ -487,6 +676,7 @@ void PushWebJamCommand(const std::string& jsonCmd) {
 
 std::string DrainWebJamCommandsJson() {
     std::ostringstream os;
+    os.imbue(std::locale::classic());
     os << "{\"commands\":[";
     AcquireSRWLockExclusive(&g_jamLock);
     bool first = true;
@@ -499,6 +689,41 @@ std::string DrainWebJamCommandsJson() {
     ReleaseSRWLockExclusive(&g_jamLock);
     os << "]}";
     return os.str();
+}
+
+void PushWebJamChat(const std::string& user, const std::string& text) {
+    if (text.empty()) return;
+    AcquireSRWLockExclusive(&g_jamLock);
+    ChatMsg m;
+    m.id = ++g_chatSeq;
+    m.ts = static_cast<uint64_t>(std::time(nullptr));
+    m.user = user.empty() ? "Guest" : user.substr(0, 24);
+    m.text = text.substr(0, 240);
+    g_chatLog.push_back(std::move(m));
+    while (g_chatLog.size() > 60) g_chatLog.pop_front();
+    ReleaseSRWLockExclusive(&g_jamLock);
+}
+
+std::string GetWebJamChatJson() {
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    os << "{\"streamClients\":" << g_streamClients.load(std::memory_order_relaxed) << ",\"messages\":[";
+    AcquireSRWLockShared(&g_jamLock);
+    for (size_t i = 0; i < g_chatLog.size(); ++i) {
+        const auto& m = g_chatLog[i];
+        if (i > 0) os << ",";
+        os << "{\"id\":" << m.id
+           << ",\"ts\":" << m.ts
+           << ",\"user\":\"" << JamJsonEsc(m.user) << "\""
+           << ",\"text\":\"" << JamJsonEsc(m.text) << "\"}";
+    }
+    ReleaseSRWLockShared(&g_jamLock);
+    os << "]}";
+    return os.str();
+}
+
+int GetWebJamStreamClients() {
+    return g_streamClients.load(std::memory_order_relaxed);
 }
 
 void SetLanStreamEnabled(bool enabled) {

@@ -10,9 +10,9 @@ $SpotifyExe = Join-Path $SpotifyDir "Spotify.exe"
 $SpotifyPrefs = Join-Path $SpotifyDir "prefs"
 
 Write-Host ""
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Taurus Suite — Full Windows WASAPI + Lossless Installer " -ForegroundColor Cyan
-Write-Host "==========================================================" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "  Taurus Suite v4.0 — Full Windows WASAPI + Lossless Setup  " -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 

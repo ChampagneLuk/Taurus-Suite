@@ -6,6 +6,7 @@ namespace taurus {
 
 struct WasapiTelemetry {
     bool hookInstalled = false;
+    bool exclusiveActive = false; // M5: true when Bit-Perfect WASAPI Exclusive stream is active
     uint32_t activeStreams = 0;
     uint32_t sampleRate = 0;
     uint32_t channels = 0;
@@ -20,7 +21,7 @@ struct WasapiTelemetry {
 // Installs WASAPI COM vtable hooks inside the current process (Spotify.exe only).
 bool InstallWasapiHooks(AtomicAudioConfig* cfg);
 
-// Restores original COM vtable entries (safe on clean shutdown).
+// Restores original COM vtable entries with in-flight quiescence (safe on clean shutdown).
 void UninstallWasapiHooks();
 
 // Thread-safe snapshot of live WASAPI audio telemetry.

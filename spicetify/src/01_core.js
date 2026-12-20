@@ -1,6 +1,7 @@
   const API = "http://127.0.0.1:49731";
   const SLSK_API = "http://127.0.0.1:49733";
-  const LS_KEY = "taurus_pc_suite_local_v31";
+  const TAURUS_VER = "4.0.0";
+  const LS_KEY = "taurus_pc_suite_local_v40";
   const PLAYLOG_KEY = "taurus_pc_suite_playlog_v30";
   const STYLE_ID = "taurus-suite-style";
   const UI_STYLE_ID = "taurus-ui-tweaks-style";
@@ -9,9 +10,11 @@
   const LYRICS_ID = "taurus-lyrics-overlay";
   const FULLSCREEN_ID = "taurus-fullscreen-overlay";
   const BG_VIDEO_ID = "taurus-animated-bg-video";
+  const WEBGL_BG_ID = "taurus-webgl-mesh-bg";
 
   const EQ_FREQS = [25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000];
   const EQ_LABELS = ["25", "40", "63", "100", "160", "250", "400", "630", "1k", "1.6k", "2.5k", "4k", "6.3k", "10k", "16k"];
+  const ALLOWED_FONTS = new Set(["", "Segoe UI Variable", "Inter", "Consolas", "Georgia", "SF Pro Display", "JetBrains Mono"]);
   const EQ_PRESETS = {
     Flat:      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     Bass:      [6, 5.5, 4.5, 3, 1.5, 0, 0, 0, 0, 0, 0.5, 1, 1, 0.5, 0],
@@ -33,65 +36,84 @@
     { index: 8, name: "Cathedral", mix: 27, decay: 4.80 },
   ];
 
-  // Built-in DSP Snapshots
+  // Clean base reset merged under every built-in DSP snapshot so omitted flags never leak across profile switches.
+  const BASE_DSP_RESET = {
+    masterEnabled: true, reverbEnabled: false, spatialEnabled: false, wideEnabled: false,
+    crossfeedEnabled: false, bassEnabled: false, eqEnabled: false, tubeEnabled: false,
+    pan8DEnabled: false, convolverEnabled: false, vocalEnabled: false, stemsEnabled: false,
+    pitchEnabled: false, pitchSemitones: 0, losslessSpeed: 1.0, timeStretchPreservePitch: false,
+    nightModeEnabled: false, multibandEnabled: false, exciterEnabled: false,
+    lofiEnabled: false, vintageMode: 0, subBassEnabled: false, deesserEnabled: false,
+    djFilter: 0, sideOnlyMode: false, monoMode: false,
+  };
+
   const BUILTIN_SNAPSHOTS = {
-    "Pure Lossless": {
-      masterEnabled: true, reverbEnabled: false, spatialEnabled: false, wideEnabled: false,
-      crossfeedEnabled: false, bassEnabled: false, eqEnabled: false, tubeEnabled: false,
-      pan8DEnabled: false, convolverEnabled: false, vocalEnabled: false, pitchEnabled: false,
-      losslessSpeed: 1.0, nightModeEnabled: false, multibandEnabled: false, exciterEnabled: false,
-      lofiEnabled: false, subBassEnabled: false, deesserEnabled: false, djFilter: 0,
-    },
+    "Pure Lossless": { ...BASE_DSP_RESET },
     "Cinema Hall": {
-      masterEnabled: true, reverbEnabled: true, reverbPreset: 7, reverbAmount: 105,
+      ...BASE_DSP_RESET, reverbEnabled: true, reverbPreset: 7, reverbAmount: 105,
       spatialEnabled: true, spatialWidth: 80, spatialDepth: 65, bassEnabled: true, bassGainDb: 4.5,
-      exciterEnabled: true, exciterDrive: 35, lofiEnabled: false, vocalEnabled: false,
+      exciterEnabled: true, exciterDrive: 35,
     },
     "IEM Headphones": {
-      masterEnabled: true, reverbEnabled: true, reverbPreset: 1, reverbAmount: 65,
+      ...BASE_DSP_RESET, reverbEnabled: true, reverbPreset: 1, reverbAmount: 65,
       crossfeedEnabled: true, crossfeedPreset: 0, spatialEnabled: true, spatialWidth: 55,
-      deesserEnabled: true, deesserAmount: 35, bassEnabled: false, lofiEnabled: false,
+      deesserEnabled: true, deesserAmount: 35,
     },
     "Late Night": {
-      masterEnabled: true, nightModeEnabled: true, nightModeAmount: 75, multibandEnabled: true,
-      multibandDrive: 40, reverbEnabled: false, bassEnabled: false, lofiEnabled: false,
+      ...BASE_DSP_RESET, nightModeEnabled: true, nightModeAmount: 75, multibandEnabled: true,
+      multibandDrive: 40,
     },
     "Vinyl Lo-Fi": {
-      masterEnabled: true, lofiEnabled: true, lofiWowFlutter: 45, lofiCrackle: 38, lofiWarmth: 65,
+      ...BASE_DSP_RESET, lofiEnabled: true, vintageMode: 1, lofiWowFlutter: 45, lofiCrackle: 38, lofiWarmth: 65,
       tubeEnabled: true, tubeDriveDb: 4.0, reverbEnabled: true, reverbPreset: 1, reverbAmount: 80,
     },
+    "Analog Tape": {
+      ...BASE_DSP_RESET, lofiEnabled: true, vintageMode: 2, lofiWowFlutter: 28, lofiCrackle: 0, lofiWarmth: 75,
+      tubeEnabled: true, tubeDriveDb: 3.5,
+    },
     "Slowed + Reverb": {
-      masterEnabled: true, reverbEnabled: true, reverbPreset: 7, reverbAmount: 130, reverbDecayScale: 1.4,
-      pitchEnabled: true, pitchSemitones: -2.0, losslessSpeed: 0.85, lofiEnabled: false,
+      ...BASE_DSP_RESET, reverbEnabled: true, reverbPreset: 7, reverbAmount: 130, reverbDecayScale: 1.4,
+      pitchEnabled: true, pitchSemitones: -2.0, losslessSpeed: 0.85,
     },
     "Nightcore": {
-      masterEnabled: true, reverbEnabled: true, reverbPreset: 2, reverbAmount: 55,
+      ...BASE_DSP_RESET, reverbEnabled: true, reverbPreset: 2, reverbAmount: 55,
       pitchEnabled: true, pitchSemitones: 3.0, losslessSpeed: 1.22, exciterEnabled: true, exciterDrive: 40,
     },
     "Karaoke (No Vocals)": {
-      masterEnabled: true, vocalEnabled: true, vocalLevel: 0, reverbEnabled: true,
-      reverbPreset: 2, reverbAmount: 65, pitchEnabled: false, losslessSpeed: 1.0,
+      ...BASE_DSP_RESET, vocalEnabled: true, vocalLevel: 0, reverbEnabled: true,
+      reverbPreset: 2, reverbAmount: 65,
     },
     "Acapella (Vocals Only)": {
-      masterEnabled: true, vocalEnabled: true, vocalLevel: 200, reverbEnabled: false,
-      pitchEnabled: false, losslessSpeed: 1.0,
+      ...BASE_DSP_RESET, vocalEnabled: true, vocalLevel: 200,
     },
   };
+
+  function makeDefaultPeqBands() {
+    return Array.from({ length: 10 }, () => ({ enabled: false, type: 0, freqHz: 1000, gainDb: 0, q: 1.414 }));
+  }
 
   function loadLocalPrefs() {
     const def = {
       visualizer: false,
-      vizMode: "bars", // bars | mirror | scope | vu
+      vizMode: "bars", // bars | mirror | scope | vu | vector | waterfall
+      webglMesh: false,
+      fullscreenMode: "apple", // apple | vinyl | cd | cassette
+      layoutPreset: "default", // default | appleMusic | tidal | compact | winamp
+      themeStudio: { enabled: false, blurPx: 22, opacity: 0.72, radiusPx: 14, accentHex: "#1ed760" },
       cleanLinks: true,
       sponsorBlock: true,
       sponsorSkips: 0,
-      themePreset: "taurusGlass", // taurusGlass | amoled | appleDark | appleLight | spotifyClean
+      themePreset: "taurusGlass",
       customFont: "",
       zenMode: false,
       glassBackdrop: true,
       hideHomeChips: false,
       hideMerchConcerts: true,
       hideVideosDj: false,
+      bloat: {
+        merch: true, concerts: true, videos: false, homeChips: false,
+        podcasts: false, audiobooks: false, smartShuffle: false, nowPlayingRight: false,
+      },
       titleCleaner: false,
       hdCovers: true,
       animatedArtwork: true,
@@ -103,40 +125,76 @@
       ambientPodcastPause: true,
       ambientLevels: { rain: 0.55, fire: 0.0, ocean: 0.0, brown: 0.0, cafe: 0.0 },
       sleepMinutes: 0,
+      sleepMode: "mins", // mins | endTrack | endAlbum
+      sleepFadeSec: 30,
+      sleepPc: false,
       autoLossless: true,
-      slskMaxGb: 0, // 0 = unlimited (uses real free disk space)
+      predictiveQueueCache: false,
+      slskMaxGb: 0,
       autoMixEnabled: false,
       autoMixSec: 6,
+      autoMixBassSwap: true,
       stopAfterTrack: false,
       lyricsEnabled: false,
       lyricsTranslate: false,
       lyricsTranslateLang: "en",
       lyricsRomanize: false,
+      langStudyMode: false,
+      glossary: [],
+      lrcOffsets: {},
+      customLrcs: {},
       autoDeviceProfiles: false,
       deviceProfiles: {},
+      perTrackDsp: {},
       customSnapshots: {},
+      hotCues: {},
       blockedArtists: [],
       blockedKeywords: [],
+      radioRules: {
+        skipLive: false, skipRemix: false, skipSpedSlow: false, skipClean: false,
+        skipAcoustic: false, skipInstrumental: false, minSec: 0, maxSec: 0, artistCooldownMin: 0,
+      },
+      fatigueCooldown: { enabled: false, maxPlays: 5, windowDays: 7 },
       trackTags: {},
+      ratings: {},
+      smartPlaylists: [],
       bookmarks: {},
       rgb: { enabled: false, mode: "cover", wledIp: "", openRgbHost: "", openRgbPort: 6742, hueIp: "", hueKey: "" },
+      userProfileMode: "custom",
+      lastAutoEqName: "",
+      peqBypassed: false,
     };
     try {
       const saved = JSON.parse(
         localStorage.getItem(LS_KEY) ||
-        localStorage.getItem("taurus_pc_suite_local_v30") ||
-        localStorage.getItem("taurus_pc_suite_local_v21") || "{}"
+        localStorage.getItem("taurus_pc_suite_local_v31") ||
+        localStorage.getItem("taurus_pc_suite_local_v30") || "{}"
       );
       return {
         ...def,
         ...saved,
+        // Never restore stale one-shot timers across Spotify restarts.
+        sleepMinutes: 0,
+        stopAfterTrack: false,
+        customFont: ALLOWED_FONTS.has(saved.customFont || "") ? (saved.customFont || "") : "",
         slskMaxGb: typeof saved.slskMaxGb === "number" && saved.slskMaxGb !== 10 ? saved.slskMaxGb : 0,
+        themeStudio: { ...def.themeStudio, ...(saved.themeStudio || {}) },
+        bloat: { ...def.bloat, ...(saved.bloat || {}) },
         ambientLevels: { ...def.ambientLevels, ...(saved.ambientLevels || {}) },
+        radioRules: { ...def.radioRules, ...(saved.radioRules || {}) },
+        fatigueCooldown: { ...def.fatigueCooldown, ...(saved.fatigueCooldown || {}) },
         rgb: { ...def.rgb, ...(saved.rgb || {}) },
         deviceProfiles: { ...(saved.deviceProfiles || {}) },
+        perTrackDsp: { ...(saved.perTrackDsp || {}) },
         customSnapshots: { ...(saved.customSnapshots || {}) },
+        hotCues: { ...(saved.hotCues || {}) },
         trackTags: { ...(saved.trackTags || {}) },
+        ratings: { ...(saved.ratings || {}) },
+        lrcOffsets: { ...(saved.lrcOffsets || {}) },
+        customLrcs: { ...(saved.customLrcs || {}) },
         bookmarks: { ...(saved.bookmarks || {}) },
+        glossary: Array.isArray(saved.glossary) ? saved.glossary.slice(-200) : [],
+        smartPlaylists: Array.isArray(saved.smartPlaylists) ? saved.smartPlaylists : [],
         blockedArtists: Array.isArray(saved.blockedArtists) ? saved.blockedArtists : [],
         blockedKeywords: Array.isArray(saved.blockedKeywords) ? saved.blockedKeywords : [],
       };
@@ -152,52 +210,66 @@
 
   let state = {
     connected: false,
-    version: "3.1.0",
+    version: TAURUS_VER,
     config: {
       masterEnabled: true,
       reverbEnabled: true, reverbPreset: 2, reverbAmount: 100, reverbDecayScale: 1.0, reverbDamping: 50, reverbWidth: 100,
       spatialEnabled: false, spatialWidth: 65, spatialDepth: 45, spatialVocalFocus: 50,
       wideEnabled: false, wideLevel: 75,
-      crossfeedEnabled: false, crossfeedPreset: 0,
+      crossfeedEnabled: false, crossfeedPreset: 0, crossfeedFcut: 700, crossfeedFeed: 45,
       bassEnabled: false, bassGainDb: 4.5,
       eqEnabled: false, eqGains: new Array(15).fill(0),
+      peqEnabled: false, peqPreampDb: 0, peqBands: makeDefaultPeqBands(),
       tubeEnabled: false, tubeDriveDb: 3.0,
       pan8DEnabled: false, pan8DPattern: 0, pan8DSpeedHz: 0.25, pan8DDepth: 75,
       convolverEnabled: false, convolverFile: "", convolverMix: 70,
+      headTrackEnabled: false,
       vocalEnabled: false, vocalLevel: 100,
-      pitchEnabled: false, pitchSemitones: 0, losslessSpeed: 1.0,
+      stemsEnabled: false, stemVocals: 100, stemDrums: 100, stemBass: 100, stemOther: 100,
+      pitchEnabled: false, pitchSemitones: 0, losslessSpeed: 1.0, timeStretchPreservePitch: false,
       nightModeEnabled: false, nightModeAmount: 60,
       multibandEnabled: false, multibandDrive: 50,
       djFilter: 0,
       exciterEnabled: false, exciterDrive: 45, exciterFreqHz: 6500,
-      lofiEnabled: false, lofiWowFlutter: 35, lofiCrackle: 30, lofiWarmth: 50,
-      monoMode: false, swapLR: false, invertPhaseL: false, invertPhaseR: false,
+      lofiEnabled: false, vintageMode: 0, lofiWowFlutter: 35, lofiCrackle: 30, lofiWarmth: 50,
+      monoMode: false, sideOnlyMode: false, swapLR: false, invertPhaseL: false, invertPhaseR: false,
       subsonicHz: 0, deesserEnabled: false, deesserAmount: 45,
       subBassEnabled: false, subBassLevel: 45,
-      smartGainEnabled: false, smartGainTargetLufs: -14, trackGainDb: 0,
+      smartGainEnabled: false, smartGainTargetLufs: -14, trackGainDb: 0, limiterCeilingDb: -0.3,
       smoothFadeEnabled: true, smoothFadeMs: 180,
       trimSilenceEnabled: false, trimSilenceDb: -52, trimSilenceSec: 3.0,
       exclusiveMode: false,
       ambientEnabled: false, ambientMaster: 0.50, ambientRain: 0.55, ambientFire: 0, ambientOcean: 0, ambientBrown: 0, ambientCafe: 0,
+      binauralEnabled: false, binauralCarrierHz: 200, binauralBeatHz: 10, binauralLevel: 25,
+      metronomeEnabled: false, metronomeBpm: 120, metronomeSubdiv: 1, metronomeLevel: 35,
       balance: 0, outputGainDb: 0,
       webJamEnabled: false, lanStreamEnabled: false, hotkeysEnabled: true,
       duckEnabled: false, duckAmountDb: -12, miniHudEnabled: false, osdToastEnabled: false,
-      discordRpcEnabled: false, ramTrimmerEnabled: true,
+      discordRpcEnabled: false, discordShowLyrics: false, ramTrimmerEnabled: true,
+      gamingModeEnabled: false, wallpaperSyncEnabled: false, windowBackdropMode: 0,
+      windowAccentBorder: false, taskbarProgressEnabled: true,
     },
-    telemetry: { hookInstalled: false, activeStreams: 0, sampleRate: 0, channels: 0, bitsPerSample: 0, isFloat: false, framesProcessed: 0, callbackCount: 0, lastProcessUs: 0 },
-    system: { audioDeviceName: "", recording: false, recordPostDsp: true, recordFile: "", recordSec: 0, duckingActive: false, discordConnected: false, cacheSizeMb: 0, lastTrimFreedMb: 0 },
+    telemetry: { hookInstalled: false, exclusiveActive: false, activeStreams: 0, sampleRate: 0, channels: 0, bitsPerSample: 0, isFloat: false, framesProcessed: 0, callbackCount: 0, lastProcessUs: 0 },
+    system: { audioDeviceName: "", audioDeviceId: "", recording: false, recordPostDsp: true, recordFile: "", recordSec: 0, duckingActive: false, discordConnected: false, gamingFullscreenActive: false, safeModeActive: false, cacheSizeMb: 0, lastTrimFreedMb: 0, lastSampleFile: "" },
     presets: DEFAULT_PRESETS,
     irFiles: [],
-    webJam: { running: false, urls: [] },
-    lossless: { active: false, state: "idle", file: "", fileSampleRate: 0, fileBitDepth: 0, fileChannels: 0, matchScore: 0, gain: 1, replacedSec: 0, filePosSec: 0, error: "" },
+    audioDevices: [],
+    webJam: { running: false, streamClients: 0, urls: [] },
+    lossless: { active: false, state: "idle", file: "", fileSampleRate: 0, fileBitDepth: 0, fileChannels: 0, matchScore: 0, gain: 1, replacedSec: 0, filePosSec: 0, abxMode: 0, error: "" },
     losslessFiles: [],
+    extraLosslessDirs: [],
     slsk: {
-      available: false, configured: false, username: "",
-      job: { state: "idle", track: "", file: "", progress: 0, detail: "", error: "", bytesDone: 0, bytesTotal: 0 },
+      available: false, configured: false, username: "", rejectFakeFlac: true,
+      job: { state: "idle", track: "", file: "", progress: 0, detail: "", error: "", bytesDone: 0, bytesTotal: 0, spectral: null },
       queue: { paused: false, remaining: 0, total: 0, completed: 0, failed: 0, maxGb: 0, diskUsedMb: 0, diskFreeGb: 0, diskTotalGb: 0, next: [] },
+      scrobble: { enabled: false, lastfmConfigured: false, lbConfigured: false, librefmConfigured: false, queuedCount: 0, last: { detail: "Idle", totalSubmitted: 0 } },
+      tunnel: { running: false, url: "", error: "", available: false },
+      demucs: { running: false, available: false, status: "idle", file: "", error: "" },
     },
-    meters: { rms: 0, peak: 0, vuL: 0, vuR: 0, lufs: -70, truePeakDb: -90, bpm: 0, silenceSec: 0, duckGain: 1 },
+    meters: { rms: 0, peak: 0, vuL: 0, vuR: 0, lufs: -70, lufsIntegrated: -70, truePeakDb: -90, dynamicRangeDb: 0, phaseCorr: 1, subBassEnergy: 0, clipping: false, bpm: 0, silenceSec: 0, duckGain: 1, chroma: new Array(12).fill(0) },
     motion: { squareMp4: "", tallMp4: "", hudStripUrl: "", hdCover: "", source: "" },
+    customArt: {},
+    pipeline: null,
   };
 
   let activeTab = "reverb";
@@ -207,6 +279,8 @@
   let dragging = false;
   let sendTimer = null;
   let pendingPatch = null;
+  let configEpoch = 0;
+  let configChain = Promise.resolve();
   let pollTimer = null;
   let slskUserDraft = "";
   let slskPassDraft = "";
@@ -215,8 +289,10 @@
   let lastAutoDevice = "";
 
   function isTypingInPanel() {
-    if (!panelEl || !document.activeElement) return false;
-    return panelEl.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/i.test(document.activeElement.tagName);
+    const ae = document.activeElement;
+    if (!ae) return false;
+    if (ae.closest?.(".ts-modal, #taurus-cmd-palette")) return true;
+    return Boolean(panelEl && panelEl.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/i.test(ae.tagName));
   }
 
   function escHtml(s) {
@@ -224,7 +300,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function safeRenderPanel() {
@@ -249,13 +326,18 @@
     const rawTitle = meta.title || item.name || "";
     const artist = meta.artist_name || (item.artists || []).map((a) => a.name).join(", ") || "";
     const album = meta.album_title || "";
+    const albumUri = meta.album_uri || item.album?.uri || "";
+    const contextUri = window.Spicetify?.Player?.data?.context?.uri || "";
     let cover = meta.image_xlarge_url || meta.image_url || "";
     if (cover.startsWith("spotify:image:")) cover = "https://i.scdn.co/image/" + cover.slice("spotify:image:".length);
     const canvasUrl = (String(meta["canvas.type"] || "").toLowerCase().includes("video") && meta["canvas.url"]) ? String(meta["canvas.url"]) : "";
     const durationMs = Math.round(Spicetify.Player.getDuration?.() || 0);
     const positionMs = Math.round(Spicetify.Player.getProgress?.() || 0);
+    const trackId = uri.startsWith("spotify:track:") ? uri.split(":")[2] : "";
+    const trackUrl = trackId ? `https://open.spotify.com/track/${trackId}` : "";
     return {
-      uri, isEpisode, rawTitle, title: cleanDisplayTitle(rawTitle), artist, album, cover, canvasUrl,
+      uri, trackId, trackUrl, albumUri, contextUri, isEpisode, rawTitle,
+      title: cleanDisplayTitle(rawTitle), artist, album, cover, canvasUrl,
       durationMs, positionMs, durationSec: Math.round(durationMs / 1000), positionSec: positionMs / 1000,
       isPlaying: Boolean(Spicetify.Player.isPlaying?.()),
     };
@@ -275,36 +357,38 @@
   }
 
   function installCleanLinks() {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && !navigator.clipboard._taurusClean) {
-      const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
-      navigator.clipboard.writeText = function (text) {
-        if (local.cleanLinks && typeof text === "string" && text.includes("spotify.com")) {
-          const cleaned = cleanSpotifyUrl(text);
-          if (cleaned !== text) Spicetify.showNotification?.("Taurus: tracking params (?si=) removed");
-          return origWrite(cleaned);
-        }
-        return origWrite(text);
-      };
-      navigator.clipboard._taurusClean = true;
-    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && !navigator.clipboard._taurusClean) {
+        const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+        navigator.clipboard.writeText = function (text) {
+          if (local.cleanLinks && typeof text === "string" && text.includes("spotify.com")) {
+            const cleaned = cleanSpotifyUrl(text);
+            if (cleaned !== text) Spicetify.showNotification?.("Taurus: tracking params (?si=) removed");
+            return origWrite(cleaned);
+          }
+          return origWrite(text);
+        };
+        navigator.clipboard._taurusClean = true;
+      }
+    } catch {}
   }
 
-  // ---- Lightweight Client Telemetry Blocker ----
   function installTelemetryBlocker() {
     if (window._taurusTelPatched) return;
     window._taurusTelPatched = true;
-    if (typeof navigator.sendBeacon === "function") {
-      const origBeacon = navigator.sendBeacon.bind(navigator);
-      navigator.sendBeacon = function (url, data) {
-        if (local.telemetryBlock && typeof url === "string" && /(event-sender|log\.spotify|analytics|crashdump|sentry)/i.test(url)) {
-          return true;
-        }
-        return origBeacon(url, data);
-      };
-    }
+    try {
+      if (typeof navigator.sendBeacon === "function") {
+        const origBeacon = navigator.sendBeacon.bind(navigator);
+        navigator.sendBeacon = function (url, data) {
+          if (local.telemetryBlock && typeof url === "string" && /(event-sender|log\.spotify|analytics|crashdump|sentry)/i.test(url)) {
+            return true;
+          }
+          return origBeacon(url, data);
+        };
+      }
+    } catch {}
   }
 
-  // ---- Mouse Wheel Fine Control ----
   function installWheelFineControl() {
     if (window._taurusWheelInstalled) return;
     window._taurusWheelInstalled = true;
@@ -332,7 +416,28 @@
     }, { passive: false, capture: true });
   }
 
-  // ---- Themes (FIXED Apple Light + AMOLED + Apple Dark + TaurusGlass + Clean), Fonts, Zen, Declutter ----
+  // ---- Themes, G3 Theme Studio, L6 5 Layout Presets, O1 Modular Bloat Cleaner ----
+  function buildThemeStudioCss() {
+    const ts = local.themeStudio;
+    if (!ts || !ts.enabled) return "";
+    const blur = Math.max(0, Math.min(60, Number(ts.blurPx) || 22));
+    const op = Math.max(0.25, Math.min(0.98, Number(ts.opacity) || 0.72));
+    const rad = Math.max(0, Math.min(28, Number(ts.radiusPx) || 14));
+    const acc = /^#[0-9a-fA-F]{6}$/.test(ts.accentHex || "") ? ts.accentHex : "#1ed760";
+    return `
+      :root {
+        --taurus-glass-bg: rgba(14,16,22,${op.toFixed(2)}) !important;
+        --taurus-glass-card: rgba(26,28,36,${Math.min(0.96, op + 0.08).toFixed(2)}) !important;
+        --spice-button: ${acc} !important; --spice-button-active: ${acc} !important;
+        --text-bright-accent: ${acc} !important; --essential-bright-accent: ${acc} !important;
+      }
+      .Root__now-playing-bar, .Root__nav-bar, .Root__right-sidebar, .main-card-card {
+        backdrop-filter: blur(${blur}px) saturate(165%) !important;
+        border-radius: ${rad}px !important;
+      }
+    `;
+  }
+
   function applyUiTweaks() {
     let el = document.getElementById(UI_STYLE_ID);
     if (!el) {
@@ -350,7 +455,7 @@
           --spice-card:#0b0b0d !important; --background-base:#000000 !important; --background-elevated-base:#0c0c0f !important;
           background-color:#000000 !important;
         }
-        body::before, #${BG_VIDEO_ID} { opacity: 0 !important; }
+        body::before, #${BG_VIDEO_ID}, #${WEBGL_BG_ID} { opacity: 0 !important; }
         .Root__now-playing-bar { background:#000000 !important; border-top:1px solid rgba(255,255,255,0.08) !important; }
       `);
     } else if (local.themePreset === "appleDark") {
@@ -365,7 +470,6 @@
         .Root__now-playing-bar { background:rgba(24,24,29,0.90) !important; border-top:1px solid rgba(255,255,255,0.10) !important; }
       `);
     } else if (local.themePreset === "appleLight") {
-      // Complete crisp high-contrast Apple Music Light theme (overrides TaurusGlass dark & Encore tokens cleanly!)
       rules.push(`
         :root, .encore-dark-theme, .encore-base-set, .encore-bright-accent-set {
           --taurus-glass-bg:#f5f5f7 !important; --taurus-glass-card:#ffffff !important; --taurus-glass-border:rgba(0,0,0,0.08) !important;
@@ -387,11 +491,10 @@
         body, .Root__top-container, .Root__main-view, .main-view-container, .Root__globalNav {
           background:#f5f5f7 !important; color:#1d1d1f !important;
         }
-        body::before, #${BG_VIDEO_ID} { opacity:0 !important; }
+        body::before, #${BG_VIDEO_ID}, #${WEBGL_BG_ID} { opacity:0 !important; }
         .Root__nav-bar, .Root__right-sidebar, .main-yourLibraryX-entryPoints,
         .main-yourLibraryX-libraryContainer, .main-buddyFeed-container {
-          background:#ebebf0 !important; color:#1d1d1f !important; border-color:rgba(0,0,0,0.08) !important;
-          box-shadow:none !important;
+          background:#ebebf0 !important; color:#1d1d1f !important; border-color:rgba(0,0,0,0.08) !important; box-shadow:none !important;
         }
         .Root__now-playing-bar, .main-nowPlayingBar-container {
           background:rgba(255,255,255,0.95) !important; color:#1d1d1f !important;
@@ -405,33 +508,61 @@
           color:#1d1d1f;
         }
         .main-card-card, [data-testid="card"], .view-homeShortcutsGrid-shortcut, .main-trackList-trackListRow:hover {
-          background:#ffffff !important; border-color:rgba(0,0,0,0.08) !important;
-          box-shadow:0 2px 10px rgba(0,0,0,0.05) !important;
+          background:#ffffff !important; border-color:rgba(0,0,0,0.08) !important; box-shadow:0 2px 10px rgba(0,0,0,0.05) !important;
         }
         .main-topBar-background, .main-topBar-overlay { background:rgba(245,245,247,0.94) !important; border-color:rgba(0,0,0,0.07) !important; }
         .main-entityHeader-backgroundColor, .main-actionBarBackground-background {
           background:linear-gradient(180deg, rgba(250,35,59,0.10), #f5f5f7 88%) !important;
         }
-        input, [data-testid="search-input"] { background:#ffffff !important; color:#1d1d1f !important; border:1px solid rgba(0,0,0,0.14) !important; }
+        /* Scoped away from Taurus dark overlay inputs so Apple Light never breaks panel/modal text fields */
+        input:not(#${PANEL_ID} input):not(.ts-modal input):not(#taurus-cmd-palette input),
+        [data-testid="search-input"] { background:#ffffff !important; color:#1d1d1f !important; border:1px solid rgba(0,0,0,0.14) !important; }
         [data-testid="control-button-playpause"], [data-testid="play-button"] > span { background:#fa233b !important; color:#ffffff !important; }
         [data-testid="control-button-playpause"] svg, [data-testid="play-button"] svg { color:#ffffff !important; fill:#ffffff !important; }
       `);
     } else if (local.themePreset === "spotifyClean") {
       rules.push(`
         :root { --taurus-glass-bg:#121212 !important; --taurus-glass-card:#181818 !important; --taurus-glass-border:rgba(255,255,255,0.06) !important; }
-        body::before, #${BG_VIDEO_ID} { opacity:0 !important; }
+        body::before, #${BG_VIDEO_ID}, #${WEBGL_BG_ID} { opacity:0 !important; }
         .Root__now-playing-bar { backdrop-filter:none !important; background:#121212 !important; }
       `);
-    } else if (local.animatedWallpaper) {
-      // Gently let the live animated wallpaper shine through TaurusGlass
+    } else if (local.animatedWallpaper || local.webglMesh) {
+      rules.push(`:root { --taurus-glass-bg:rgba(12,14,20,0.62) !important; }`);
+    }
+
+    // L6: Full Layout Presets
+    if (local.layoutPreset === "appleMusic") {
       rules.push(`
-        :root { --taurus-glass-bg:rgba(12,14,20,0.62) !important; }
+        .Root__now-playing-bar { margin:8px 16px 10px !important; border-radius:18px !important; border:1px solid rgba(255,255,255,0.12) !important; }
+        .main-card-card, [data-testid="card"] { border-radius:16px !important; }
+      `);
+    } else if (local.layoutPreset === "tidal") {
+      rules.push(`
+        :root { --spice-button:#00ffff !important; --text-bright-accent:#00ffff !important; --taurus-glass-bg:rgba(8,10,14,0.92) !important; }
+        .main-card-card, [data-testid="card"], .Root__now-playing-bar { border-radius:4px !important; }
+        .main-trackList-trackListRow { border-bottom:1px solid rgba(255,255,255,0.04) !important; }
+      `);
+    } else if (local.layoutPreset === "compact") {
+      rules.push(`
+        .main-trackList-trackListRow { height:40px !important; }
+        .Root__now-playing-bar { height:68px !important; padding:0 10px !important; }
+        .main-card-card { padding:8px !important; }
+      `);
+    } else if (local.layoutPreset === "winamp") {
+      rules.push(`
+        :root { --spice-button:#00ff66 !important; --text-bright-accent:#00ff66 !important; --taurus-glass-bg:#1a1d24 !important; --taurus-glass-card:#232730 !important; }
+        .Root__now-playing-bar { border:2px outset #4a5263 !important; background:linear-gradient(180deg,#2c313d,#181b22) !important; font-family:Consolas,monospace !important; }
+        .main-card-card, [data-testid="card"] { border-radius:2px !important; border:1px solid #3f4758 !important; }
       `);
     }
 
-    if (local.customFont) {
-      const f = local.customFont.replace(/["';{}]/g, "");
-      rules.push(`body, button, input, select { font-family: "${f}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important; }`);
+    // G3: Theme Studio overrides
+    const tsCss = buildThemeStudioCss();
+    if (tsCss) rules.push(tsCss);
+
+    // Font allowlist (prevents CSS injection)
+    if (local.customFont && ALLOWED_FONTS.has(local.customFont)) {
+      rules.push(`body, button, input, select { font-family: "${local.customFont}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important; }`);
     }
     if (!local.glassBackdrop && local.themePreset === "taurusGlass") {
       rules.push(`body::before { opacity:0 !important; } .Root__now-playing-bar { backdrop-filter:none !important; background:#121212 !important; }`);
@@ -439,15 +570,34 @@
     if (local.zenMode) {
       rules.push(`.Root__nav-bar, .Root__right-sidebar, .Root__globalNav { display:none !important; }`);
     }
-    if (local.hideHomeChips) {
+
+    // O1: Modular Bloat & Clutter Cleaner
+    const bl = local.bloat || {};
+    if (bl.homeChips || local.hideHomeChips) {
       rules.push(`[data-testid="home-page"] [role="list"][aria-label*="Filter"], .main-home-filterChipsContainer { display:none !important; }`);
     }
-    if (local.hideMerchConcerts) {
-      rules.push(`[data-testid="merch-shelf"], [data-testid="artist-merch-card"], [aria-label*="Merch"], [aria-label*="On Tour"], [aria-label*="Concerts"], section[aria-label*="Events"], section[aria-label*="Merch"] { display:none !important; }`);
+    if (bl.merch || local.hideMerchConcerts) {
+      rules.push(`[data-testid="merch-shelf"], [data-testid="artist-merch-card"], [aria-label*="Merch"], section[aria-label*="Merch"] { display:none !important; }`);
     }
-    if (local.hideVideosDj) {
+    if (bl.concerts || local.hideMerchConcerts) {
+      rules.push(`[aria-label*="On Tour"], [aria-label*="Concerts"], section[aria-label*="Events"], section[aria-label*="Live Events"] { display:none !important; }`);
+    }
+    if (bl.videos || local.hideVideosDj) {
       rules.push(`[data-testid="canvas-video"], [aria-label*="Music Videos"], section[aria-label*="Music videos"], [data-testid="short-form-video-carousel"] { display:none !important; }`);
     }
+    if (bl.podcasts) {
+      rules.push(`section[aria-label*="Podcasts"], section[aria-label*="Episodes"], a[href*="/show/"] { display:none !important; }`);
+    }
+    if (bl.audiobooks) {
+      rules.push(`section[aria-label*="Audiobooks"], a[href*="/audiobook/"] { display:none !important; }`);
+    }
+    if (bl.smartShuffle) {
+      rules.push(`[data-testid="enhance-button"], [aria-label*="Smart Shuffle"] { display:none !important; }`);
+    }
+    if (bl.nowPlayingRight) {
+      rules.push(`.Root__right-sidebar { display:none !important; }`);
+    }
+
     el.textContent = rules.join("\n");
   }
 
@@ -504,10 +654,20 @@
     return { loadSegmentsForEpisode, onProgress };
   })();
 
-  // ---- Config Export / Import ----
+  // ---- Config Export / Import (with Prototype-Pollution Guard) ----
+  function stripUnsafeKeys(obj) {
+    if (!obj || typeof obj !== "object") return {};
+    const out = Array.isArray(obj) ? [] : {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      out[k] = (v && typeof v === "object") ? stripUnsafeKeys(v) : v;
+    }
+    return out;
+  }
+
   function exportAllConfigJson() {
     const bundle = {
-      taurusSuiteVersion: "3.1.0",
+      taurusSuiteVersion: TAURUS_VER,
       exportedAt: new Date().toISOString(),
       dspConfig: state.config,
       localPrefs: { ...local, rgb: { ...local.rgb, hueKey: "" } },
@@ -527,9 +687,11 @@
     inp.onchange = async () => {
       const f = inp.files?.[0]; if (!f) return;
       try {
-        const parsed = JSON.parse(await f.text());
+        const parsed = stripUnsafeKeys(JSON.parse(await f.text()));
         if (parsed.localPrefs && typeof parsed.localPrefs === "object") {
-          local = { ...local, ...parsed.localPrefs };
+          const clean = parsed.localPrefs;
+          if (!ALLOWED_FONTS.has(clean.customFont || "")) clean.customFont = "";
+          local = { ...local, ...clean, sleepMinutes: 0, stopAfterTrack: false };
           saveLocalPrefs(); applyUiTweaks(); visualizer.sync();
         }
         if (parsed.dspConfig && typeof parsed.dspConfig === "object") pushConfig(parsed.dspConfig);
@@ -560,16 +722,18 @@
     const subEl = panelEl.querySelector("#ts-live-sub");
     if (subEl) {
       subEl.textContent = !state.connected
-        ? "Standalone Spicetify Mode (install version.dll for WASAPI DSP & Lossless)"
+        ? "Standalone Spicetify Mode (install native engine for WASAPI/CoreAudio DSP & Lossless)"
         : t.hookInstalled && t.framesProcessed > 0
-          ? `WASAPI · ${(t.sampleRate / 1000).toFixed(t.sampleRate % 1000 ? 1 : 0)} kHz · ${t.lastProcessUs} µs${sys.duckingActive ? " · DUCK" : ""}`
-          : "WASAPI v3.1 ready (Spotify.exe only)";
+          ? `${t.exclusiveActive ? "EXCLUSIVE" : "WASAPI"} · ${(t.sampleRate / 1000).toFixed(t.sampleRate % 1000 ? 1 : 0)} kHz/${t.bitsPerSample}b · ${t.lastProcessUs} µs${sys.duckingActive ? " · DUCK" : ""}${sys.gamingFullscreenActive ? " · GAME" : ""}`
+          : `WASAPI v${TAURUS_VER} ready${sys.safeModeActive ? " (SAFE MODE)" : ""}`;
     }
     const dotEl = panelEl.querySelector("#ts-live-dot");
     if (dotEl) dotEl.className = "ts-dot" + (state.connected && t.hookInstalled ? " live" : "");
     const badgesEl = panelEl.querySelector("#ts-live-badges");
     if (badgesEl) {
       let h = "";
+      if (sys.safeModeActive) h += `<span class="ts-badge-rec">SAFE</span>`;
+      if (t.exclusiveActive) h += `<span class="ts-badge-ll">BIT-PERFECT</span>`;
       if (ll.active) h += `<span class="ts-badge-ll">LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k</span>`;
       if (sys.recording) h += `<span class="ts-badge-rec">REC ${Math.round(sys.recordSec)}s</span>`;
       badgesEl.innerHTML = h;
@@ -577,30 +741,33 @@
     const footEl = panelEl.querySelector("#ts-live-blks");
     if (footEl) footEl.textContent = t.callbackCount ? `${t.callbackCount} blks` : (state.connected ? "idle" : "standalone");
 
-    // Live DJ meters update in-place without rebuilding DOM
-    const bpmEl = panelEl.querySelector("#ts-m-bpm");
-    if (bpmEl) bpmEl.textContent = state.meters.bpm > 0 ? `${Math.round(state.meters.bpm)} BPM` : "Detecting...";
-    const lufsEl = panelEl.querySelector("#ts-m-lufs");
-    if (lufsEl) lufsEl.textContent = state.meters.lufs > -65 ? `${state.meters.lufs.toFixed(1)} LUFS` : "-∞";
-    const pkEl = panelEl.querySelector("#ts-m-peak");
-    if (pkEl) pkEl.textContent = state.meters.truePeakDb > -80 ? `${state.meters.truePeakDb.toFixed(1)} dBFS` : "-∞";
-    const amEl = panelEl.querySelector("#ts-am-status");
-    if (amEl) amEl.textContent = djTools.getAutoMixStatus();
-    const motEl = panelEl.querySelector("#ts-motion-status");
-    if (motEl && typeof coverEngine?.getMotionStatusText === "function") {
-      motEl.textContent = coverEngine.getMotionStatusText();
+    // Live Audiophile & DJ meters update in-place without rebuilding DOM
+    const m = state.meters;
+    const setT = (sel, txt) => { const el = panelEl.querySelector(sel); if (el) el.textContent = txt; };
+    setT("#ts-m-bpm", m.bpm > 0 ? `${Math.round(m.bpm)} BPM` : "Detecting...");
+    setT("#ts-m-lufs", m.lufs > -65 ? `${m.lufs.toFixed(1)} LUFS` : "-∞");
+    setT("#ts-m-lufs-int", m.lufsIntegrated > -65 ? `${m.lufsIntegrated.toFixed(1)} LUFS` : "-∞");
+    setT("#ts-m-peak", m.truePeakDb > -80 ? `${m.truePeakDb.toFixed(1)} dBTP` : "-∞");
+    setT("#ts-m-dr", m.dynamicRangeDb > 0.1 ? `DR ${m.dynamicRangeDb.toFixed(1)} dB` : "--");
+    setT("#ts-m-phase", `${m.phaseCorr >= 0 ? "+" : ""}${Number(m.phaseCorr || 0).toFixed(2)}`);
+    const clipEl = panelEl.querySelector("#ts-m-clip");
+    if (clipEl) { clipEl.textContent = m.clipping ? "CLIP!" : "CLEAN"; clipEl.style.color = m.clipping ? "#f87171" : "#86efac"; }
+    if (typeof studioPro?.detectLiveChord === "function") {
+      setT("#ts-m-chord", studioPro.detectLiveChord(m.chroma));
     }
+    setT("#ts-am-status", djTools.getAutoMixStatus());
+    if (typeof coverEngine?.getMotionStatusText === "function") setT("#ts-motion-status", coverEngine.getMotionStatusText());
     const lyPrev = panelEl.querySelector("#ts-lyrics-preview");
-    if (lyPrev && typeof lyricsEngine?.renderPreviewHtml === "function") {
-      lyPrev.innerHTML = lyricsEngine.renderPreviewHtml();
-    }
+    if (lyPrev && typeof lyricsEngine?.renderPreviewHtml === "function") lyPrev.innerHTML = lyricsEngine.renderPreviewHtml();
   }
 
-  // ---- DSP API Sync + Auto-Device Profile Switching ----
+  // ---- DSP API Sync (Epoch-Guarded) + A2 Auto-Device Profile Switching (including on launch!) ----
   async function fetchState(forceRender = false) {
+    const startEpoch = configEpoch;
     const prevLlState = state.lossless.state;
     const prevLlActive = state.lossless.active;
     const prevRec = state.system.recording;
+    const prevGame = state.system.gamingFullscreenActive;
     const prevJobState = state.slsk.job?.state;
     const prevJobProg = Math.round((state.slsk.job?.progress || 0) * 100);
     const prevConnected = state.connected;
@@ -611,7 +778,10 @@
       const d = await res.json();
       state.connected = true;
       if (d.version) state.version = d.version;
-      if (d.config && !dragging) state.config = { ...state.config, ...d.config };
+      // Only merge polled config if no newer local pushConfig() occurred while GET was in flight.
+      if (d.config && !dragging && startEpoch === configEpoch && !pendingPatch) {
+        state.config = { ...state.config, ...d.config };
+      }
       if (d.telemetry) state.telemetry = d.telemetry;
       if (d.system) state.system = { ...state.system, ...d.system };
       if (Array.isArray(d.presets) && d.presets.length) state.presets = d.presets;
@@ -621,19 +791,27 @@
 
       const dev = state.system.audioDeviceName || "";
       if (dev && dev !== lastAutoDevice) {
-        const prev = lastAutoDevice;
         lastAutoDevice = dev;
-        if (prev && local.autoDeviceProfiles && local.deviceProfiles[dev]) {
+        if (local.autoDeviceProfiles && local.deviceProfiles[dev]) {
           applySnapshotByName(local.deviceProfiles[dev]);
         }
       }
+      if (prevGame !== state.system.gamingFullscreenActive) {
+        coverEngine.syncVisuals();
+        visualizer.sync();
+      }
       webJamBridge.sync();
+      visualizer.sync();
     } catch {
       state.connected = false;
+      webJamBridge.sync();
+      visualizer.sync();
     }
 
-    const slskBusyJob = ["searching", "queued", "downloading"].includes(state.slsk.job?.state) || (state.slsk.queue?.remaining > 0 && !state.slsk.queue?.paused);
-    if ((isOpen && (activeTab === "lossless" || activeTab === "system")) || slskBusyJob) {
+    const slskBusyJob = ["searching", "queued", "downloading"].includes(state.slsk.job?.state) ||
+      (state.slsk.queue?.remaining > 0 && !state.slsk.queue?.paused) ||
+      state.slsk.demucs?.running;
+    if ((isOpen && (activeTab === "lossless" || activeTab === "system" || activeTab === "reverb")) || slskBusyJob) {
       await losslessMgr.fetchSlsk();
     }
     syncButton();
@@ -651,36 +829,44 @@
   }
 
   function pushConfig(patch, rerender = true) {
+    configEpoch++;
     pendingPatch = { ...(pendingPatch || {}), ...patch };
     state.config = { ...state.config, ...patch };
     syncButton();
     if (rerender) safeRenderPanel(); else updateLivePanelIndicators();
 
     if (sendTimer) return;
-    sendTimer = setTimeout(async () => {
+    sendTimer = setTimeout(() => {
       sendTimer = null;
       const body = pendingPatch;
       pendingPatch = null;
+      const sendEpoch = configEpoch;
       if (!body) return;
-      try {
-        const res = await fetch(`${API}/api/config`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-        });
-        if (res.ok) {
-          const d = await res.json();
-          state.connected = true;
-          if (d.config && !dragging) state.config = { ...state.config, ...d.config };
-          if (d.telemetry) state.telemetry = d.telemetry;
-          if (d.system) state.system = { ...state.system, ...d.system };
-          if (Array.isArray(d.irFiles)) state.irFiles = d.irFiles;
-          if (d.webJam) state.webJam = d.webJam;
-          if (d.lossless) state.lossless = { ...state.lossless, ...d.lossless };
+      // Serialize POSTs through configChain so rapid tweaks arrive in exact causal order.
+      configChain = configChain.then(async () => {
+        try {
+          const res = await fetch(`${API}/api/config`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+          });
+          if (res.ok) {
+            const d = await res.json();
+            state.connected = true;
+            if (d.config && !dragging && sendEpoch === configEpoch && !pendingPatch) {
+              state.config = { ...state.config, ...d.config };
+            }
+            if (d.telemetry) state.telemetry = d.telemetry;
+            if (d.system) state.system = { ...state.system, ...d.system };
+            if (Array.isArray(d.irFiles)) state.irFiles = d.irFiles;
+            if (d.webJam) state.webJam = d.webJam;
+            if (d.lossless) state.lossless = { ...state.lossless, ...d.lossless };
+            webJamBridge.sync();
+          }
+        } catch {
+          state.connected = false;
           webJamBridge.sync();
         }
-      } catch {
-        state.connected = false;
-      }
-      syncButton();
-      updateLivePanelIndicators();
+        syncButton();
+        updateLivePanelIndicators();
+      });
     }, 35);
   }

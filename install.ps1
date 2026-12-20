@@ -17,7 +17,7 @@ $SlskDst = Join-Path $TaurusDataDir "soulseek_helper.py"
 
 $BundleScript = Join-Path $Root "scripts\bundle_ext.py"
 if (Test-Path $BundleScript) {
-    Write-Host "==> Bundling Spicetify v3.2 extension..."
+    Write-Host "==> Bundling Spicetify v4.0 extension..."
     python $BundleScript
     if ($LASTEXITCODE -ne 0) { throw "bundle_ext.py failed" }
     $ExtSrc = Join-Path $Root "spicetify\taurus-suite.js"
@@ -36,7 +36,7 @@ Get-CimInstance Win32_Process -Filter "Name LIKE 'python%' AND CommandLine LIKE 
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 800
 
-Write-Host "==> Installing Taurus Audio Suite v3.1 WASAPI + Lossless DLL to $DllDst"
+Write-Host "==> Installing Taurus Audio Suite v4.0 WASAPI + Lossless DLL to $DllDst"
 Copy-Item -Force $DllSrc $DllDst
 
 Write-Host "==> Installing Soulseek Lossless helper to $SlskDst"
@@ -66,7 +66,7 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 $Bypass = if ($IsAdmin) { "--bypass-admin" } else { "" }
 
 $HasBackup = Test-Path (Join-Path $env:APPDATA "spicetify\Backup\xpui.spa")
-Write-Host "==> Configuring Spicetify (TaurusGlass + Taurus Suite v3.1)..."
+Write-Host "==> Configuring Spicetify (TaurusGlass + Taurus Suite v4.0)..."
 if ($Bypass) {
     & spicetify config extensions taurus-reverb.js- $Bypass 2>$null
     & spicetify config extensions taurus-suite.js $Bypass
@@ -92,4 +92,4 @@ try {
     Write-Host "    (Firewall rule skipped: $($_.Exception.Message))"
 }
 
-Write-Host "==> Taurus Suite v3.1 installed cleanly."
+Write-Host "==> Taurus Suite v4.0 installed cleanly."

@@ -23,7 +23,12 @@ void PushWebJamCommand(const std::string& jsonCmd);
 inline void EnqueueWebJamCommandJson(const std::string& jsonCmd) { PushWebJamCommand(jsonCmd); }
 std::string DrainWebJamCommandsJson();
 
-// #46 LAN Audio Streaming (GET /stream.wav on Web Jam server)
+// H2: Shared Listen Together room chat + live listener count.
+void PushWebJamChat(const std::string& user, const std::string& text);
+std::string GetWebJamChatJson();
+int GetWebJamStreamClients();
+
+// LAN Audio Streaming (GET /stream.wav on Web Jam server)
 void SetLanStreamEnabled(bool enabled);
 void PublishLanStreamSamples(const float* interleaved, uint32_t frames, uint32_t stride, uint32_t sampleRate);
 

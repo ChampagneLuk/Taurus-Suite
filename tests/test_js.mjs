@@ -1,0 +1,231 @@
+// Unit tests for Taurus Suite v4.0 bundled JavaScript algorithms & security/regression checks.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+const bundlePath = path.join(ROOT, "dist", "taurus-suite.js");
+const src = fs.readFileSync(bundlePath, "utf8");
+
+// 1. Regression check: ZERO window.prompt() calls (root cause of AutoEQ copy-paste bug in CEF)
+assert.equal(src.includes("window.prompt("), false, "Bundle must not contain window.prompt() calls");
+
+// 2. Regression check: panel CSS re-enables user-select:text on inputs/textareas
+assert.ok(src.includes("user-select:text !important"), "Bundle must enable user-select:text on editable fields");
+
+// 3. Regression check: Apple Light input rule excludes Taurus panel & modal
+assert.ok(src.includes("input:not(#${PANEL_ID} input):not(.ts-modal input)"), "Apple Light must not restyle Taurus panel inputs");
+
+// 4. Regression check: global dragging safety reset on pointerup/blur
+assert.ok(src.includes('window.addEventListener("pointerup", clearDrag)'), "Global dragging reset missing");
+
+// 5. Regression check: no wildcard unsafe window.open without noopener
+for (const m of src.matchAll(/window\.open\([^)]*\)/g)) {
+  const call = m[0];
+  if (call.includes("https://")) {
+    assert.ok(call.includes("noopener"), `External window.open missing noopener: ${call}`);
+  }
+}
+
+// 6. Execute key pure functions directly from the source modules inside an isolated VM sandbox
+const coreSrc = fs.readFileSync(path.join(ROOT, "spicetify", "src", "01_core.js"), "utf8");
+const pbSrc = fs.readFileSync(path.join(ROOT, "spicetify", "src", "02_playback_lib.js"), "utf8");
+const lySrc = fs.readFileSync(path.join(ROOT, "spicetify", "src", "03_lyrics_visuals.js"), "utf8");
+const proSrc = fs.readFileSync(path.join(ROOT, "spicetify", "src", "05_studio_pro.js"), "utf8");
+
+const sandbox = {
+  window: { addEventListener: () => {} },
+  document: {
+    activeElement: null,
+    head: { appendChild: () => {} },
+    body: { appendChild: () => {}, prepend: () => {}, contains: () => false },
+    createElement: () => ({ style: {}, addEventListener: () => {}, canPlayType: () => "", querySelector: () => null, querySelectorAll: () => [] }),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+  navigator: {},
+  localStorage: { getItem: () => null, setItem: () => {} },
+  fetch: async () => ({ ok: false }),
+  performance: { now: () => 0 },
+  setTimeout, clearTimeout, setInterval, clearInterval,
+  URL, URLSearchParams, Map, Set, Float32Array, Math, Date, Number, String, Array, Object, JSON, RegExp, Error, Promise,
+  Spicetify: { showNotification: () => {} },
+  console,
+};
+
+const harness = `
+${coreSrc}
+${pbSrc}
+${lySrc}
+${proSrc}
+globalThis.__exports = {
+  escHtml, cleanSpotifyUrl, stripUnsafeKeys,
+  findLocalMatch: losslessMgr.findLocalMatch,
+  normalizeTrackUri: webJamBridge.normalizeTrackUri,
+  parseLrc: lyricsEngine.parseLrc,
+  offlineRomanize: (s) => lyricsEngine.parseLrc("[00:01.00] " + s)[0]?.rom || "",
+  parseAutoEqOrRew: studioPro.parseAutoEqOrRew,
+  detectLiveChord: studioPro.detectLiveChord,
+  binomP: studioPro.abx.binomP,
+  setLosslessFiles: (arr) => { state.losslessFiles = arr; },
+};
+`;
+
+const ctx = vm.createContext(sandbox);
+vm.runInContext(harness, ctx);
+const ex = ctx.__exports;
+
+// 6a. escHtml escapes single quotes & HTML metacharacters
+assert.equal(ex.escHtml(`<a href="'x'">&`), "&lt;a href=&quot;&#39;x&#39;&quot;&gt;&amp;");
+
+// 6b. cleanSpotifyUrl strips ?si= and preserves path
+assert.equal(
+  ex.cleanSpotifyUrl("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc123&utm_source=copy"),
+  "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+);
+
+// 6c. normalizeTrackUri enforces strict 22-char base62 ID
+assert.equal(ex.normalizeTrackUri("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=1"), "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
+assert.equal(ex.normalizeTrackUri("spotify:track:bad"), null);
+
+// 6d. AutoEQ GraphicEQ parser (with BOM, Unicode minus \u2212, and 0 Hz NaN-guard!)
+const gRes = ex.parseAutoEqOrRew("\uFEFFGraphicEQ: 0 -5.0; 25 \u22123.5; 1000 2.0; 16000 \u22121.5");
+assert.equal(gRes.mode, "graphic");
+assert.equal(gRes.eqGains.length, 15);
+assert.ok(gRes.eqGains.every((v) => Number.isFinite(v)), "GraphicEQ produced NaN!");
+assert.equal(gRes.eqGains[0], -3.5);
+assert.equal(gRes.eqGains[8], 2.0);
+assert.equal(gRes.eqGains[14], -1.5);
+
+// 6e. AutoEQ ParametricEQ.txt + REW parser (Unicode minus, LS/PK/HS filters, preamp)
+const pRes = ex.parseAutoEqOrRew(`
+Preamp: -4.2 dB
+Filter 1: ON LS Fc 105 Hz Gain 3.5 dB Q 0.71
+Filter 2: ON PK Fc 210 Hz Gain \u22122.4 dB Q 1.40
+Filter 3: ON HS Fc 10000 Hz Gain 1.8 dB Q 0.71
+Filter 4: OFF PK Fc 500 Hz Gain 5.0 dB Q 2.0
+`);
+assert.equal(pRes.mode, "peq");
+assert.equal(pRes.peqPreampDb, -4.2);
+assert.equal(pRes.peqBands[0].type, 1);
+assert.equal(pRes.peqBands[1].gainDb, -2.4);
+assert.equal(pRes.peqBands[2].type, 2);
+assert.equal(pRes.peqBands[3].enabled, false);
+
+// 6f. Unicode findLocalMatch (Japanese & Cyrillic titles must NOT collapse to empty strings!)
+ex.setLosslessFiles([
+  { name: "YOASOBI - アイドル.flac", durationSec: 213 },
+  { name: "Кино - Группа крови.flac", durationSec: 285 },
+]);
+assert.equal(ex.findLocalMatch({ rawTitle: "アイドル", artist: "YOASOBI", durationSec: 213 }), "YOASOBI - アイドル.flac");
+assert.equal(ex.findLocalMatch({ rawTitle: "Группа крови", artist: "Кино", durationSec: 285 }), "Кино - Группа крови.flac");
+
+// 6g. E1 ELRC word-by-word timestamp parser
+const lrc = ex.parseLrc("[00:12.50] <00:12.50>Hello <00:13.20>world");
+assert.equal(lrc.length, 1);
+assert.equal(lrc[0].words.length, 2);
+assert.equal(lrc[0].words[1].text, "world");
+assert.equal(Math.round(lrc[0].words[1].ms), 13200);
+
+// 6h. J3 Live Chord detector (A minor triad = A(9), C(0), E(4))
+const chromaAm = [0.95, 0, 0, 0, 0.9, 0, 0, 0, 0, 1.0, 0, 0];
+assert.ok(ex.detectLiveChord(chromaAm).startsWith("Am"), `Expected Am, got ${ex.detectLiveChord(chromaAm)}`);
+
+// 6i. C6 Exact Binomial ABX p-value (10/10 hits -> 1/1024 = 0.0009765625)
+assert.ok(Math.abs(ex.binomP(10, 10) - 1 / 1024) < 1e-6);
+assert.equal(ex.binomP(0, 10), 1.0);
+
+// 6j. Prototype-pollution sanitizer
+const dirty = JSON.parse('{"__proto__":{"polluted":true},"ok":1}');
+const clean = ex.stripUnsafeKeys(dirty);
+assert.equal(Object.prototype.hasOwnProperty.call(clean, "__proto__"), false);
+assert.equal(clean.ok, 1);
+
+// 7. Full bundled UI render & cross-module export smoke test across all 8 tabs (connected + standalone)
+{
+  const noop = () => {};
+  function fakeEl(tag) {
+    return {
+      tagName: (tag || "DIV").toUpperCase(),
+      style: {},
+      classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+      appendChild: noop, append: noop, prepend: noop, remove: noop,
+      setAttribute: noop, addEventListener: noop, removeEventListener: noop,
+      querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ width: 200, height: 60, left: 0, top: 0 }),
+      getContext: () => null, canPlayType: () => "",
+      dataset: {}, innerHTML: "", textContent: "", value: "", children: [],
+      scrollTop: 0, isConnected: true, focus: noop, select: noop,
+    };
+  }
+  const probeIdx = src.lastIndexOf("mount();");
+  assert.ok(probeIdx > 0, "Bundle missing mount() entrypoint");
+  const instrumented = src.slice(0, probeIdx) + `
+    globalThis.__smoke = {
+      exports: { losslessMgr, djTools, playStats, ambientEngine, sponsorBlock, coverEngine, lyricsEngine, visualizer, fullscreenView, floatingPipBar, webglBackdrop, webJamBridge, studioPro, librarySocial },
+      renderAllTabs(connected) {
+        state.connected = connected;
+        state.telemetry = connected ? { sampleRate: 48000, channels: 2, bitsPerSample: 32, callbackCount: 12, lastProcessUs: 90, hookInstalled: true, exclusiveActive: false } : {};
+        state.system = { audioDeviceName: "Test DAC", audioDeviceId: "dev1", safeModeActive: false, discordConnected: false, duckingActive: false, lastTrimFreedMb: 0, cacheSizeMb: 0 };
+        state.presets = [{ index: 0, name: "Ambient", mix: 12, decay: 0.4 }];
+        state.irFiles = ["Studio.wav"];
+        state.audioDevices = [{ id: "dev1", name: "Test DAC", isDefault: true }];
+        state.lossless = { active: false, state: "idle" };
+        state.losslessFiles = [{ name: "Track.flac", bitDepth: 16, sampleRate: 44100, sizeBytes: 24000000, deletable: true }];
+        state.extraLosslessDirs = [];
+        state.slsk = { available: connected, configured: false, queue: {}, job: {}, scrobble: {}, tunnel: {} };
+        state.webJam = { running: connected, streamClients: 0, urls: ["http://127.0.0.1:49732"] };
+        buildPanel();
+        for (const t of ["reverb", "spatial", "lossless", "ambient", "dj", "lyrics", "stats", "system"]) {
+          activeTab = t;
+          renderPanel(false);
+        }
+      },
+    };
+  ` + src.slice(probeIdx);
+
+  const uiSandbox = {
+    console, Math, Date, JSON, Object, Array, String, Number, Boolean, RegExp, Map, Set, Promise, Error,
+    Float32Array, URL, URLSearchParams, encodeURIComponent, decodeURIComponent, parseInt, parseFloat, isFinite, isNaN,
+    setTimeout: () => 1, clearTimeout: noop, setInterval: () => 1, clearInterval: noop,
+    requestAnimationFrame: () => 1, cancelAnimationFrame: noop,
+    addEventListener: noop, removeEventListener: noop,
+    MutationObserver: class { observe() {} disconnect() {} },
+    Image: class { set src(_) {} },
+    AudioContext: null, webkitAudioContext: null,
+    performance: { now: () => 0 },
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}), text: () => Promise.resolve("") }),
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    navigator: { clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") }, mediaDevices: {} },
+    document: {
+      head: fakeEl("head"), body: fakeEl("body"), documentElement: fakeEl("html"),
+      createElement: (t) => fakeEl(t), getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+      addEventListener: noop, removeEventListener: noop, activeElement: null,
+    },
+    Spicetify: {
+      Playbar: { Button: function() { this.element = fakeEl("button"); } },
+      Player: {
+        data: { item: { uri: "spotify:track:4cOdK2wGLETKBW3PvgPWqT", name: "Song", artists: [{ name: "Artist" }], album: { name: "Album", images: [{ url: "https://i.scdn.co/image/test" }] }, duration: { milliseconds: 200000 } } },
+        addEventListener: noop, getProgress: () => 12000, getDuration: () => 200000, isPlaying: () => true,
+      },
+      showNotification: noop, Platform: {}, CosmosAsync: { get: () => Promise.resolve({}), post: () => Promise.resolve({}) }, Queue: {},
+    },
+  };
+  uiSandbox.window = uiSandbox;
+  uiSandbox.globalThis = uiSandbox;
+  vm.runInNewContext(instrumented, uiSandbox);
+
+  for (const [modName, obj] of Object.entries(uiSandbox.__smoke.exports)) {
+    const re = new RegExp(`\\b${modName}\\.([a-zA-Z0-9_]+)`, "g");
+    for (const m of src.matchAll(re)) {
+      assert.ok(m[1] in obj, `Missing runtime export: ${modName}.${m[1]}`);
+    }
+  }
+  uiSandbox.__smoke.renderAllTabs(false);
+  uiSandbox.__smoke.renderAllTabs(true);
+}
+
+console.log("ALL TAURUS SUITE v4.0 FRONTEND JS UNIT & REGRESSION TESTS PASSED");

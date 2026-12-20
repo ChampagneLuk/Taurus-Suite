@@ -1,6 +1,7 @@
 #include "lossless_engine.h"
 #include "log_util.h"
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -8,6 +9,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define DR_FLAC_IMPLEMENTATION
 #define DR_FLAC_NO_OGG
@@ -15,10 +21,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace taurus {
@@ -26,17 +38,47 @@ namespace taurus {
 namespace {
 
 constexpr uint32_t kCoarseFactor = 16;
-constexpr uint32_t kRingFrames = 1u << 19; // 524,288 frames (~10.9s @ 48kHz, ~11.9s @ 44.1kHz)
+constexpr uint32_t kRingFrames = 1u << 19; // 524,288 frames (~10.9s @ 48kHz)
 constexpr uint32_t kRingMask = kRingFrames - 1;
 constexpr uint32_t kReadChunk = 8192;
 constexpr double kAnchorSeconds = 3.0;
 constexpr float kMinMatchScore = 0.78f;
 
-// --- Unified stereo float32 streaming reader for FLAC (dr_flac) and WAV ---
+inline void SleepMs(int ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+std::wstring Utf8ToW(const std::string& s) {
+    if (s.empty()) return {};
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+    return w;
+#else
+    return std::wstring(s.begin(), s.end());
+#endif
+}
+
+std::string WToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+#ifdef _WIN32
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string s(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
+#else
+    return std::string(w.begin(), w.end());
+#endif
+}
+
+// --- Unified cross-platform stereo float32 streaming reader for FLAC (dr_flac) and WAV ---
 struct LosslessReader {
     enum Kind { None, Flac, Wav } kind = None;
     drflac* flac = nullptr;
-    HANDLE wavHandle = INVALID_HANDLE_VALUE;
+    FILE* wavFile = nullptr;
     uint32_t wavDataOffset = 0;
     uint32_t wavFmtTag = 0;
     uint32_t wavBits = 0;
@@ -59,14 +101,21 @@ struct LosslessReader {
 
     void Close() {
         if (flac) { drflac_close(flac); flac = nullptr; }
-        if (wavHandle != INVALID_HANDLE_VALUE) { CloseHandle(wavHandle); wavHandle = INVALID_HANDLE_VALUE; }
+        if (wavFile) { std::fclose(wavFile); wavFile = nullptr; }
         kind = None;
     }
 
     static bool HasExtI(const std::wstring& p, const wchar_t* ext) {
         size_t el = wcslen(ext);
         if (p.size() < el) return false;
-        return _wcsicmp(p.c_str() + p.size() - el, ext) == 0;
+        for (size_t i = 0; i < el; ++i) {
+            wchar_t a = p[p.size() - el + i];
+            wchar_t b = ext[i];
+            if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+            if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+            if (a != b) return false;
+        }
+        return true;
     }
 
     bool Open(const std::wstring& path, double targetRate) {
@@ -74,7 +123,12 @@ struct LosslessReader {
         outRate = (targetRate >= 8000.0 && targetRate <= 384000.0) ? targetRate : 48000.0;
 
         if (HasExtI(path, L".flac")) {
+#ifdef _WIN32
             flac = drflac_open_file_w(path.c_str(), nullptr);
+#else
+            std::string p8 = WToUtf8(path);
+            flac = drflac_open_file(p8.c_str(), nullptr);
+#endif
             if (!flac) return false;
             if (flac->channels < 1 || flac->channels > 8 || flac->sampleRate < 8000 || flac->totalPCMFrameCount == 0) {
                 Close();
@@ -90,38 +144,69 @@ struct LosslessReader {
         }
 
         if (HasExtI(path, L".wav")) {
-            wavHandle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (wavHandle == INVALID_HANDLE_VALUE) return false;
-            uint8_t hdr[4096];
-            DWORD got = 0;
-            if (!ReadFile(wavHandle, hdr, sizeof(hdr), &got, nullptr) || got < 44) { Close(); return false; }
-            if (std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) { Close(); return false; }
+#ifdef _WIN32
+            if (_wfopen_s(&wavFile, path.c_str(), L"rb") != 0) wavFile = nullptr;
+#else
+            std::string p8 = WToUtf8(path);
+            wavFile = std::fopen(p8.c_str(), "rb");
+#endif
+            if (!wavFile) return false;
+#ifdef _WIN32
+            _fseeki64(wavFile, 0, SEEK_END);
+            int64_t fileBytes = _ftelli64(wavFile);
+            _fseeki64(wavFile, 0, SEEK_SET);
+#else
+            fseeko(wavFile, 0, SEEK_END);
+            int64_t fileBytes = static_cast<int64_t>(ftello(wavFile));
+            fseeko(wavFile, 0, SEEK_SET);
+#endif
+            if (fileBytes < 44) { Close(); return false; }
+            uint8_t riff[12];
+            if (std::fread(riff, 1, 12, wavFile) != 12) { Close(); return false; }
+            if (std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) { Close(); return false; }
 
             uint16_t tag = 0, ch = 0, bits = 0;
-            uint32_t sr = 0, dataOff = 0, dataSz = 0;
-            size_t pos = 12;
-            while (pos + 8 <= got) {
+            uint32_t sr = 0;
+            uint64_t dataOff = 0, dataSz = 0;
+            int64_t pos = 12;
+            while (pos + 8 <= fileBytes) {
+                uint8_t chdr[8];
+#ifdef _WIN32
+                if (_fseeki64(wavFile, pos, SEEK_SET) != 0) break;
+#else
+                if (fseeko(wavFile, static_cast<off_t>(pos), SEEK_SET) != 0) break;
+#endif
+                if (std::fread(chdr, 1, 8, wavFile) != 8) break;
                 uint32_t sz = 0;
-                std::memcpy(&sz, hdr + pos + 4, 4);
-                if (std::memcmp(hdr + pos, "fmt ", 4) == 0 && pos + 8 + 16 <= got) {
-                    std::memcpy(&tag, hdr + pos + 8, 2);
-                    std::memcpy(&ch, hdr + pos + 10, 2);
-                    std::memcpy(&sr, hdr + pos + 12, 4);
-                    std::memcpy(&bits, hdr + pos + 22, 2);
-                    if (tag == 0xFFFE && pos + 40 <= got) std::memcpy(&tag, hdr + pos + 32, 2);
-                } else if (std::memcmp(hdr + pos, "data", 4) == 0) {
-                    dataOff = static_cast<uint32_t>(pos + 8);
-                    dataSz = sz;
+                std::memcpy(&sz, chdr + 4, 4);
+                int64_t nextPos = pos + 8 + static_cast<int64_t>(sz) + static_cast<int64_t>(sz & 1u);
+                if (nextPos <= pos || pos + 8 > fileBytes) break;
+
+                if (std::memcmp(chdr, "fmt ", 4) == 0 && sz >= 16) {
+                    uint8_t fbuf[40]{};
+                    size_t toRd = std::min<size_t>(sz, sizeof(fbuf));
+                    if (std::fread(fbuf, 1, toRd, wavFile) >= 16) {
+                        std::memcpy(&tag, fbuf + 0, 2);
+                        std::memcpy(&ch, fbuf + 2, 2);
+                        std::memcpy(&sr, fbuf + 4, 4);
+                        std::memcpy(&bits, fbuf + 14, 2);
+                        if (tag == 0xFFFE && toRd >= 40) std::memcpy(&tag, fbuf + 24, 2);
+                    }
+                } else if (std::memcmp(chdr, "data", 4) == 0) {
+                    dataOff = static_cast<uint64_t>(pos + 8);
+                    uint64_t avail = static_cast<uint64_t>(fileBytes - (pos + 8));
+                    dataSz = std::min<uint64_t>(sz, avail);
                     break;
                 }
-                pos += 8 + sz + (sz & 1u);
+                pos = nextPos;
             }
-            if (!dataOff || !dataSz || ch < 1 || ch > 8 || sr < 8000 || (bits != 16 && bits != 24 && bits != 32)) {
+            bool validTag = (tag == 3 && bits == 32) || (tag == 1 && (bits == 16 || bits == 24 || bits == 32));
+            if (!dataOff || !dataSz || !validTag || ch < 1 || ch > 8 || sr < 8000 || sr > 384000) {
                 Close();
                 return false;
             }
             kind = Wav;
-            wavDataOffset = dataOff;
+            wavDataOffset = static_cast<uint32_t>(std::min<uint64_t>(dataOff, 0xFFFFFFFFULL));
             wavFmtTag = tag;
             wavBits = bits;
             wavChannels = ch;
@@ -133,9 +218,11 @@ struct LosslessReader {
             srcTotalFrames = wavTotalFrames;
             wavCursor = 0;
             outTotalFrames = static_cast<uint64_t>(std::llround(static_cast<double>(srcTotalFrames) * (outRate / srcRate)));
-            LARGE_INTEGER seekPos{};
-            seekPos.QuadPart = wavDataOffset;
-            SetFilePointerEx(wavHandle, seekPos, nullptr, FILE_BEGIN);
+#ifdef _WIN32
+            _fseeki64(wavFile, static_cast<int64_t>(dataOff), SEEK_SET);
+#else
+            fseeko(wavFile, static_cast<off_t>(dataOff), SEEK_SET);
+#endif
             return srcTotalFrames > 0;
         }
         return false;
@@ -164,16 +251,19 @@ struct LosslessReader {
             uint32_t bps = wavBits / 8;
             uint32_t stride = wavChannels * bps;
             if (doSeek || wavCursor != srcStart) {
-                LARGE_INTEGER sp{};
-                sp.QuadPart = static_cast<LONGLONG>(wavDataOffset) + static_cast<LONGLONG>(srcStart) * stride;
-                if (!SetFilePointerEx(wavHandle, sp, nullptr, FILE_BEGIN)) return 0;
+                int64_t off = static_cast<int64_t>(wavDataOffset) + static_cast<int64_t>(srcStart) * stride;
+#ifdef _WIN32
+                if (_fseeki64(wavFile, off, SEEK_SET) != 0) return 0;
+#else
+                if (fseeko(wavFile, static_cast<off_t>(off), SEEK_SET) != 0) return 0;
+#endif
                 wavCursor = srcStart;
             }
             size_t needBytes = static_cast<size_t>(count) * stride;
             if (tmpBytes.size() < needBytes) tmpBytes.resize(needBytes);
-            DWORD rd = 0;
-            if (!ReadFile(wavHandle, tmpBytes.data(), static_cast<DWORD>(needBytes), &rd, nullptr) || rd < stride) return 0;
-            uint32_t got = rd / stride;
+            size_t rd = std::fread(tmpBytes.data(), 1, needBytes, wavFile);
+            if (rd < stride) return 0;
+            uint32_t got = static_cast<uint32_t>(rd / stride);
             wavCursor += got;
 
             auto dec = [&](const uint8_t* p) -> float {
@@ -198,8 +288,6 @@ struct LosslessReader {
         return 0;
     }
 
-    // Reads frames at outRate: bit-exact when rates match; 16-tap Blackman-windowed sinc
-    // (anti-aliased for 96k/192k -> 44.1k/48k downsampling) for playback, or fast linear for coarse scan.
     uint32_t ReadOut(uint64_t outStart, uint32_t count, float* outL, float* outR, bool doSeek, bool fastLinear = false) {
         if (outStart >= outTotalFrames || count == 0) return 0;
         if (outStart + count > outTotalFrames) count = static_cast<uint32_t>(outTotalFrames - outStart);
@@ -273,7 +361,7 @@ struct LosslessReader {
     }
 };
 
-// --- Capture state (written by WASAPI audio thread when armed) ---
+// --- Capture state ---
 enum CapState : int { CapIdle = 0, CapArmed = 1, CapFull = 2 };
 std::vector<float> g_capBuf;
 std::atomic<int> g_capState{CapIdle};
@@ -284,7 +372,7 @@ uint64_t g_capNextFrame = 0;
 uint64_t g_capEpoch = 0;
 double g_capRate = 48000.0;
 
-// --- Lock-free stereo PCM ring (static lifetime, never freed while audio runs) ---
+// --- Lock-free stereo PCM ring ---
 float g_ringL[kRingFrames]{};
 float g_ringR[kRingFrames]{};
 std::atomic<uint64_t> g_ringStart{0};
@@ -303,39 +391,28 @@ std::atomic<double> g_playRate{48000.0};
 std::atomic<uint64_t> g_latestSourceFrame{0};
 std::atomic<uint64_t> g_latestSourceEpoch{0};
 std::atomic<uint32_t> g_losslessSpeedBits{0x3F800000u}; // 1.0f
+std::atomic<int> g_abxMode{0}; // C6: 0=Normal, 1=ForceSpotifyDry, 2=ForceLossless
 double g_varispeedCursor = 0.0;
 bool g_varispeedActive = false;
 float g_crossfade = 0.0f;
 
-// --- Status & Worker Threads ---
-SRWLOCK g_metaLock = SRWLOCK_INIT;
-SRWLOCK g_ctrlLock = SRWLOCK_INIT;
+// --- Status, Extra Folder Index & Worker Threads ---
+std::mutex g_metaLock;
+std::mutex g_ctrlLock;
 LosslessStatus g_status;
-HANDLE g_workerThread = nullptr;
+std::thread g_workerThread;
 std::atomic<int> g_activeWriters{0};
-
-struct AnchorJob {
-    std::string filename;
-    double hintSec = -1.0;
-    uint64_t generation = 0;
-};
-
-struct WriterJob {
-    std::wstring path;
-    double rate = 48000.0;
-    uint64_t startFrame = 0;
-    uint64_t generation = 0;
-};
+// Safe key -> full path registry populated by ListLosslessFiles() so external NAS/music folders work without path traversal
+std::unordered_map<std::string, std::wstring> g_fileRegistry;
 
 inline uint32_t F2U(float f) { uint32_t u = 0; std::memcpy(&u, &f, 4); return u; }
 inline float U2F(uint32_t u) { float f = 0; std::memcpy(&f, &u, 4); return f; }
 
 void SetStatus(const std::string& st, const std::string& err = "") {
-    AcquireSRWLockExclusive(&g_metaLock);
+    std::lock_guard<std::mutex> lk(g_metaLock);
     g_status.state = st;
     g_status.active = (st == "playing");
     g_status.error = err;
-    ReleaseSRWLockExclusive(&g_metaLock);
 }
 
 float NormalizedMatch(const float* a, const float* b, uint32_t n, float* outGain) {
@@ -350,34 +427,41 @@ float NormalizedMatch(const float* a, const float* b, uint32_t n, float* outGain
     return (aa > 1e-12 && bb > 1e-12) ? static_cast<float>(cc / std::sqrt(aa * bb)) : 0.0f;
 }
 
-DWORD WINAPI RingWriterProc(LPVOID param) {
-    std::unique_ptr<WriterJob> job(static_cast<WriterJob*>(param));
+void RingWriterLoop(std::wstring path, double rate, uint64_t startFrame, uint64_t generation) {
     LosslessReader reader;
-    if (!reader.Open(job->path, job->rate)) {
+    if (!reader.Open(path, rate)) {
         LogPrintf("lossless writer: failed to reopen file");
         g_activeWriters.fetch_sub(1, std::memory_order_release);
-        return 1;
+        return;
     }
     std::vector<float> l(kReadChunk), r(kReadChunk);
-    uint64_t end = job->startFrame;
+    uint64_t end = startFrame;
     bool needSeek = true;
 
-    while (g_generation.load(std::memory_order_acquire) == job->generation) {
+    while (g_generation.load(std::memory_order_acquire) == generation) {
         uint64_t reading = std::max(g_readAt.load(std::memory_order_relaxed), g_ringStart.load(std::memory_order_relaxed));
-        if (reading > end + static_cast<uint64_t>(job->rate)) {
-            end = reading + static_cast<uint64_t>(job->rate * 0.25);
+        if (reading > end + static_cast<uint64_t>(rate)) {
+            end = reading + static_cast<uint64_t>(rate * 0.25);
             g_ringStart.store(end, std::memory_order_release);
             g_ringEnd.store(end, std::memory_order_release);
             needSeek = true;
         }
         if (end + kReadChunk > reading + kRingFrames - kReadChunk) {
-            Sleep(20);
+            SleepMs(20);
             continue;
         }
         uint32_t got = reader.ReadOut(end, kReadChunk, l.data(), r.data(), needSeek);
         if (got == 0) break;
         needSeek = false;
 
+        // Advance ringStart BEFORE overwriting ring slots so audio reader never sees torn data
+        uint64_t nextEnd = end + got;
+        if (nextEnd > kRingFrames) {
+            uint64_t minStart = nextEnd - kRingFrames;
+            if (g_ringStart.load(std::memory_order_relaxed) < minStart) {
+                g_ringStart.store(minStart, std::memory_order_release);
+            }
+        }
         uint32_t idx = static_cast<uint32_t>(end & kRingMask);
         uint32_t first = std::min(got, kRingFrames - idx);
         std::memcpy(g_ringL + idx, l.data(), first * sizeof(float));
@@ -386,53 +470,65 @@ DWORD WINAPI RingWriterProc(LPVOID param) {
             std::memcpy(g_ringL, l.data() + first, (got - first) * sizeof(float));
             std::memcpy(g_ringR, r.data() + first, (got - first) * sizeof(float));
         }
-        end += got;
-        if (end > kRingFrames) {
-            uint64_t minStart = end - kRingFrames;
-            if (g_ringStart.load(std::memory_order_relaxed) < minStart) {
-                g_ringStart.store(minStart, std::memory_order_release);
-            }
-        }
+        end = nextEnd;
         g_ringEnd.store(end, std::memory_order_release);
     }
 
+    if (g_generation.load(std::memory_order_acquire) == generation) {
+        // Reached EOF cleanly; let audio thread drain remaining ring then go idle
+        while (g_generation.load(std::memory_order_acquire) == generation &&
+               g_readAt.load(std::memory_order_relaxed) + 2048 < g_ringEnd.load(std::memory_order_relaxed)) {
+            SleepMs(30);
+        }
+        if (g_generation.load(std::memory_order_acquire) == generation) {
+            g_playing.store(false, std::memory_order_release);
+            SetStatus("idle");
+        }
+    }
     g_activeWriters.fetch_sub(1, std::memory_order_release);
-    return 0;
 }
 
-DWORD WINAPI AnchorWorkerProc(LPVOID param) {
-    std::unique_ptr<AnchorJob> job(static_cast<AnchorJob*>(param));
-    const uint64_t gen = job->generation;
-
-    // Wait for any previous writer to exit before touching the ring
-    while (g_activeWriters.load(std::memory_order_acquire) > 0) {
-        if (g_generation.load(std::memory_order_acquire) != gen) return 0;
-        Sleep(5);
+std::wstring ResolveRegisteredOrPrimaryPath(const std::string& filename) {
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        auto it = g_fileRegistry.find(filename);
+        if (it != g_fileRegistry.end()) return it->second;
     }
-
-    // Sanitize filename
+    // Fallback to sanitized filename inside primary lossless dir (allow "..." ellipses, reject "."/".." segments)
     std::string cleanName;
-    for (char ch : job->filename) {
-        if (ch == '/' || ch == '\\' || ch == ':') continue;
+    for (char ch : filename) {
+        if (ch == '/' || ch == '\\' || ch == ':' || static_cast<unsigned char>(ch) < 32) continue;
         cleanName.push_back(ch);
     }
-    if (cleanName.empty() || cleanName.find("..") != std::string::npos) {
-        SetStatus("error", "Invalid lossless filename");
-        return 1;
+    if (cleanName.empty() || cleanName == "." || cleanName == "..") return {};
+    std::wstring wname = Utf8ToW(cleanName);
+    if (wname.empty()) return {};
+#ifdef _WIN32
+    return GetLosslessDirectory() + L"\\" + wname;
+#else
+    return GetLosslessDirectory() + L"/" + wname;
+#endif
+}
+
+void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
+    while (g_activeWriters.load(std::memory_order_acquire) > 0) {
+        if (g_generation.load(std::memory_order_acquire) != gen) return;
+        SleepMs(5);
     }
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, cleanName.c_str(), -1, nullptr, 0);
-    std::wstring wname(static_cast<size_t>(std::max(1, wlen - 1)), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, cleanName.c_str(), -1, wname.data(), wlen);
-    std::wstring fullPath = GetLosslessDirectory() + L"\\" + wname;
+    std::wstring fullPath = ResolveRegisteredOrPrimaryPath(filename);
+    if (fullPath.empty()) {
+        SetStatus("error", "Invalid lossless filename");
+        return;
+    }
 
-    AcquireSRWLockExclusive(&g_metaLock);
-    g_status = LosslessStatus{};
-    g_status.state = "capturing";
-    g_status.file = cleanName;
-    ReleaseSRWLockExclusive(&g_metaLock);
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        g_status = LosslessStatus{};
+        g_status.state = "capturing";
+        g_status.file = filename;
+    }
 
-    // Preallocate capture storage (max 3s @ 192 kHz = 576k floats = 2.3 MB)
     if (g_capBuf.size() < static_cast<size_t>(kAnchorSeconds * 192000.0)) {
         g_capBuf.resize(static_cast<size_t>(kAnchorSeconds * 192000.0));
     }
@@ -441,19 +537,18 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     g_capTarget = 0;
     g_capState.store(CapArmed, std::memory_order_release);
 
-    // Wait up to 9s for 3.0s of unbroken Spotify playback
     for (int i = 0; i < 180; ++i) {
         if (g_generation.load(std::memory_order_acquire) != gen) {
             g_capState.store(CapIdle, std::memory_order_release);
-            return 0;
+            return;
         }
         if (g_capState.load(std::memory_order_acquire) == CapFull) break;
-        Sleep(50);
+        SleepMs(50);
     }
     if (g_capState.load(std::memory_order_acquire) != CapFull) {
         g_capState.store(CapIdle, std::memory_order_release);
         SetStatus("error", "Play the track for at least 3 seconds to anchor Lossless");
-        return 1;
+        return;
     }
 
     SetStatus("matching");
@@ -463,20 +558,20 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     LosslessReader reader;
     if (!reader.Open(fullPath, rate)) {
         SetStatus("error", "Could not decode FLAC/WAV file");
-        return 1;
+        return;
     }
     if (reader.outTotalFrames <= capLen) {
         SetStatus("error", "FLAC file is shorter than capture window");
-        return 1;
+        return;
     }
 
-    AcquireSRWLockExclusive(&g_metaLock);
-    g_status.fileSampleRate = reader.srcRate;
-    g_status.fileBitDepth = reader.bitDepth;
-    g_status.fileChannels = reader.channels;
-    ReleaseSRWLockExclusive(&g_metaLock);
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        g_status.fileSampleRate = reader.srcRate;
+        g_status.fileBitDepth = reader.bitDepth;
+        g_status.fileChannels = reader.channels;
+    }
 
-    // Build 1/16x decimated coarse mono timeline of the lossless file
     uint64_t coarseCount = reader.outTotalFrames / kCoarseFactor;
     std::vector<float> coarse(static_cast<size_t>(coarseCount), 0.0f);
     std::vector<float> tmpL(kReadChunk), tmpR(kReadChunk);
@@ -484,7 +579,7 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     float accum = 0.0f;
     bool firstSeek = true;
     while (at < reader.outTotalFrames) {
-        if (g_generation.load(std::memory_order_acquire) != gen) return 0;
+        if (g_generation.load(std::memory_order_acquire) != gen) return;
         uint32_t got = reader.ReadOut(at, kReadChunk, tmpL.data(), tmpR.data(), firstSeek, true);
         firstSeek = false;
         if (got == 0) break;
@@ -500,7 +595,6 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
         at += got;
     }
 
-    // Decimate capture by 1/16x
     uint32_t capCoarseN = capLen / kCoarseFactor;
     std::vector<float> capCoarse(capCoarseN, 0.0f);
     for (uint32_t i = 0; i < capCoarseN; ++i) {
@@ -526,11 +620,15 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
         uint64_t bestIdx = 0;
         float best = -2.0f;
         for (uint64_t lag = 0; lag < lags; ++lag) {
+            if ((lag & 255u) == 0 && g_generation.load(std::memory_order_acquire) != gen) {
+                bestCoarseScore = 0.0f;
+                return 0;
+            }
             if (winE > 1e-9) {
                 double dot = 0.0;
                 const float* fp = coarse.data() + static_cast<size_t>(lo + lag);
-                for (uint32_t k = 0; k < capCoarseN; ++k) dot += static_cast<double>(fp[k]) * capCoarse[k];
-                float score = static_cast<float>(dot / std::sqrt(winE * capE));
+                for (uint32_t k = 0; k < capCoarseN; k += 2) dot += static_cast<double>(fp[k]) * capCoarse[k];
+                float score = static_cast<float>((dot * 2.0) / std::sqrt(winE * capE));
                 if (score > best) { best = score; bestIdx = lag; }
             }
             if (lag + capCoarseN < hi - lo) {
@@ -546,25 +644,23 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
 
     float coarseScore = 0.0f;
     uint64_t center = 0;
-    if (job->hintSec >= 0.0) {
-        uint64_t lo = (job->hintSec > 12.0) ? static_cast<uint64_t>((job->hintSec - 12.0) * rate) : 0;
-        uint64_t hi = std::min(reader.outTotalFrames, static_cast<uint64_t>((job->hintSec + 15.0 + kAnchorSeconds) * rate));
+    if (hintSec >= 0.0) {
+        uint64_t lo = (hintSec > 12.0) ? static_cast<uint64_t>((hintSec - 12.0) * rate) : 0;
+        uint64_t hi = std::min(reader.outTotalFrames, static_cast<uint64_t>((hintSec + 15.0 + kAnchorSeconds) * rate));
         center = runCoarse(lo, hi, coarseScore);
     }
     if (coarseScore < 0.65f) {
-        // Full-track fallback search
         center = runCoarse(0, reader.outTotalFrames, coarseScore);
     }
 
-    if (g_generation.load(std::memory_order_acquire) != gen) return 0;
+    if (g_generation.load(std::memory_order_acquire) != gen) return;
 
-    // Fine exact-sample refinement around coarse winner (±48 frames)
     int64_t refLo = std::max<int64_t>(0, static_cast<int64_t>(center) - 48);
     int64_t refHi = std::min<int64_t>(static_cast<int64_t>(reader.outTotalFrames) - static_cast<int64_t>(capLen),
                                       static_cast<int64_t>(center) + 48);
     if (refHi < refLo) {
         SetStatus("no_match", "Playback position out of range for FLAC file");
-        return 1;
+        return;
     }
 
     uint32_t span = static_cast<uint32_t>(refHi - refLo) + capLen;
@@ -572,7 +668,7 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     uint32_t gotFine = reader.ReadOut(static_cast<uint64_t>(refLo), span, fineL.data(), fineR.data(), true);
     if (gotFine < capLen) {
         SetStatus("error", "Incomplete FLAC read during fine alignment");
-        return 1;
+        return;
     }
     for (uint32_t i = 0; i < gotFine; ++i) fineMono[i] = 0.5f * (fineL[i] + fineR[i]);
 
@@ -588,18 +684,17 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     gainMatch = std::max(0.25f, std::min(2.5f, gainMatch));
 
     LogPrintf("lossless anchor: file=%s match=%.4f lag=%.3fs gain=%.3f (%uHz/%ubit)",
-              cleanName.c_str(), bestScore, static_cast<double>(bestLag) / rate, gainMatch, reader.srcRate, reader.bitDepth);
+              filename.c_str(), bestScore, static_cast<double>(bestLag) / rate, gainMatch, reader.srcRate, reader.bitDepth);
 
     if (bestScore < kMinMatchScore) {
         char msg[128];
         snprintf(msg, sizeof(msg), "Track mismatch (correlation %.2f < %.2f)", bestScore, kMinMatchScore);
         SetStatus("no_match", msg);
-        return 1;
+        return;
     }
 
-    if (g_generation.load(std::memory_order_acquire) != gen) return 0;
+    if (g_generation.load(std::memory_order_acquire) != gen) return;
 
-    // Seed ring right at live playback head (accounting for time spent decoding/correlating)
     uint64_t liveEpoch = g_latestSourceEpoch.load(std::memory_order_acquire);
     uint64_t liveSrc = g_latestSourceFrame.load(std::memory_order_acquire);
     uint64_t delta = (liveEpoch == g_capEpoch && liveSrc >= g_capStartFrame)
@@ -619,90 +714,188 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     g_playRate.store(rate, std::memory_order_relaxed);
 
     g_activeWriters.fetch_add(1, std::memory_order_release);
-    auto* wjob = new WriterJob{fullPath, rate, startAssetNow, gen};
-    HANDLE wt = CreateThread(nullptr, 0, RingWriterProc, wjob, 0, nullptr);
-    if (!wt) {
-        delete wjob;
-        g_activeWriters.fetch_sub(1, std::memory_order_release);
-        SetStatus("error", "Could not start FLAC reader thread");
-        return 1;
-    }
-    CloseHandle(wt);
+    std::thread(RingWriterLoop, fullPath, rate, startAssetNow, gen).detach();
 
-    // Wait briefly (~150 ms) for first chunk to enter the ring so handoff is immediate
     for (int i = 0; i < 30 && g_ringEnd.load(std::memory_order_acquire) <= startAssetNow; ++i) {
-        Sleep(10);
+        SleepMs(10);
     }
 
-    AcquireSRWLockExclusive(&g_metaLock);
-    g_status.active = true;
-    g_status.state = "playing";
-    g_status.matchScore = bestScore;
-    g_status.gain = gainMatch;
-    g_status.error.clear();
-    ReleaseSRWLockExclusive(&g_metaLock);
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        g_status.active = true;
+        g_status.state = "playing";
+        g_status.matchScore = bestScore;
+        g_status.gain = gainMatch;
+        g_status.error.clear();
+    }
 
     g_playing.store(true, std::memory_order_release);
-    return 0;
+}
+
+void ScanDirectoryLossless(const std::wstring& dir, const std::string& folderTag, bool deletable, int depth,
+                           std::vector<LosslessFileInfo>& out,
+                           std::unordered_map<std::string, std::wstring>& reg) {
+    if (depth > 2 || out.size() >= 600) return;
+#ifdef _WIN32
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring full = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth < 2) ScanDirectoryLossless(full, folderTag, deletable, depth + 1, out, reg);
+            continue;
+        }
+        if (!LosslessReader::HasExtI(full, L".flac") && !LosslessReader::HasExtI(full, L".wav")) continue;
+        std::string base = WToUtf8(fd.cFileName);
+        if (base.empty()) continue;
+        std::string key = base;
+        if (reg.count(key)) key = "[" + folderTag + "] " + base;
+        if (reg.count(key)) continue;
+
+        LosslessFileInfo info;
+        info.name = key;
+        info.folder = folderTag;
+        info.deletable = deletable;
+        info.sizeBytes = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        LosslessReader r;
+        if (r.Open(full, 48000.0)) {
+            info.sampleRate = r.srcRate;
+            info.bitDepth = r.bitDepth;
+            info.channels = r.channels;
+            info.durationSec = r.srcRate ? static_cast<double>(r.srcTotalFrames) / r.srcRate : 0.0;
+        }
+        reg[key] = full;
+        out.push_back(std::move(info));
+    } while (FindNextFileW(h, &fd) && out.size() < 600);
+    FindClose(h);
+#else
+    std::string dir8 = WToUtf8(dir);
+    DIR* d = opendir(dir8.c_str());
+    if (!d) return;
+    while (auto* ent = readdir(d)) {
+        if (out.size() >= 600) break;
+        std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        std::string full8 = dir8 + "/" + name;
+        struct stat st{};
+        if (stat(full8.c_str(), &st) != 0) continue;
+        std::wstring fullW = Utf8ToW(full8);
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 2) ScanDirectoryLossless(fullW, folderTag, deletable, depth + 1, out, reg);
+            continue;
+        }
+        if (!LosslessReader::HasExtI(fullW, L".flac") && !LosslessReader::HasExtI(fullW, L".wav")) continue;
+        std::string key = name;
+        if (reg.count(key)) key = "[" + folderTag + "] " + name;
+        if (reg.count(key)) continue;
+
+        LosslessFileInfo info;
+        info.name = key;
+        info.folder = folderTag;
+        info.deletable = deletable;
+        info.sizeBytes = static_cast<uint64_t>(st.st_size);
+        LosslessReader r;
+        if (r.Open(fullW, 48000.0)) {
+            info.sampleRate = r.srcRate;
+            info.bitDepth = r.bitDepth;
+            info.channels = r.channels;
+            info.durationSec = r.srcRate ? static_cast<double>(r.srcTotalFrames) / r.srcRate : 0.0;
+        }
+        reg[key] = fullW;
+        out.push_back(std::move(info));
+    }
+    closedir(d);
+#endif
+}
+
+std::wstring GetExtraDirsFilePath() {
+#ifdef _WIN32
+    return GetConfigDirectory() + L"\\extra_lossless_dirs.txt";
+#else
+    return GetConfigDirectory() + L"/extra_lossless_dirs.txt";
+#endif
 }
 
 } // namespace
 
 std::wstring GetLosslessDirectory() {
+#ifdef _WIN32
     std::wstring dir = GetConfigDirectory() + L"\\lossless";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
+#else
+    std::wstring dir = GetConfigDirectory() + L"/lossless";
+    std::string d8 = WToUtf8(dir);
+    mkdir(d8.c_str(), 0755);
+    return dir;
+#endif
+}
+
+std::vector<std::string> GetExtraLosslessDirs() {
+    std::vector<std::string> dirs;
+    std::string p8 = WToUtf8(GetExtraDirsFilePath());
+    std::ifstream fin(p8);
+    if (!fin) return dirs;
+    std::string line;
+    while (std::getline(fin, line) && dirs.size() < 12) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) dirs.push_back(std::move(line));
+    }
+    return dirs;
+}
+
+bool SetExtraLosslessDirs(const std::vector<std::string>& dirs) {
+    std::string p8 = WToUtf8(GetExtraDirsFilePath());
+    std::ofstream fout(p8, std::ios::trunc);
+    if (!fout) return false;
+    size_t written = 0;
+    for (const auto& d : dirs) {
+        if (written >= 12) break;
+        std::string clean;
+        for (char c : d) {
+            if (c != '\r' && c != '\n') clean.push_back(c);
+        }
+        while (!clean.empty() && (clean.back() == '\\' || clean.back() == '/' || clean.back() == ' ')) clean.pop_back();
+        if (clean.empty()) continue;
+        fout << clean << "\n";
+        ++written;
+    }
+    return true;
 }
 
 std::vector<LosslessFileInfo> ListLosslessFiles() {
     std::vector<LosslessFileInfo> out;
-    std::wstring dir = GetLosslessDirectory();
-    for (const wchar_t* pat : {L"\\*.flac", L"\\*.wav"}) {
-        WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW((dir + pat).c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            LosslessFileInfo info;
-            char utf8[512]{};
-            int n = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, sizeof(utf8), nullptr, nullptr);
-            if (n <= 1) continue;
-            info.name = utf8;
-            info.sizeBytes = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+    std::unordered_map<std::string, std::wstring> reg;
+    ScanDirectoryLossless(GetLosslessDirectory(), "default", true, 0, out, reg);
 
-            LosslessReader r;
-            if (r.Open(dir + L"\\" + fd.cFileName, 48000.0)) {
-                info.sampleRate = r.srcRate;
-                info.bitDepth = r.bitDepth;
-                info.channels = r.channels;
-                info.durationSec = r.srcRate ? static_cast<double>(r.srcTotalFrames) / r.srcRate : 0.0;
-            }
-            out.push_back(std::move(info));
-        } while (FindNextFileW(h, &fd) && out.size() < 200);
-        FindClose(h);
+    // C3: Also scan user-configured external music/NAS folders (read-only, never deleted by DeleteLosslessFile)
+    auto extras = GetExtraLosslessDirs();
+    for (size_t i = 0; i < extras.size(); ++i) {
+        std::wstring wd = Utf8ToW(extras[i]);
+        if (!wd.empty()) {
+            ScanDirectoryLossless(wd, "dir" + std::to_string(i + 1), false, 0, out, reg);
+        }
     }
+
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        g_fileRegistry = std::move(reg);
+    }
+
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     return out;
 }
 
 bool StartLosslessAnchor(const std::string& filename, double hintSec) {
     StopLossless();
-    AcquireSRWLockExclusive(&g_ctrlLock);
-    if (g_workerThread) {
-        WaitForSingleObject(g_workerThread, 1500);
-        CloseHandle(g_workerThread);
-        g_workerThread = nullptr;
+    std::lock_guard<std::mutex> lk(g_ctrlLock);
+    if (g_workerThread.joinable()) {
+        g_workerThread.join();
     }
     uint64_t gen = g_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    auto* job = new AnchorJob{filename, hintSec, gen};
-    HANDLE th = CreateThread(nullptr, 0, AnchorWorkerProc, job, 0, nullptr);
-    if (!th) {
-        delete job;
-        ReleaseSRWLockExclusive(&g_ctrlLock);
-        return false;
-    }
-    g_workerThread = th;
-    ReleaseSRWLockExclusive(&g_ctrlLock);
+    g_workerThread = std::thread(AnchorWorkerLoop, filename, hintSec, gen);
     return true;
 }
 
@@ -710,44 +903,47 @@ void StopLossless() {
     g_generation.fetch_add(1, std::memory_order_acq_rel);
     g_playing.store(false, std::memory_order_release);
     g_capState.store(CapIdle, std::memory_order_release);
-    AcquireSRWLockExclusive(&g_metaLock);
+    std::lock_guard<std::mutex> lk(g_metaLock);
     g_status.active = false;
     if (g_status.state == "playing" || g_status.state == "capturing" || g_status.state == "matching") {
         g_status.state = "idle";
     }
-    ReleaseSRWLockExclusive(&g_metaLock);
 }
 
 bool DeleteLosslessFile(const std::string& filename) {
+    // Strictly allow deleting ONLY files inside primary lossless dir (never external NAS/music folders)
     std::string cleanName;
     for (char ch : filename) {
-        if (ch == '/' || ch == '\\' || ch == ':') continue;
+        if (ch == '/' || ch == '\\' || ch == ':' || static_cast<unsigned char>(ch) < 32) continue;
         cleanName.push_back(ch);
     }
-    if (cleanName.empty() || cleanName.find("..") != std::string::npos) return false;
+    if (cleanName.empty() || cleanName == "." || cleanName == "..") return false;
+    std::wstring wname = Utf8ToW(cleanName);
+    if (wname.empty()) return false;
 
-    AcquireSRWLockShared(&g_metaLock);
-    bool isCurrent = (g_status.file == cleanName);
-    ReleaseSRWLockShared(&g_metaLock);
+    bool isCurrent = false;
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        isCurrent = (g_status.file == cleanName || g_status.file == filename);
+    }
     if (isCurrent) {
         StopLossless();
-        AcquireSRWLockExclusive(&g_ctrlLock);
-        if (g_workerThread) {
-            WaitForSingleObject(g_workerThread, 1500);
-            CloseHandle(g_workerThread);
-            g_workerThread = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_ctrlLock);
+            if (g_workerThread.joinable()) g_workerThread.join();
         }
-        ReleaseSRWLockExclusive(&g_ctrlLock);
         for (int i = 0; i < 40 && g_activeWriters.load(std::memory_order_acquire) > 0; ++i) {
-            Sleep(10);
+            SleepMs(10);
         }
     }
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, cleanName.c_str(), -1, nullptr, 0);
-    std::wstring wname(static_cast<size_t>(std::max(1, wlen - 1)), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, cleanName.c_str(), -1, wname.data(), wlen);
+#ifdef _WIN32
     std::wstring fullPath = GetLosslessDirectory() + L"\\" + wname;
     return DeleteFileW(fullPath.c_str()) != FALSE;
+#else
+    std::string fullPath = WToUtf8(GetLosslessDirectory()) + "/" + cleanName;
+    return std::remove(fullPath.c_str()) == 0;
+#endif
 }
 
 void SetLosslessSpeed(float speed) {
@@ -756,10 +952,17 @@ void SetLosslessSpeed(float speed) {
     g_losslessSpeedBits.store(F2U(speed), std::memory_order_release);
 }
 
+void SetLosslessAbxMode(int mode) {
+    if (mode < 0 || mode > 2) mode = 0;
+    g_abxMode.store(mode, std::memory_order_release);
+}
+
+int GetLosslessAbxMode() {
+    return g_abxMode.load(std::memory_order_acquire);
+}
+
 void NotifyLosslessSourceReset(uint64_t) {
     g_varispeedActive = false;
-    // If a track switch fires IAudioClient::Reset right AFTER StartLosslessAnchor armed capture,
-    // restart capture cleanly on the new post-reset stream instead of aborting the anchor!
     if (g_playing.load(std::memory_order_acquire)) {
         StopLossless();
     } else if (g_capState.load(std::memory_order_acquire) == CapArmed) {
@@ -777,7 +980,6 @@ void ProcessLosslessOnAudioThread(float* interleaved, uint32_t frames, uint32_t 
         g_latestSourceFrame.store(sourceFrame + frames, std::memory_order_release);
     }
 
-    // 1. Capture reference audio if armed (skip leading digital silence until real audio arrives)
     if (!inputIsSilent && g_capState.load(std::memory_order_acquire) == CapArmed) {
         uint32_t fill = g_capFill.load(std::memory_order_relaxed);
         if (fill > 0 && (sourceFrame != g_capNextFrame || sourceEpoch != g_capEpoch || std::fabs(sampleRate - g_capRate) > 1.0)) {
@@ -818,7 +1020,6 @@ void ProcessLosslessOnAudioThread(float* interleaved, uint32_t frames, uint32_t 
     }
 skip_capture:
 
-    // 2. Active FLAC PCM replacement (with click-free 40 ms equal-gain crossfade)
     const bool wantPlay = !inputIsSilent && g_playing.load(std::memory_order_acquire)
                           && sourceEpoch == g_playEpoch.load(std::memory_order_relaxed);
     if (!wantPlay && g_crossfade <= 0.0f) return;
@@ -833,6 +1034,8 @@ skip_capture:
         return;
     }
 
+    // C6: Blind ABX instant dry-Spotify bypass while keeping ring cursor synchronized!
+    const int abx = g_abxMode.load(std::memory_order_acquire);
     const uint64_t assetStart = playAsset + (sourceFrame - playSrc);
     const float speed = U2F(g_losslessSpeedBits.load(std::memory_order_acquire));
     const bool useVarispeed = (std::fabs(speed - 1.0f) > 0.002f);
@@ -846,8 +1049,9 @@ skip_capture:
             g_crossfade = std::max(0.0f, g_crossfade - fadeStep * static_cast<float>(frames));
             return;
         }
+        const bool forceDry = (abx == 1);
         for (uint32_t i = 0; i < frames; ++i) {
-            g_crossfade = std::min(1.0f, g_crossfade + fadeStep);
+            g_crossfade = forceDry ? std::max(0.0f, g_crossfade - fadeStep) : std::min(1.0f, g_crossfade + fadeStep);
             uint32_t idx = static_cast<uint32_t>((assetStart + i) & kRingMask);
             float fl = g_ringL[idx] * gain;
             float fr = g_ringR[idx] * gain;
@@ -870,8 +1074,9 @@ skip_capture:
             g_crossfade = std::max(0.0f, g_crossfade - fadeStep * static_cast<float>(frames));
             return;
         }
+        const bool forceDry = (abx == 1);
         for (uint32_t i = 0; i < frames; ++i) {
-            g_crossfade = std::min(1.0f, g_crossfade + fadeStep);
+            g_crossfade = forceDry ? std::max(0.0f, g_crossfade - fadeStep) : std::min(1.0f, g_crossfade + fadeStep);
             uint64_t i0 = static_cast<uint64_t>(g_varispeedCursor);
             float frac = static_cast<float>(g_varispeedCursor - static_cast<double>(i0));
             uint32_t a = static_cast<uint32_t>(i0 & kRingMask);
@@ -889,13 +1094,16 @@ skip_capture:
 }
 
 LosslessStatus ReadLosslessStatus() {
-    AcquireSRWLockShared(&g_metaLock);
-    LosslessStatus copy = g_status;
-    ReleaseSRWLockShared(&g_metaLock);
+    LosslessStatus copy;
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        copy = g_status;
+    }
     double sr = g_playRate.load(std::memory_order_relaxed);
     copy.active = g_playing.load(std::memory_order_acquire);
     copy.replacedSec = (sr > 0.0) ? static_cast<double>(g_replacedFrames.load(std::memory_order_relaxed)) / sr : 0.0;
     copy.filePosSec = (sr > 0.0) ? static_cast<double>(g_readAt.load(std::memory_order_relaxed)) / sr : 0.0;
+    copy.abxMode = g_abxMode.load(std::memory_order_acquire);
     return copy;
 }
 

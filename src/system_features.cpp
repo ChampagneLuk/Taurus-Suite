@@ -17,6 +17,7 @@
 #include <mmdeviceapi.h>
 #include <ole2.h>
 #include <psapi.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 #include <winhttp.h>
 
@@ -29,6 +30,8 @@ namespace Gdiplus { using std::min; using std::max; }
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <locale>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -42,19 +45,45 @@ const PROPERTYKEY kPkeyFriendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14
 };
 
+// M4: Undocumented but stable Windows Vista/10/11 COM interface IPolicyConfig for switching default audio device
+const CLSID kClsidPolicyConfig = {0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
+const IID kIidPolicyConfig     = {0xf8679f50, 0x850a, 0x41cf, {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}};
+
+struct IPolicyConfig : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+using FnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+
 AtomicAudioConfig* g_sysCfg = nullptr;
 std::atomic<bool> g_sysStop{false};
+std::atomic<bool> g_safeMode{false};
 HANDLE g_sysThread = nullptr;
 HANDLE g_hudThread = nullptr;
-HWND g_hudHwnd = nullptr;
+std::atomic<HWND> g_hudHwnd{nullptr};
 
 SRWLOCK g_sysLock = SRWLOCK_INIT;
+std::mutex g_recCtrlLock;
 TrackMetadata g_trackMeta;
 std::string g_deviceName;
+std::string g_deviceId;
 bool g_duckingNow = false;
 bool g_discordConnected = false;
+bool g_gamingFullscreen = false;
 double g_cacheSizeMb = 0.0;
 double g_lastTrimFreedMb = 0.0;
+std::string g_lastSampleFile;
 std::atomic<uint64_t> g_trackRev{0};
 std::atomic<uint64_t> g_osdExpireTick{0};
 std::string g_osdFlashText;
@@ -66,8 +95,13 @@ std::string g_hudStripUrlLoaded;
 std::atomic<uint64_t> g_hudStripRev{0};
 uint8_t g_coverAccent[3] = {30, 215, 96};
 
-// --- #13 Lock-Free 24-bit WAV Recorder ---
-constexpr uint32_t kRecRingFrames = 1u << 18; // 262,144 stereo frames (~5.4s @ 48kHz)
+// L2: Wallpaper restore state
+std::wstring g_origWallpaperPath;
+bool g_wallpaperApplied = false;
+uint64_t g_wallpaperCoverRev = 0;
+
+// --- Lock-Free 24-bit WAV Recorder ---
+constexpr uint32_t kRecRingFrames = 1u << 18; // ~5.4s @ 48 kHz
 constexpr uint32_t kRecRingMask = kRecRingFrames - 1;
 float g_recL[kRecRingFrames]{};
 float g_recR[kRecRingFrames]{};
@@ -80,6 +114,14 @@ std::atomic<uint64_t> g_recWrittenFrames{0};
 HANDLE g_recThread = nullptr;
 std::wstring g_recFullPath;
 std::string g_recFileName;
+
+// --- J6: Lock-Free 30-second Rolling Micro-Sampler Ring ---
+constexpr uint32_t kSampRingFrames = 1u << 21; // 2,097,152 frames (~43s @ 48 kHz)
+constexpr uint32_t kSampRingMask = kSampRingFrames - 1;
+float g_sampL[kSampRingFrames]{};
+float g_sampR[kSampRingFrames]{};
+std::atomic<uint64_t> g_sampWrite{0};
+std::atomic<uint32_t> g_sampRate{48000};
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -99,12 +141,23 @@ std::string WideToUtf8(const std::wstring& w) {
     return s;
 }
 
+// UTF-8 safe byte truncation: never slices mid-codepoint (prevents invalid JSON in Discord/HUD)
+std::string Utf8Truncate(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    size_t len = maxBytes;
+    while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) --len;
+    return s.substr(0, len);
+}
+
 std::string JsonEsc(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s) {
-        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
-        else if (static_cast<unsigned char>(c) >= 32) out.push_back(c);
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 32) out.push_back(static_cast<char>(c));
     }
     return out;
 }
@@ -124,9 +177,37 @@ std::string SanitizeSafeStem(const std::string& raw) {
     return out;
 }
 
-// --- #13 WAV Writer Thread ---
+void WriteWav24Header(HANDLE h, uint32_t sr, uint64_t totalFrames) {
+    uint8_t hdr[44]{};
+    if (sr < 8000) sr = 44100;
+    uint32_t dataBytes = static_cast<uint32_t>(std::min<uint64_t>(totalFrames * 6, 0xFFFFFF00ULL));
+    uint32_t riffSize = 36 + dataBytes;
+    uint16_t pcmTag = 1, ch = 2, blockAlign = 6, bits = 24;
+    uint32_t fmtSize = 16, byteRate = sr * 6;
+    std::memcpy(hdr + 0, "RIFF", 4);  std::memcpy(hdr + 4, &riffSize, 4);
+    std::memcpy(hdr + 8, "WAVE", 4);  std::memcpy(hdr + 12, "fmt ", 4);
+    std::memcpy(hdr + 16, &fmtSize, 4); std::memcpy(hdr + 20, &pcmTag, 2);
+    std::memcpy(hdr + 22, &ch, 2);    std::memcpy(hdr + 24, &sr, 4);
+    std::memcpy(hdr + 28, &byteRate, 4); std::memcpy(hdr + 32, &blockAlign, 2);
+    std::memcpy(hdr + 34, &bits, 2);  std::memcpy(hdr + 36, "data", 4);
+    std::memcpy(hdr + 40, &dataBytes, 4);
+    LARGE_INTEGER z{}, cur{};
+    SetFilePointerEx(h, z, &cur, FILE_CURRENT);
+    SetFilePointerEx(h, z, nullptr, FILE_BEGIN);
+    DWORD wr = 0;
+    WriteFile(h, hdr, 44, &wr, nullptr);
+    SetFilePointerEx(h, cur, nullptr, FILE_BEGIN);
+}
+
+// --- 24-bit WAV Writer Thread (with periodic header flush so normal exit never leaves corrupt WAV!) ---
 DWORD WINAPI RecorderWriterProc(LPVOID) {
-    HANDLE h = CreateFileW(g_recFullPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+    std::wstring pathCopy;
+    {
+        AcquireSRWLockShared(&g_sysLock);
+        pathCopy = g_recFullPath;
+        ReleaseSRWLockShared(&g_sysLock);
+    }
+    HANDLE h = CreateFileW(pathCopy.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         g_recActive.store(false, std::memory_order_release);
@@ -134,11 +215,16 @@ DWORD WINAPI RecorderWriterProc(LPVOID) {
     }
     uint8_t hdr[44]{};
     DWORD wr = 0;
-    WriteFile(h, hdr, 44, &wr, nullptr);
+    if (!WriteFile(h, hdr, 44, &wr, nullptr) || wr != 44) {
+        CloseHandle(h);
+        g_recActive.store(false, std::memory_order_release);
+        return 1;
+    }
 
     std::vector<uint8_t> pcm;
     pcm.reserve(8192 * 6);
     uint64_t totalFrames = 0;
+    uint64_t lastHeaderFlushFrames = 0;
 
     while (g_recActive.load(std::memory_order_acquire) ||
            g_recRead.load(std::memory_order_acquire) < g_recWrite.load(std::memory_order_acquire)) {
@@ -167,41 +253,29 @@ DWORD WINAPI RecorderWriterProc(LPVOID) {
             p[5] = static_cast<uint8_t>((qr >> 16) & 0xFF);
             p += 6;
         }
-        WriteFile(h, pcm.data(), static_cast<DWORD>(pcm.size()), &wr, nullptr);
+        if (!WriteFile(h, pcm.data(), static_cast<DWORD>(pcm.size()), &wr, nullptr) || wr != pcm.size()) {
+            g_recActive.store(false, std::memory_order_release);
+            break;
+        }
         rd += chunk;
         totalFrames += chunk;
         g_recRead.store(rd, std::memory_order_release);
         g_recWrittenFrames.store(totalFrames, std::memory_order_relaxed);
+
+        // Flush valid RIFF header every ~2 seconds so crash/ExitProcess still leaves playable WAV
+        uint32_t sr = g_recRate.load(std::memory_order_relaxed);
+        if (sr >= 8000 && (totalFrames - lastHeaderFlushFrames) >= sr * 2ULL) {
+            WriteWav24Header(h, sr, totalFrames);
+            lastHeaderFlushFrames = totalFrames;
+        }
     }
 
-    // Patch final 24-bit stereo RIFF WAVE header
-    uint32_t sr = g_recRate.load(std::memory_order_relaxed);
-    if (sr < 8000) sr = 44100;
-    uint32_t dataBytes = static_cast<uint32_t>(std::min<uint64_t>(totalFrames * 6, 0xFFFFFF00ULL));
-    uint32_t riffSize = 36 + dataBytes;
-    uint16_t pcmTag = 1, ch = 2, blockAlign = 6, bits = 24;
-    uint32_t fmtSize = 16, byteRate = sr * 6;
-    std::memcpy(hdr + 0, "RIFF", 4);
-    std::memcpy(hdr + 4, &riffSize, 4);
-    std::memcpy(hdr + 8, "WAVE", 4);
-    std::memcpy(hdr + 12, "fmt ", 4);
-    std::memcpy(hdr + 16, &fmtSize, 4);
-    std::memcpy(hdr + 20, &pcmTag, 2);
-    std::memcpy(hdr + 22, &ch, 2);
-    std::memcpy(hdr + 24, &sr, 4);
-    std::memcpy(hdr + 28, &byteRate, 4);
-    std::memcpy(hdr + 32, &blockAlign, 2);
-    std::memcpy(hdr + 34, &bits, 2);
-    std::memcpy(hdr + 36, "data", 4);
-    std::memcpy(hdr + 40, &dataBytes, 4);
-    LARGE_INTEGER z{};
-    SetFilePointerEx(h, z, nullptr, FILE_BEGIN);
-    WriteFile(h, hdr, 44, &wr, nullptr);
+    WriteWav24Header(h, g_recRate.load(std::memory_order_relaxed), totalFrames);
     CloseHandle(h);
     return 0;
 }
 
-// --- #17 Native Discord Rich Presence (\\.\pipe\discord-ipc-0) ---
+// --- F5: Native Discord Rich Presence Pro (album art, Spotify link button, Lossless/DSP badge, optional live lyrics) ---
 class DiscordIpcClient {
 public:
     ~DiscordIpcClient() { Disconnect(); }
@@ -235,22 +309,41 @@ public:
         return false;
     }
 
-    void UpdateActivity(const TrackMetadata& m) {
+    void UpdateActivity(const TrackMetadata& m, bool showLyrics) {
         if (!Connect()) return;
         std::ostringstream js;
+        js.imbue(std::locale::classic());
         int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
-        int64_t startTs = nowSec - static_cast<int64_t>(m.positionSec);
-        int64_t endTs = (m.durationSec > 1.0) ? (startTs + static_cast<int64_t>(m.durationSec)) : 0;
+        double safePos = std::isfinite(m.positionSec) ? std::max(0.0, m.positionSec) : 0.0;
+        double safeDur = std::isfinite(m.durationSec) ? std::max(0.0, m.durationSec) : 0.0;
+        int64_t startTs = nowSec - static_cast<int64_t>(safePos);
+        int64_t endTs = (safeDur > 1.0) ? (startTs + static_cast<int64_t>(safeDur)) : 0;
 
         std::string details = m.title.empty() ? "Spotify Desktop" : m.title;
-        std::string state = m.artist.empty() ? "Taurus Audio Suite" : ("by " + m.artist);
-        if (!m.qualityBadge.empty()) state += " | " + m.qualityBadge;
-        else if (!m.dspBadge.empty()) state += " | " + m.dspBadge;
+        std::string state;
+        if (showLyrics && !m.lyric.empty()) {
+            state = "♪ " + m.lyric;
+        } else {
+            state = m.artist.empty() ? "Taurus Audio Suite" : ("by " + m.artist);
+            if (!m.qualityBadge.empty()) state += " | " + m.qualityBadge;
+            else if (!m.dspBadge.empty()) state += " | " + m.dspBadge;
+        }
 
         js << "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" << GetCurrentProcessId() << ",\"activity\":{"
            << "\"type\":2,"
-           << "\"details\":\"" << JsonEsc(details.substr(0, 120)) << "\","
-           << "\"state\":\"" << JsonEsc(state.substr(0, 120)) << "\"";
+           << "\"details\":\"" << JsonEsc(Utf8Truncate(details, 120)) << "\","
+           << "\"state\":\"" << JsonEsc(Utf8Truncate(state, 120)) << "\"";
+
+        if (!m.cover.empty() && m.cover.rfind("https://", 0) == 0) {
+            std::string ltext = m.album.empty() ? "Taurus Suite v4.0" : m.album;
+            if (!m.qualityBadge.empty()) ltext += " · " + m.qualityBadge;
+            else if (!m.dspBadge.empty()) ltext += " · " + m.dspBadge;
+            js << ",\"assets\":{\"large_image\":\"" << JsonEsc(Utf8Truncate(m.cover, 240)) << "\","
+               << "\"large_text\":\"" << JsonEsc(Utf8Truncate(ltext, 120)) << "\"}";
+        }
+        if (!m.trackUrl.empty() && m.trackUrl.rfind("https://open.spotify.com/", 0) == 0) {
+            js << ",\"buttons\":[{\"label\":\"Listen on Spotify\",\"url\":\"" << JsonEsc(Utf8Truncate(m.trackUrl, 200)) << "\"}]";
+        }
         if (m.isPlaying && endTs > startTs) {
             js << ",\"timestamps\":{\"start\":" << startTs << ",\"end\":" << endTs << "}";
         }
@@ -263,6 +356,7 @@ public:
     void ClearActivity() {
         if (!connected_) return;
         std::ostringstream js;
+        js.imbue(std::locale::classic());
         js << "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" << GetCurrentProcessId()
            << ",\"activity\":null},\"nonce\":\"taurus-clr-" << ++nonce_ << "\"}";
         if (!SendFrame(1, js.str())) Disconnect();
@@ -279,11 +373,12 @@ private:
     }
 
     void DrainNonBlocking() {
-        DWORD avail = 0;
-        if (pipe_ != INVALID_HANDLE_VALUE && PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-            char sink[1024];
+        for (int iter = 0; iter < 8; ++iter) {
+            DWORD avail = 0;
+            if (pipe_ == INVALID_HANDLE_VALUE || !PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+            char sink[2048];
             DWORD rd = 0;
-            ReadFile(pipe_, sink, std::min<DWORD>(avail, sizeof(sink)), &rd, nullptr);
+            if (!ReadFile(pipe_, sink, std::min<DWORD>(avail, sizeof(sink)), &rd, nullptr) || rd == 0) break;
         }
     }
 
@@ -292,13 +387,66 @@ private:
     uint32_t nonce_ = 0;
 };
 
-// --- #9 Audio Device Name + #10 Smart Auto-Ducking Monitor ---
+// --- Find Spotify's main top-level window HWND (for L3 Mica/Acrylic + Border Color & L4 Taskbar Progress) ---
+struct FindSpotifyHwndCtx {
+    DWORD pid = 0;
+    HWND found = nullptr;
+};
+BOOL CALLBACK EnumSpotifyWindowsProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<FindSpotifyHwndCtx*>(lp);
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid != ctx->pid) return TRUE;
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+    wchar_t cls[64]{};
+    GetClassNameW(hwnd, cls, 64);
+    if (wcscmp(cls, L"TaurusMiniHudClass") == 0) return TRUE;
+    RECT rc{};
+    if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 240) {
+        ctx->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND FindMainSpotifyHwnd() {
+    FindSpotifyHwndCtx ctx{GetCurrentProcessId(), nullptr};
+    EnumWindows(EnumSpotifyWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+// --- G4: Detect non-Spotify foreground fullscreen games/apps ---
+bool DetectForegroundFullscreenApp() {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == GetDesktopWindow() || fg == GetShellWindow()) return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid == GetCurrentProcessId()) return false;
+    wchar_t cls[64]{};
+    GetClassNameW(fg, cls, 64);
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"Shell_TrayWnd") == 0) return false;
+    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT rc{};
+    if (!mon || !GetMonitorInfoW(mon, &mi) || !GetWindowRect(fg, &rc)) return false;
+    return rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top &&
+           rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+}
+
+// --- Audio Device Name + ID + Smart Auto-Ducking Monitor ---
 void PollDeviceAndDucking(IMMDeviceEnumerator* enumerator, const TaurusAudioConfig& cfg) {
     if (!enumerator) return;
     IMMDevice* dev = nullptr;
     if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return;
 
-    // 1. Friendly name for #9 Auto-Device Profiles
+    LPWSTR rawId = nullptr;
+    std::string devId;
+    if (SUCCEEDED(dev->GetId(&rawId)) && rawId) {
+        devId = WideToUtf8(rawId);
+        CoTaskMemFree(rawId);
+    }
+
     IPropertyStore* store = nullptr;
     if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &store)) && store) {
         PROPVARIANT pv;
@@ -307,13 +455,13 @@ void PollDeviceAndDucking(IMMDeviceEnumerator* enumerator, const TaurusAudioConf
             std::string name = WideToUtf8(pv.pwszVal);
             AcquireSRWLockExclusive(&g_sysLock);
             g_deviceName = std::move(name);
+            g_deviceId = std::move(devId);
             ReleaseSRWLockExclusive(&g_sysLock);
         }
         PropVariantClear(&pv);
         store->Release();
     }
 
-    // 2. Smart Auto-Ducking via IAudioSessionManager2 (#10)
     bool otherTalking = false;
     if (cfg.duckEnabled) {
         IAudioSessionManager2* mgr = nullptr;
@@ -340,10 +488,9 @@ void PollDeviceAndDucking(IMMDeviceEnumerator* enumerator, const TaurusAudioConf
                                     wchar_t pname[MAX_PATH]{};
                                     DWORD plen = MAX_PATH;
                                     if (QueryFullProcessImageNameW(hp, 0, pname, &plen)) {
-                                        std::wstring wp(pname, plen);
-                                        if (wp.find(L"Spotify.exe") != std::wstring::npos || wp.find(L"spotify.exe") != std::wstring::npos) {
-                                            isSpotify = true;
-                                        }
+                                        const wchar_t* slash = wcsrchr(pname, L'\\');
+                                        const wchar_t* base = slash ? (slash + 1) : pname;
+                                        if (_wcsicmp(base, L"Spotify.exe") == 0) isSpotify = true;
                                     }
                                     CloseHandle(hp);
                                 }
@@ -378,14 +525,18 @@ void PollDeviceAndDucking(IMMDeviceEnumerator* enumerator, const TaurusAudioConf
     ReleaseSRWLockExclusive(&g_sysLock);
 }
 
-// --- #15 Native Always-on-Top GDI+ Glass Mini-HUD (Cover Art + Animated Accent + Controls) ---
-constexpr int kHkReverb   = 9001;
-constexpr int kHkKaraoke  = 9002;
-constexpr int kHkLossless = 9003;
-constexpr int kHkSpatial  = 9004;
-constexpr int kHkMaster   = 9005;
-constexpr int kHkAmbient  = 9006;
-constexpr int kHkMiniHud  = 9007;
+// --- Global Windows Hotkeys (G2) & Native GDI+ Mini-HUD + Live 16-Bar FFT (B5) ---
+constexpr int kHkReverb    = 9001;
+constexpr int kHkKaraoke   = 9002;
+constexpr int kHkLossless  = 9003;
+constexpr int kHkSpatial   = 9004;
+constexpr int kHkMaster    = 9005;
+constexpr int kHkAmbient   = 9006;
+constexpr int kHkMiniHud   = 9007;
+constexpr int kHkRecord    = 9008; // G2: Ctrl+Alt+W Toggle 24-bit WAV REC
+constexpr int kHkPreset    = 9009; // G2: Ctrl+Alt+P Cycle Reverb Preset
+constexpr int kHkBookmark  = 9010; // G2: Ctrl+Alt+O Drop Track Bookmark/Cue
+constexpr int kHkNightMode = 9011; // G2: Ctrl+Alt+N Toggle Late-Night Mode
 constexpr int kHudW = 420;
 constexpr int kHudH = 76;
 
@@ -399,24 +550,52 @@ void FlashOsd(const std::string& msg) {
     g_osdFlashText = msg;
     ReleaseSRWLockExclusive(&g_sysLock);
     g_osdExpireTick.store(GetTickCount64() + 2600, std::memory_order_release);
-    if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
+    HWND h = g_hudHwnd.load(std::memory_order_acquire);
+    if (h) PostMessageW(h, WM_USER + 1, 0, 0);
+}
+
+bool IsAllowedMediaUrl(const std::wstring& host, INTERNET_SCHEME scheme, INTERNET_PORT port, const std::wstring& path) {
+    auto endsWithI = [](const std::wstring& s, const wchar_t* suf) -> bool {
+        size_t sl = wcslen(suf);
+        if (s.size() < sl) return false;
+        return _wcsicmp(s.c_str() + s.size() - sl, suf) == 0;
+    };
+    if (scheme == INTERNET_SCHEME_HTTP) {
+        return (_wcsicmp(host.c_str(), L"127.0.0.1") == 0) && port == 49733 &&
+               (path.rfind(L"/artwork/", 0) == 0);
+    }
+    if (scheme == INTERNET_SCHEME_HTTPS) {
+        return endsWithI(host, L".scdn.co") || endsWithI(host, L".mzstatic.com") ||
+               endsWithI(host, L".deezer.com") || endsWithI(host, L".dzcdn.net") ||
+               endsWithI(host, L".spotifycdn.com");
+    }
+    return false;
 }
 
 bool DownloadUrlBytes(const std::string& url, std::vector<uint8_t>& out) {
     out.clear();
+    if (url.empty() || url.size() > 2048) return false;
     std::wstring wurl = Utf8ToWide(url);
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
-    wchar_t host[256]{}, path[1024]{};
-    uc.lpszHostName = host; uc.dwHostNameLength = 255;
-    uc.lpszUrlPath = path;  uc.dwUrlPathLength = 1023;
+    std::vector<wchar_t> hostBuf(256, L'\0'), pathBuf(2048, L'\0');
+    uc.lpszHostName = hostBuf.data(); uc.dwHostNameLength = static_cast<DWORD>(hostBuf.size() - 1);
+    uc.lpszUrlPath = pathBuf.data();  uc.dwUrlPathLength = static_cast<DWORD>(pathBuf.size() - 1);
     if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"TaurusSuite/3.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
+    if (!IsAllowedMediaUrl(host, uc.nScheme, uc.nPort, path)) return false;
+
+    HINTERNET hSess = WinHttpOpen(L"TaurusSuite/4.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
-    WinHttpSetTimeouts(hSess, 3000, 4000, 4000, 18000);
-    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
-    HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
+    WinHttpSetTimeouts(hSess, 2000, 3000, 3000, 8000);
+    // Disallow cross-origin/arbitrary redirects to prevent SSRF bypass
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), uc.nPort, 0);
+    HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                 (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0) : nullptr;
     bool ok = false;
@@ -427,7 +606,8 @@ bool DownloadUrlBytes(const std::string& url, std::vector<uint8_t>& out) {
                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &stSz, WINHTTP_NO_HEADER_INDEX);
         DWORD avail = 0;
         if (status >= 200 && status < 300) {
-            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && out.size() < 4 * 1024 * 1024) {
+            while (!g_sysStop.load(std::memory_order_acquire) &&
+                   WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && out.size() < 4 * 1024 * 1024) {
                 size_t oldSz = out.size();
                 size_t take = std::min<size_t>(avail, 32768);
                 out.resize(oldSz + take);
@@ -461,7 +641,9 @@ Gdiplus::Bitmap* DecodeBitmapFromBytes(const std::vector<uint8_t>& bytes) {
     HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
     if (!hg) return nullptr;
     void* ptr = GlobalLock(hg);
-    if (ptr) { std::memcpy(ptr, bytes.data(), bytes.size()); GlobalUnlock(hg); }
+    if (!ptr) { GlobalFree(hg); return nullptr; }
+    std::memcpy(ptr, bytes.data(), bytes.size());
+    GlobalUnlock(hg);
     IStream* stm = nullptr;
     Gdiplus::Bitmap* result = nullptr;
     if (SUCCEEDED(CreateStreamOnHGlobal(hg, TRUE, &stm)) && stm) {
@@ -476,6 +658,97 @@ Gdiplus::Bitmap* DecodeBitmapFromBytes(const std::vector<uint8_t>& bytes) {
         GlobalFree(hg);
     }
     return result;
+}
+
+// L2: Render blurred 1920x1080 BMP wallpaper from cover bitmap & apply via SystemParametersInfoW
+void ApplyAlbumWallpaper(Gdiplus::Bitmap* srcBmp) {
+    if (!srcBmp || srcBmp->GetWidth() == 0) return;
+    if (!g_wallpaperApplied) {
+        wchar_t orig[MAX_PATH]{};
+        if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, orig, 0)) {
+            g_origWallpaperPath = orig;
+        }
+    }
+    // Downscale to 48x27 then upscale smoothly to 1280x720 for ultra-fast smooth Gaussian-like ambient wallpaper
+    Gdiplus::Bitmap tiny(48, 27, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics gt(&tiny);
+        gt.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+        gt.DrawImage(srcBmp, 0, 0, 48, 27);
+        Gdiplus::SolidBrush dim(Gdiplus::Color(115, 8, 10, 16));
+        gt.FillRectangle(&dim, 0, 0, 48, 27);
+    }
+    Gdiplus::Bitmap wall(1280, 720, PixelFormat24bppRGB);
+    {
+        Gdiplus::Graphics gw(&wall);
+        gw.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        gw.DrawImage(&tiny, -32, -18, 1344, 756);
+        // Subtle centered crisp album card
+        int card = 340;
+        int cx = (1280 - card) / 2, cy = (720 - card) / 2;
+        Gdiplus::SolidBrush sh(Gdiplus::Color(120, 0, 0, 0));
+        gw.FillRectangle(&sh, cx + 8, cy + 12, card, card);
+        gw.DrawImage(srcBmp, cx, cy, card, card);
+    }
+    // Find built-in BMP encoder CLSID
+    UINT num = 0, sz = 0;
+    Gdiplus::GetImageEncodersSize(&num, &sz);
+    if (sz == 0) return;
+    std::vector<uint8_t> buf(sz);
+    auto* encs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+    Gdiplus::GetImageEncoders(num, sz, encs);
+    CLSID bmpClsid{};
+    bool found = false;
+    for (UINT i = 0; i < num; ++i) {
+        if (encs[i].MimeType && wcscmp(encs[i].MimeType, L"image/bmp") == 0) {
+            bmpClsid = encs[i].Clsid;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return;
+    std::wstring dst = GetConfigDirectory() + L"\\wallpaper.bmp";
+    if (wall.Save(dst.c_str(), &bmpClsid, nullptr) == Gdiplus::Ok) {
+        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(dst.c_str()),
+                              SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        g_wallpaperApplied = true;
+    }
+}
+
+void RestoreOriginalWallpaper() {
+    if (g_wallpaperApplied && !g_origWallpaperPath.empty()) {
+        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(g_origWallpaperPath.c_str()),
+                              SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        g_wallpaperApplied = false;
+    }
+}
+
+// L3: Apply Windows 11 Native Mica/Acrylic & Reactive Album Border Color to Spotify main HWND
+void ApplyWin11WindowEffects(const TaurusAudioConfig& cfg) {
+    static HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+    static FnDwmSetWindowAttribute pDwmSet = hDwm ? reinterpret_cast<FnDwmSetWindowAttribute>(GetProcAddress(hDwm, "DwmSetWindowAttribute")) : nullptr;
+    if (!pDwmSet) return;
+
+    static int lastBackdrop = -1;
+    static DWORD lastBorder = 0xFFFFFFFFu;
+    HWND spHwnd = FindMainSpotifyHwnd();
+    if (!spHwnd) return;
+
+    // DWMWA_SYSTEMBACKDROP_TYPE = 38 (1=None, 2=Mica, 3=Acrylic/Transient, 4=Tabbed)
+    int wantBackdrop = cfg.windowBackdropMode;
+    if (wantBackdrop != lastBackdrop) {
+        DWORD val = (wantBackdrop == 1) ? 2u : (wantBackdrop == 2) ? 3u : (wantBackdrop == 3) ? 4u : 1u;
+        pDwmSet(spHwnd, 38, &val, sizeof(val));
+        lastBackdrop = wantBackdrop;
+    }
+    // DWMWA_BORDER_COLOR = 34 (COLORREF 0x00BBGGRR, or 0xFFFFFFFF for default)
+    DWORD wantBorder = cfg.windowAccentBorder
+        ? static_cast<DWORD>(RGB(g_coverAccent[0], g_coverAccent[1], g_coverAccent[2]))
+        : 0xFFFFFFFFu;
+    if (wantBorder != lastBorder) {
+        pDwmSet(spHwnd, 34, &wantBorder, sizeof(wantBorder));
+        lastBorder = wantBorder;
+    }
 }
 
 void RefreshHudCoverBitmap() {
@@ -533,9 +806,12 @@ void RenderLayeredHud(HWND hwnd) {
     bmi.bmiHeader.biCompression = BI_RGB;
 
     HDC scrDc = GetDC(nullptr);
+    if (!scrDc) return;
     HDC memDc = CreateCompatibleDC(scrDc);
+    if (!memDc) { ReleaseDC(nullptr, scrDc); return; }
     void* bits = nullptr;
     HBITMAP dib = CreateDIBSection(scrDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib) { DeleteDC(memDc); ReleaseDC(nullptr, scrDc); return; }
     HGDIOBJ oldBmp = SelectObject(memDc, dib);
 
     {
@@ -559,7 +835,7 @@ void RenderLayeredHud(HWND hwnd) {
         Gdiplus::SolidBrush shBr(Gdiplus::Color(95, 0, 0, 0));
         g.FillPath(&shBr, &shPath);
 
-        // Main glass pill with calm cover-tinted ambient gradient
+        // Main glass pill
         Gdiplus::GraphicsPath cardPath;
         AddRoundedRectPath(cardPath, 2.0f, 2.0f, kHudW - 4.0f, kHudH - 6.0f, 19.0f);
         Gdiplus::LinearGradientBrush bgBr(
@@ -568,14 +844,31 @@ void RenderLayeredHud(HWND hwnd) {
             Gdiplus::Color(244, 13, 15, 20));
         g.FillPath(&bgBr, &cardPath);
 
-        // Clean calm rim highlight
+        // B5: Subtle live 16-bar FFT mini-visualizer synced to real WASAPI PCM along bottom edge
+        if (m.isPlaying) {
+            SpectrumSnapshot sp = ComputeLiveSpectrum();
+            g.SetClip(&cardPath);
+            for (int b = 0; b < 16; ++b) {
+                float lvl = std::max(0.0f, std::min(1.0f, 0.5f * (sp.bands[b * 2] + sp.bands[b * 2 + 1])));
+                float bh = std::max(2.0f, lvl * 18.0f);
+                float bx = 74.0f + b * 14.0f;
+                Gdiplus::SolidBrush vb(Gdiplus::Color(static_cast<BYTE>(42 + lvl * 70),
+                                                      static_cast<BYTE>(std::min(255, 60 + ar)),
+                                                      static_cast<BYTE>(std::min(255, 160 + ag / 3)),
+                                                      static_cast<BYTE>(std::min(255, 110 + ab / 2))));
+                g.FillRectangle(&vb, bx, 69.0f - bh, 9.0f, bh);
+            }
+            g.ResetClip();
+        }
+
+        // Calm rim highlight
         Gdiplus::Pen rimPen(Gdiplus::Color(95,
                             static_cast<BYTE>(std::min(255, 110 + ar / 2)),
                             static_cast<BYTE>(std::min(255, 110 + ag / 2)),
                             static_cast<BYTE>(std::min(255, 120 + ab / 2))), 1.15f);
         g.DrawPath(&rimPen, &cardPath);
 
-        // Rounded 52x52 Cover Art Thumbnail: REAL animated artwork filmstrip when available, crisp static cover otherwise (ZERO shake!)
+        // Rounded 52x52 Cover Art Thumbnail (animated PNG filmstrip or crisp static cover, zero shake)
         float cx = 12.0f, cy = 10.0f, cs = 52.0f;
         Gdiplus::GraphicsPath covPath;
         AddRoundedRectPath(covPath, cx, cy, cs, cs, 11.0f);
@@ -633,11 +926,11 @@ void RenderLayeredHud(HWND hwnd) {
             Gdiplus::StringFormat csf;
             csf.SetAlignment(Gdiplus::StringAlignmentCenter);
             csf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            std::wstring wb = Utf8ToWide(m.qualityBadge.substr(0, 12));
+            std::wstring wb = Utf8ToWide(Utf8Truncate(m.qualityBadge, 14));
             g.DrawString(wb.c_str(), -1, &fBadge, Gdiplus::RectF(218.0f, 30.0f, 80.0f, 16.0f), &csf, &dkBr);
         }
 
-        // Smooth rounded progress bar under text
+        // Progress bar
         Gdiplus::GraphicsPath pbBg;
         AddRoundedRectPath(pbBg, 74.0f, 54.0f, 224.0f, 4.5f, 2.2f);
         Gdiplus::SolidBrush pbBgBr(Gdiplus::Color(80, 255, 255, 255));
@@ -655,19 +948,17 @@ void RenderLayeredHud(HWND hwnd) {
             g.FillPath(&pbFgBr, &pbFg);
         }
 
-        // Right circular glass transport buttons: Prev (312), Play/Pause (346), Next (380)
+        // Right circular glass transport buttons
         Gdiplus::SolidBrush btnBg(Gdiplus::Color(36, 255, 255, 255));
         Gdiplus::SolidBrush playBg(Gdiplus::Color(240, 255, 255, 255));
         Gdiplus::SolidBrush icoW(Gdiplus::Color(240, 255, 255, 255));
         Gdiplus::SolidBrush icoD(Gdiplus::Color(255, 14, 16, 22));
 
-        // Prev circle
         g.FillEllipse(&btnBg, 308.0f, 22.0f, 28.0f, 28.0f);
         Gdiplus::PointF prevTri[3] = {{326, 30}, {326, 42}, {317, 36}};
         g.FillPolygon(&icoW, prevTri, 3);
         g.FillRectangle(&icoW, 315.0f, 30.0f, 2.2f, 12.0f);
 
-        // Play / Pause circle (highlighted white)
         g.FillEllipse(&playBg, 342.0f, 18.0f, 34.0f, 34.0f);
         if (m.isPlaying) {
             g.FillRectangle(&icoD, 353.5f, 28.5f, 3.6f, 13.0f);
@@ -677,7 +968,6 @@ void RenderLayeredHud(HWND hwnd) {
             g.FillPolygon(&icoD, pTri, 3);
         }
 
-        // Next circle
         g.FillEllipse(&btnBg, 382.0f, 22.0f, 28.0f, 28.0f);
         Gdiplus::PointF nextTri[3] = {{391, 30}, {391, 42}, {400, 36}};
         g.FillPolygon(&icoW, nextTri, 3);
@@ -711,7 +1001,20 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == kHkMaster) { c.masterEnabled = !c.masterEnabled; FlashOsd(c.masterEnabled ? "Taurus DSP ON" : "Taurus DSP Bypass"); }
         else if (wp == kHkAmbient) { c.ambientEnabled = !c.ambientEnabled; FlashOsd(c.ambientEnabled ? "Ambient ON" : "Ambient OFF"); }
         else if (wp == kHkMiniHud) { c.miniHudEnabled = !c.miniHudEnabled; }
-        else if (wp == kHkLossless) {
+        else if (wp == kHkNightMode) { c.nightModeEnabled = !c.nightModeEnabled; FlashOsd(c.nightModeEnabled ? "Night Mode ON" : "Night Mode OFF"); }
+        else if (wp == kHkPreset) {
+            c.reverbEnabled = true;
+            c.reverbPreset = (c.reverbPreset + 1) % 9;
+            FlashOsd("Reverb Preset #" + std::to_string(c.reverbPreset + 1));
+        } else if (wp == kHkRecord) {
+            changed = false;
+            if (g_recActive.load(std::memory_order_acquire)) { StopAudioRecording(); FlashOsd("WAV Recording Saved"); }
+            else { StartAudioRecording("Hotkey-Rec", true); FlashOsd("WAV Recording Started"); }
+        } else if (wp == kHkBookmark) {
+            changed = false;
+            PushNativeHudCommand("bookmark");
+            FlashOsd("Track Bookmark Added");
+        } else if (wp == kHkLossless) {
             changed = false;
             StopLossless();
             FlashOsd("Lossless stopped");
@@ -725,9 +1028,12 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_LBUTTONDOWN) {
         int x = static_cast<int>(static_cast<short>(LOWORD(lp)));
-        if (x >= 306 && x < 338) { PushNativeHudCommand("prev"); return 0; }
-        if (x >= 340 && x < 378) { PushNativeHudCommand("toggle"); return 0; }
-        if (x >= 380 && x < 414) { PushNativeHudCommand("next"); return 0; }
+        int y = static_cast<int>(static_cast<short>(HIWORD(lp)));
+        if (y >= 16 && y <= 56) {
+            if (x >= 306 && x < 338) { PushNativeHudCommand("prev"); return 0; }
+            if (x >= 340 && x < 378) { PushNativeHudCommand("toggle"); return 0; }
+            if (x >= 380 && x < 414) { PushNativeHudCommand("next"); return 0; }
+        }
         ReleaseCapture();
         SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         return 0;
@@ -743,15 +1049,42 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else {
             if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
         }
+        // L2: Wallpaper Sync update on HUD thread (where GDI+ is initialized!)
+        if (c.wallpaperSyncEnabled) {
+            RefreshHudCoverBitmap();
+            uint64_t crev = g_coverRev.load(std::memory_order_acquire);
+            if (g_hudCoverBmp && crev != g_wallpaperCoverRev) {
+                g_wallpaperCoverRev = crev;
+                ApplyAlbumWallpaper(g_hudCoverBmp);
+            }
+        } else if (g_wallpaperApplied) {
+            RestoreOriginalWallpaper();
+            g_wallpaperCoverRev = 0;
+        }
+        // L3: Windows 11 Mica/Acrylic & Reactive Album Border Color
+        ApplyWin11WindowEffects(c);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool needUninit = SUCCEEDED(coHr);
+
     ULONG_PTR gdiplusToken = 0;
     Gdiplus::GdiplusStartupInput gsi;
-    Gdiplus::GdiplusStartup(&gdiplusToken, &gsi, nullptr);
+    if (Gdiplus::GdiplusStartup(&gdiplusToken, &gsi, nullptr) != Gdiplus::Ok) {
+        if (needUninit) CoUninitialize();
+        return 1;
+    }
+
+    // L4: Taskbar progress bar interface (STA COM)
+    ITaskbarList3* taskbar = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_ITaskbarList3, reinterpret_cast<void**>(&taskbar))) && taskbar) {
+        taskbar->HrInit();
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -770,24 +1103,31 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
         wc.lpszClassName, L"Taurus HUD", WS_POPUP,
         x, y, kHudW, kHudH, nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {
+        if (taskbar) taskbar->Release();
         Gdiplus::GdiplusShutdown(gdiplusToken);
+        if (needUninit) CoUninitialize();
         return 1;
     }
-    g_hudHwnd = hwnd;
+    g_hudHwnd.store(hwnd, std::memory_order_release);
 
     bool hkRegistered = false;
     auto syncHotkeys = [&](bool enable) {
         if (enable && !hkRegistered) {
-            RegisterHotKey(hwnd, kHkReverb,   MOD_CONTROL | MOD_ALT, 'R');
-            RegisterHotKey(hwnd, kHkKaraoke,  MOD_CONTROL | MOD_ALT, 'K');
-            RegisterHotKey(hwnd, kHkLossless, MOD_CONTROL | MOD_ALT, 'L');
-            RegisterHotKey(hwnd, kHkSpatial,  MOD_CONTROL | MOD_ALT, 'S');
-            RegisterHotKey(hwnd, kHkMaster,   MOD_CONTROL | MOD_ALT, 'M');
-            RegisterHotKey(hwnd, kHkAmbient,  MOD_CONTROL | MOD_ALT, 'B');
-            RegisterHotKey(hwnd, kHkMiniHud,  MOD_CONTROL | MOD_ALT, 'H');
+            RegisterHotKey(hwnd, kHkReverb,    MOD_CONTROL | MOD_ALT, 'R');
+            RegisterHotKey(hwnd, kHkKaraoke,   MOD_CONTROL | MOD_ALT, 'K');
+            RegisterHotKey(hwnd, kHkLossless,  MOD_CONTROL | MOD_ALT, 'L');
+            RegisterHotKey(hwnd, kHkSpatial,   MOD_CONTROL | MOD_ALT, 'S');
+            RegisterHotKey(hwnd, kHkMaster,    MOD_CONTROL | MOD_ALT, 'M');
+            RegisterHotKey(hwnd, kHkAmbient,   MOD_CONTROL | MOD_ALT, 'B');
+            RegisterHotKey(hwnd, kHkMiniHud,   MOD_CONTROL | MOD_ALT, 'H');
+            RegisterHotKey(hwnd, kHkRecord,    MOD_CONTROL | MOD_ALT, 'W');
+            RegisterHotKey(hwnd, kHkPreset,    MOD_CONTROL | MOD_ALT, 'P');
+            RegisterHotKey(hwnd, kHkBookmark,  MOD_CONTROL | MOD_ALT, 'O');
+            RegisterHotKey(hwnd, kHkNightMode, MOD_CONTROL | MOD_ALT, 'N');
             hkRegistered = true;
         } else if (!enable && hkRegistered) {
-            for (int id : {kHkReverb, kHkKaraoke, kHkLossless, kHkSpatial, kHkMaster, kHkAmbient, kHkMiniHud}) {
+            for (int id : {kHkReverb, kHkKaraoke, kHkLossless, kHkSpatial, kHkMaster, kHkAmbient,
+                           kHkMiniHud, kHkRecord, kHkPreset, kHkBookmark, kHkNightMode}) {
                 UnregisterHotKey(hwnd, id);
             }
             hkRegistered = false;
@@ -795,29 +1135,62 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
     };
 
     SetTimer(hwnd, 1, 83, nullptr);
+    uint64_t lastTbTick = 0;
     MSG msg{};
-    while (!g_sysStop.load(std::memory_order_acquire)) {
-        if (g_sysCfg) syncHotkeys(g_sysCfg->Load().hotkeysEnabled);
+    bool quitLoop = false;
+    while (!g_sysStop.load(std::memory_order_acquire) && !quitLoop) {
+        if (g_sysCfg) {
+            TaurusAudioConfig cfg = g_sysCfg->Load();
+            syncHotkeys(cfg.hotkeysEnabled);
+            // L4: Update Windows Taskbar Progress Bar (~4 Hz)
+            uint64_t now = GetTickCount64();
+            if (taskbar && (now - lastTbTick) >= 250) {
+                lastTbTick = now;
+                HWND spHwnd = FindMainSpotifyHwnd();
+                if (spHwnd) {
+                    if (!cfg.taskbarProgressEnabled) {
+                        taskbar->SetProgressState(spHwnd, TBPF_NOPROGRESS);
+                    } else {
+                        AcquireSRWLockShared(&g_sysLock);
+                        bool playing = g_trackMeta.isPlaying;
+                        double pos = g_trackMeta.positionSec;
+                        double dur = g_trackMeta.durationSec;
+                        ReleaseSRWLockShared(&g_sysLock);
+                        if (dur > 1.0) {
+                            taskbar->SetProgressState(spHwnd, playing ? TBPF_NORMAL : TBPF_PAUSED);
+                            uint64_t curV = static_cast<uint64_t>(std::max(0.0, std::min(dur, pos)) * 100.0);
+                            uint64_t maxV = static_cast<uint64_t>(dur * 100.0);
+                            taskbar->SetProgressValue(spHwnd, curV, std::max<uint64_t>(1, maxV));
+                        } else {
+                            taskbar->SetProgressState(spHwnd, TBPF_NOPROGRESS);
+                        }
+                    }
+                }
+            }
+        }
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) break;
+            if (msg.message == WM_QUIT) { quitLoop = true; break; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         Sleep(20);
     }
 
+    RestoreOriginalWallpaper();
     syncHotkeys(false);
     KillTimer(hwnd, 1);
+    g_hudHwnd.store(nullptr, std::memory_order_release);
     DestroyWindow(hwnd);
-    g_hudHwnd = nullptr;
     if (g_hudCoverBmp) { delete g_hudCoverBmp; g_hudCoverBmp = nullptr; }
     if (g_hudAnimStrip) { delete g_hudAnimStrip; g_hudAnimStrip = nullptr; }
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    if (taskbar) taskbar->Release();
     Gdiplus::GdiplusShutdown(gdiplusToken);
+    if (needUninit) CoUninitialize();
     return 0;
 }
 
-// --- Background System Worker (Device, Ducking, Discord RPC, Auto RAM Trim, Cache Size) ---
+// --- Background System Worker ---
 DWORD WINAPI SystemWorkerProc(LPVOID) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool needUninit = SUCCEEDED(hr);
@@ -831,6 +1204,7 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
     uint64_t lastRpcTick = 0;
     uint64_t lastDevTick = 0;
     uint64_t lastCacheTick = 0;
+    uint64_t lastGameTick = 0;
     uint64_t minimizedSince = 0;
     uint64_t lastTrimTick = 0;
 
@@ -838,22 +1212,30 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
         TaurusAudioConfig cfg = g_sysCfg ? g_sysCfg->Load() : TaurusAudioConfig{};
         uint64_t now = GetTickCount64();
 
-        // Poll audio device & auto-ducking (every 150ms if ducking on, else every 2500ms)
         uint64_t devInterval = cfg.duckEnabled ? 150 : 2500;
         if (now - lastDevTick >= devInterval) {
             PollDeviceAndDucking(enumerator, cfg);
             lastDevTick = now;
         }
 
-        // Fetch song cover artwork + real animated filmstrip asynchronously for Mini-HUD / OSD Toast
-        if (cfg.miniHudEnabled || cfg.osdToastEnabled) {
+        // G4: Gaming Fullscreen Foreground Check (every 1200 ms)
+        if (now - lastGameTick >= 1200) {
+            bool isFs = DetectForegroundFullscreenApp();
+            AcquireSRWLockExclusive(&g_sysLock);
+            g_gamingFullscreen = isFs;
+            ReleaseSRWLockExclusive(&g_sysLock);
+            lastGameTick = now;
+        }
+
+        // Fetch song cover artwork & animated filmstrip for Mini-HUD / OSD / Wallpaper Sync / Win11 Accent Border
+        if (cfg.miniHudEnabled || cfg.osdToastEnabled || cfg.wallpaperSyncEnabled || cfg.windowAccentBorder) {
             std::string wantCover, wantStrip;
             bool stripChanged = false;
             AcquireSRWLockShared(&g_sysLock);
             if (!g_trackMeta.cover.empty() && g_trackMeta.cover != g_coverUrlLoaded) {
                 wantCover = g_trackMeta.cover;
             }
-            if (g_trackMeta.motionStripUrl != g_hudStripUrlLoaded) {
+            if ((cfg.miniHudEnabled || cfg.osdToastEnabled) && g_trackMeta.motionStripUrl != g_hudStripUrlLoaded) {
                 wantStrip = g_trackMeta.motionStripUrl;
                 stripChanged = true;
             }
@@ -867,22 +1249,19 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
                     g_coverUrlLoaded = wantCover;
                     ReleaseSRWLockExclusive(&g_sysLock);
                     g_coverRev.fetch_add(1, std::memory_order_release);
-                    if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
-                } else {
-                    AcquireSRWLockExclusive(&g_sysLock);
-                    g_coverUrlLoaded = wantCover;
-                    ReleaseSRWLockExclusive(&g_sysLock);
+                    HWND h = g_hudHwnd.load(std::memory_order_acquire);
+                    if (h) PostMessageW(h, WM_USER + 1, 0, 0);
                 }
             }
 
             if (stripChanged) {
-                // Immediately clear previous track's animated strip so it never shows over a new track
                 AcquireSRWLockExclusive(&g_sysLock);
                 g_hudStripBytes.clear();
                 g_hudStripUrlLoaded = wantStrip;
                 ReleaseSRWLockExclusive(&g_sysLock);
                 g_hudStripRev.fetch_add(1, std::memory_order_release);
-                if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
+                HWND h = g_hudHwnd.load(std::memory_order_acquire);
+                if (h) PostMessageW(h, WM_USER + 1, 0, 0);
 
                 if (!wantStrip.empty()) {
                     std::vector<uint8_t> stripData;
@@ -893,20 +1272,21 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
                         }
                         ReleaseSRWLockExclusive(&g_sysLock);
                         g_hudStripRev.fetch_add(1, std::memory_order_release);
-                        if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
+                        HWND h2 = g_hudHwnd.load(std::memory_order_acquire);
+                        if (h2) PostMessageW(h2, WM_USER + 1, 0, 0);
                     }
                 }
             }
         }
 
-        // #17 Discord RPC updates
+        // F5: Discord Rich Presence Pro
         if (cfg.discordRpcEnabled) {
             uint64_t rev = g_trackRev.load(std::memory_order_acquire);
             if (rev != lastRpcRev || (now - lastRpcTick) > 15000) {
                 AcquireSRWLockShared(&g_sysLock);
                 TrackMetadata m = g_trackMeta;
                 ReleaseSRWLockShared(&g_sysLock);
-                if (!m.title.empty()) discord.UpdateActivity(m);
+                if (!m.title.empty()) discord.UpdateActivity(m, cfg.discordShowLyrics);
                 lastRpcRev = rev;
                 lastRpcTick = now;
             }
@@ -918,7 +1298,7 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
         g_discordConnected = discord.IsConnected();
         ReleaseSRWLockExclusive(&g_sysLock);
 
-        // #48 Spotify Storage cache size every 60s
+        // Spotify Storage cache size every 60s
         if (lastCacheTick == 0 || (now - lastCacheTick) > 60000) {
             double mb = GetSpotifyCacheSizeMb();
             AcquireSRWLockExclusive(&g_sysLock);
@@ -927,8 +1307,8 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
             lastCacheTick = now;
         }
 
-        // #49 Auto RAM Trimmer when Spotify is minimized > 2 minutes
-        if (cfg.ramTrimmerEnabled && (now - lastTrimTick) > 180000) {
+        // Auto RAM Trimmer when unfocused > 2 min (or Gaming Mode fullscreen)
+        if ((cfg.ramTrimmerEnabled || cfg.gamingModeEnabled) && (now - lastTrimTick) > 180000) {
             HWND fg = GetForegroundWindow();
             DWORD fgPid = 0;
             if (fg) GetWindowThreadProcessId(fg, &fgPid);
@@ -954,28 +1334,25 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
     return 0;
 }
 
+void WriteFileAtomic(const std::wstring& dstPath, const std::string& content) {
+    std::wstring tmpPath = dstPath + L".tmp";
+    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &wr, nullptr) && wr == content.size();
+    CloseHandle(h);
+    if (ok) MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    else DeleteFileW(tmpPath.c_str());
+}
+
 void WriteObsFiles(const TrackMetadata& m) {
     std::wstring obsDir = GetConfigDirectory() + L"\\obs";
     CreateDirectoryW(obsDir.c_str(), nullptr);
 
     std::string txt = m.artist.empty() ? m.title : (m.artist + " - " + m.title);
     if (!m.qualityBadge.empty()) txt += " [" + m.qualityBadge + "]";
-    std::wstring txtPath = obsDir + L"\\now_playing.txt";
-    HANDLE h = CreateFileW(txtPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD wr = 0;
-        WriteFile(h, txt.data(), static_cast<DWORD>(txt.size()), &wr, nullptr);
-        CloseHandle(h);
-    }
-
-    std::string js = BuildObsJsonStatus();
-    std::wstring jsPath = obsDir + L"\\now_playing.json";
-    h = CreateFileW(jsPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD wr = 0;
-        WriteFile(h, js.data(), static_cast<DWORD>(js.size()), &wr, nullptr);
-        CloseHandle(h);
-    }
+    WriteFileAtomic(obsDir + L"\\now_playing.txt", txt);
+    WriteFileAtomic(obsDir + L"\\now_playing.json", BuildObsJsonStatus());
 }
 
 std::wstring GetSpotifyStorageDir() {
@@ -987,6 +1364,9 @@ std::wstring GetSpotifyStorageDir() {
 
 } // namespace
 
+void SetSafeModeActive(bool active) { g_safeMode.store(active, std::memory_order_release); }
+bool IsSafeModeActive() { return g_safeMode.load(std::memory_order_acquire); }
+
 void StartSystemFeatures(AtomicAudioConfig* cfg) {
     g_sysCfg = cfg;
     g_sysStop.store(false, std::memory_order_release);
@@ -997,9 +1377,10 @@ void StartSystemFeatures(AtomicAudioConfig* cfg) {
 void StopSystemFeatures() {
     StopAudioRecording();
     g_sysStop.store(true, std::memory_order_release);
-    if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_QUIT, 0, 0);
-    if (g_sysThread) { WaitForSingleObject(g_sysThread, 1200); CloseHandle(g_sysThread); g_sysThread = nullptr; }
-    if (g_hudThread) { WaitForSingleObject(g_hudThread, 1200); CloseHandle(g_hudThread); g_hudThread = nullptr; }
+    HWND h = g_hudHwnd.load(std::memory_order_acquire);
+    if (h) PostMessageW(h, WM_QUIT, 0, 0);
+    if (g_sysThread) { WaitForSingleObject(g_sysThread, 1500); CloseHandle(g_sysThread); g_sysThread = nullptr; }
+    if (g_hudThread) { WaitForSingleObject(g_hudThread, 1500); CloseHandle(g_hudThread); g_hudThread = nullptr; }
 }
 
 void UpdateSystemTrackInfo(const TrackMetadata& meta) {
@@ -1023,7 +1404,8 @@ void UpdateSystemTrackInfo(const TrackMetadata& meta) {
             g_osdExpireTick.store(GetTickCount64() + 3600, std::memory_order_release);
         }
     }
-    if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
+    HWND h = g_hudHwnd.load(std::memory_order_acquire);
+    if (h) PostMessageW(h, WM_USER + 1, 0, 0);
 }
 
 void RecordAudioTap(const float* interleaved, uint32_t frames, uint32_t stride, uint32_t sampleRate, bool isPostDsp) {
@@ -1037,13 +1419,14 @@ void RecordAudioTap(const float* interleaved, uint32_t frames, uint32_t stride, 
         const float* fp = interleaved + static_cast<size_t>(i) * stride;
         uint32_t idx = static_cast<uint32_t>((w + i) & kRecRingMask);
         g_recL[idx] = std::isfinite(fp[0]) ? fp[0] : 0.0f;
-        g_recR[idx] = (stereo && std::isfinite(fp[1])) ? fp[1] : g_recL[idx];
+        g_recR[idx] = stereo ? (std::isfinite(fp[1]) ? fp[1] : 0.0f) : g_recL[idx];
     }
     g_recWrite.store(w + frames, std::memory_order_release);
 }
 
 bool StartAudioRecording(const std::string& baseName, bool postDsp) {
     StopAudioRecording();
+    std::lock_guard<std::mutex> lk(g_recCtrlLock);
     std::wstring recDir = GetConfigDirectory() + L"\\recordings";
     CreateDirectoryW(recDir.c_str(), nullptr);
 
@@ -1053,8 +1436,12 @@ bool StartAudioRecording(const std::string& baseName, bool postDsp) {
     snprintf(ts, sizeof(ts), "_%04u%02u%02u_%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::string fname = SanitizeSafeStem(baseName) + ts + ".wav";
 
-    g_recFileName = fname;
-    g_recFullPath = recDir + L"\\" + Utf8ToWide(fname);
+    {
+        AcquireSRWLockExclusive(&g_sysLock);
+        g_recFileName = fname;
+        g_recFullPath = recDir + L"\\" + Utf8ToWide(fname);
+        ReleaseSRWLockExclusive(&g_sysLock);
+    }
     g_recWrite.store(0, std::memory_order_relaxed);
     g_recRead.store(0, std::memory_order_relaxed);
     g_recWrittenFrames.store(0, std::memory_order_relaxed);
@@ -1071,13 +1458,184 @@ bool StartAudioRecording(const std::string& baseName, bool postDsp) {
 }
 
 void StopAudioRecording() {
+    std::lock_guard<std::mutex> lk(g_recCtrlLock);
     if (!g_recActive.load(std::memory_order_acquire) && !g_recThread) return;
     g_recActive.store(false, std::memory_order_release);
     if (g_recThread) {
-        WaitForSingleObject(g_recThread, 2000);
+        WaitForSingleObject(g_recThread, 3000);
         CloseHandle(g_recThread);
         g_recThread = nullptr;
     }
+}
+
+// --- J6: Micro-Sampler Rolling Ring Tap + Zero-Crossing 24-bit WAV Chopper ---
+void SampleLoopTap(const float* interleaved, uint32_t frames, uint32_t stride, uint32_t sampleRate) {
+    if (!interleaved || frames == 0 || stride < 1) return;
+    g_sampRate.store(sampleRate, std::memory_order_relaxed);
+    uint64_t w = g_sampWrite.load(std::memory_order_relaxed);
+    const bool stereo = (stride >= 2);
+    for (uint32_t i = 0; i < frames; ++i) {
+        const float* fp = interleaved + static_cast<size_t>(i) * stride;
+        uint32_t idx = static_cast<uint32_t>((w + i) & kSampRingMask);
+        g_sampL[idx] = std::isfinite(fp[0]) ? fp[0] : 0.0f;
+        g_sampR[idx] = stereo ? (std::isfinite(fp[1]) ? fp[1] : 0.0f) : g_sampL[idx];
+    }
+    g_sampWrite.store(w + frames, std::memory_order_release);
+}
+
+std::string CaptureLoopSampleWav(int bars, double bpm, const std::string& baseName) {
+    if (bars < 1) bars = 4;
+    if (bars > 16) bars = 16;
+    if (!std::isfinite(bpm) || bpm < 50.0 || bpm > 220.0) bpm = 120.0;
+
+    uint32_t sr = g_sampRate.load(std::memory_order_relaxed);
+    if (sr < 8000 || sr > 384000) sr = 48000;
+    uint64_t avail = g_sampWrite.load(std::memory_order_acquire);
+    double loopSec = (static_cast<double>(bars) * 4.0 * 60.0) / bpm;
+    uint64_t wantFrames = static_cast<uint64_t>(std::llround(loopSec * sr));
+    uint64_t maxAvail = std::min<uint64_t>(avail, kSampRingFrames - 4096);
+    if (maxAvail < static_cast<uint64_t>(sr / 2)) return "";
+    if (wantFrames > maxAvail) wantFrames = maxAvail;
+
+    uint64_t endPos = avail;
+    uint64_t startPos = endPos - wantFrames;
+
+    // Snap start/end within ±512 samples to nearest positive-going zero crossing for click-free DAW loop
+    auto findZeroCross = [&](uint64_t center) -> uint64_t {
+        uint64_t best = center;
+        float bestAbs = 999.0f;
+        for (int off = -256; off <= 256; ++off) {
+            int64_t p = static_cast<int64_t>(center) + off;
+            if (p <= 1 || static_cast<uint64_t>(p) >= avail) continue;
+            float v0 = 0.5f * (g_sampL[(p - 1) & kSampRingMask] + g_sampR[(p - 1) & kSampRingMask]);
+            float v1 = 0.5f * (g_sampL[p & kSampRingMask] + g_sampR[p & kSampRingMask]);
+            if (v0 <= 0.0f && v1 >= 0.0f && std::fabs(v1) < bestAbs) {
+                bestAbs = std::fabs(v1);
+                best = static_cast<uint64_t>(p);
+            }
+        }
+        return best;
+    };
+    startPos = findZeroCross(startPos);
+    endPos = findZeroCross(endPos);
+    if (endPos <= startPos + 1024) return "";
+    uint64_t count = endPos - startPos;
+
+    std::wstring dir = GetConfigDirectory() + L"\\samples";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char ts[48];
+    snprintf(ts, sizeof(ts), "_%dbars_%dbpm_%02u%02u%02u", bars, static_cast<int>(std::lround(bpm)), st.wHour, st.wMinute, st.wSecond);
+    std::string fname = SanitizeSafeStem(baseName) + ts + ".wav";
+    std::wstring full = dir + L"\\" + Utf8ToWide(fname);
+
+    HANDLE h = CreateFileW(full.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return "";
+    uint8_t dummyHdr[44]{};
+    DWORD wr = 0;
+    WriteFile(h, dummyHdr, 44, &wr, nullptr);
+
+    const uint64_t fadeLen = std::min<uint64_t>(count / 8, static_cast<uint64_t>(sr * 0.003));
+    std::vector<uint8_t> pcm(static_cast<size_t>(count) * 6);
+    uint8_t* p = pcm.data();
+    for (uint64_t i = 0; i < count; ++i) {
+        uint32_t idx = static_cast<uint32_t>((startPos + i) & kSampRingMask);
+        float env = 1.0f;
+        if (i < fadeLen) env = static_cast<float>(i) / static_cast<float>(std::max<uint64_t>(1, fadeLen));
+        else if (i + fadeLen >= count) env = static_cast<float>(count - 1 - i) / static_cast<float>(std::max<uint64_t>(1, fadeLen));
+        float fl = std::max(-0.9999f, std::min(0.9999f, g_sampL[idx] * env));
+        float fr = std::max(-0.9999f, std::min(0.9999f, g_sampR[idx] * env));
+        int32_t ql = static_cast<int32_t>(std::lround(fl * 8388607.0f));
+        int32_t qr = static_cast<int32_t>(std::lround(fr * 8388607.0f));
+        p[0] = static_cast<uint8_t>(ql & 0xFF); p[1] = static_cast<uint8_t>((ql >> 8) & 0xFF); p[2] = static_cast<uint8_t>((ql >> 16) & 0xFF);
+        p[3] = static_cast<uint8_t>(qr & 0xFF); p[4] = static_cast<uint8_t>((qr >> 8) & 0xFF); p[5] = static_cast<uint8_t>((qr >> 16) & 0xFF);
+        p += 6;
+    }
+    WriteFile(h, pcm.data(), static_cast<DWORD>(pcm.size()), &wr, nullptr);
+    WriteWav24Header(h, sr, count);
+    CloseHandle(h);
+
+    AcquireSRWLockExclusive(&g_sysLock);
+    g_lastSampleFile = fname;
+    ReleaseSRWLockExclusive(&g_sysLock);
+    LogPrintf("J6: Captured %d-bar sample WAV (%llu frames): %s", bars, static_cast<unsigned long long>(count), fname.c_str());
+    return fname;
+}
+
+// --- M4: Enumerate and Switch Default Windows Audio Render Output Device ---
+std::vector<AudioOutputDevice> ListAudioOutputDevices() {
+    std::vector<AudioOutputDevice> out;
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool needUninit = SUCCEEDED(coHr);
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                   __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator))) && enumerator) {
+        std::wstring defId;
+        IMMDevice* defDev = nullptr;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+            LPWSTR wid = nullptr;
+            if (SUCCEEDED(defDev->GetId(&wid)) && wid) { defId = wid; CoTaskMemFree(wid); }
+            defDev->Release();
+        }
+
+        IMMDeviceCollection* col = nullptr;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+            UINT count = 0;
+            col->GetCount(&count);
+            for (UINT i = 0; i < count && i < 32; ++i) {
+                IMMDevice* d = nullptr;
+                if (FAILED(col->Item(i, &d)) || !d) continue;
+                LPWSTR wid = nullptr;
+                if (SUCCEEDED(d->GetId(&wid)) && wid) {
+                    AudioOutputDevice item;
+                    item.id = WideToUtf8(wid);
+                    item.isDefault = (!defId.empty() && defId == wid);
+                    IPropertyStore* st = nullptr;
+                    if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &st)) && st) {
+                        PROPVARIANT pv;
+                        PropVariantInit(&pv);
+                        if (SUCCEEDED(st->GetValue(kPkeyFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+                            item.name = WideToUtf8(pv.pwszVal);
+                        }
+                        PropVariantClear(&pv);
+                        st->Release();
+                    }
+                    CoTaskMemFree(wid);
+                    if (!item.name.empty()) out.push_back(std::move(item));
+                }
+                d->Release();
+            }
+            col->Release();
+        }
+        enumerator->Release();
+    }
+    if (needUninit) CoUninitialize();
+    return out;
+}
+
+bool SwitchAudioOutputDevice(const std::string& deviceId) {
+    if (deviceId.empty() || deviceId.size() > 256) return false;
+    std::wstring wid = Utf8ToWide(deviceId);
+    if (wid.empty()) return false;
+
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool needUninit = SUCCEEDED(coHr);
+    bool ok = false;
+
+    IPolicyConfig* pPolicy = nullptr;
+    if (SUCCEEDED(CoCreateInstance(kClsidPolicyConfig, nullptr, CLSCTX_ALL,
+                                   kIidPolicyConfig, reinterpret_cast<void**>(&pPolicy))) && pPolicy) {
+        HRESULT hr1 = pPolicy->SetDefaultEndpoint(wid.c_str(), eConsole);
+        pPolicy->SetDefaultEndpoint(wid.c_str(), eMultimedia);
+        pPolicy->SetDefaultEndpoint(wid.c_str(), eCommunications);
+        ok = SUCCEEDED(hr1);
+        pPolicy->Release();
+    }
+    if (needUninit) CoUninitialize();
+    if (ok) LogPrintf("M4: Switched Windows default audio output to %s", deviceId.c_str());
+    return ok;
 }
 
 double TrimSpotifyWorkingSetMb() {
@@ -1123,6 +1681,7 @@ double GetSpotifyCacheSizeMb() {
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; // Prevent junction loops / traversal
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 stack.push_back(dir + L"\\" + fd.cFileName);
             } else {
@@ -1135,6 +1694,8 @@ double GetSpotifyCacheSizeMb() {
 }
 
 double PruneSpotifyCacheMb(double targetMaxMb) {
+    if (!std::isfinite(targetMaxMb)) targetMaxMb = 512.0;
+    targetMaxMb = std::max(64.0, std::min(100000.0, targetMaxMb));
     std::wstring root = GetSpotifyStorageDir();
     if (root.empty()) return 0.0;
     struct Entry { std::wstring path; uint64_t size; uint64_t mtime; };
@@ -1149,10 +1710,13 @@ double PruneSpotifyCacheMb(double targetMaxMb) {
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             std::wstring full = dir + L"\\" + fd.cFileName;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 stack.push_back(std::move(full));
             } else {
+                // Skip Spotify's index/database files
+                if (wcsstr(fd.cFileName, L"index.dat") != nullptr || wcsstr(fd.cFileName, L".db") != nullptr) continue;
                 uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
                 uint64_t mt = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
                 total += sz;
@@ -1161,7 +1725,7 @@ double PruneSpotifyCacheMb(double targetMaxMb) {
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    uint64_t cap = static_cast<uint64_t>(std::max(0.0, targetMaxMb) * 1024.0 * 1024.0);
+    uint64_t cap = static_cast<uint64_t>(targetMaxMb * 1024.0 * 1024.0);
     if (total <= cap) return 0.0;
     std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
     uint64_t removed = 0;
@@ -1177,13 +1741,20 @@ double PruneSpotifyCacheMb(double targetMaxMb) {
 }
 
 bool AppendPlayLogLine(const std::string& jsonEntry) {
-    if (jsonEntry.empty() || jsonEntry.size() > 2048) return false;
+    if (jsonEntry.size() < 4 || jsonEntry.size() > 2048) return false;
+    // Strip control newlines so 1 entry == 1 JSONL object line
+    std::string line;
+    line.reserve(jsonEntry.size() + 1);
+    for (char c : jsonEntry) {
+        if (c == '\r' || c == '\n') continue;
+        line.push_back(c);
+    }
+    if (line.size() < 4 || line.front() != '{' || line.back() != '}') return false;
+    line.push_back('\n');
+
     std::wstring path = GetConfigDirectory() + L"\\playlog.jsonl";
     HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    std::string line = jsonEntry;
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-    line.push_back('\n');
     DWORD wr = 0;
     BOOL ok = WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &wr, nullptr);
     CloseHandle(h);
@@ -1196,7 +1767,6 @@ std::string ReadPlayLogJsonArray(size_t maxEntries) {
     if (h == INVALID_HANDLE_VALUE) return "[]";
     LARGE_INTEGER fsz{};
     if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0) { CloseHandle(h); return "[]"; }
-    // Read at most last 512 KB for speed
     const int64_t maxBytes = 512 * 1024;
     if (fsz.QuadPart > maxBytes) {
         LARGE_INTEGER sp{}; sp.QuadPart = fsz.QuadPart - maxBytes;
@@ -1205,7 +1775,7 @@ std::string ReadPlayLogJsonArray(size_t maxEntries) {
     size_t toRead = static_cast<size_t>(std::min<int64_t>(fsz.QuadPart, maxBytes));
     std::string buf(toRead, '\0');
     DWORD rd = 0;
-    ReadFile(h, buf.data(), static_cast<DWORD>(toRead), &rd, nullptr);
+    if (!ReadFile(h, buf.data(), static_cast<DWORD>(toRead), &rd, nullptr)) { CloseHandle(h); return "[]"; }
     CloseHandle(h);
     buf.resize(rd);
 
@@ -1218,12 +1788,14 @@ std::string ReadPlayLogJsonArray(size_t maxEntries) {
     while (pos < buf.size()) {
         size_t nl = buf.find('\n', pos);
         std::string line = (nl == std::string::npos) ? buf.substr(pos) : buf.substr(pos, nl - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         if (line.size() > 2 && line.front() == '{' && line.back() == '}') lines.push_back(std::move(line));
         if (nl == std::string::npos) break;
         pos = nl + 1;
     }
     size_t start = (lines.size() > maxEntries) ? (lines.size() - maxEntries) : 0;
     std::ostringstream os;
+    os.imbue(std::locale::classic());
     os << "[";
     for (size_t i = start; i < lines.size(); ++i) {
         if (i > start) os << ",";
@@ -1237,53 +1809,61 @@ std::string BuildObsJsonStatus() {
     AcquireSRWLockShared(&g_sysLock);
     TrackMetadata m = g_trackMeta;
     ReleaseSRWLockShared(&g_sysLock);
+    double safePos = std::isfinite(m.positionSec) ? m.positionSec : 0.0;
+    double safeDur = std::isfinite(m.durationSec) ? m.durationSec : 0.0;
     std::ostringstream os;
+    os.imbue(std::locale::classic());
     os << "{"
        << "\"title\":\"" << JsonEsc(m.title) << "\","
        << "\"artist\":\"" << JsonEsc(m.artist) << "\","
        << "\"album\":\"" << JsonEsc(m.album) << "\","
        << "\"cover\":\"" << JsonEsc(m.cover) << "\","
+       << "\"lyric\":\"" << JsonEsc(m.lyric) << "\","
        << "\"qualityBadge\":\"" << JsonEsc(m.qualityBadge) << "\","
        << "\"dspBadge\":\"" << JsonEsc(m.dspBadge) << "\","
        << "\"isPlaying\":" << (m.isPlaying ? "true" : "false") << ","
-       << "\"positionSec\":" << m.positionSec << ","
-       << "\"durationSec\":" << m.durationSec
+       << "\"positionSec\":" << safePos << ","
+       << "\"durationSec\":" << safeDur
        << "}";
     return os.str();
 }
 
 std::string BuildObsWidgetHtml() {
+    // XSS-safe DOM construction (zero innerHTML with untrusted badge/track strings!)
     return R"HTML(<!doctype html><html><head><meta charset="utf-8"><title>Taurus OBS Widget</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 body{background:transparent;overflow:hidden;padding:12px}
 .card{display:flex;align-items:center;gap:14px;width:440px;padding:12px 16px;border-radius:18px;
-background:rgba(16,18,24,0.84);border:1px solid rgba(255,255,255,0.14);color:#fff;box-shadow:0 12px 32px rgba(0,0,0,0.45)}
+background:rgba(16,18,24,0.86);border:1px solid rgba(255,255,255,0.14);color:#fff;box-shadow:0 12px 32px rgba(0,0,0,0.45)}
 img{width:64px;height:64px;border-radius:12px;object-fit:cover;background:#1f2430;flex-shrink:0}
 .info{min-width:0;flex:1}
 .t{font-size:17px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .a{font-size:13px;color:rgba(255,255,255,0.72);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.badges{display:flex;gap:6px;margin-top:6px}
+.l{font-size:11.5px;color:#93c5fd;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:15px}
+.badges{display:flex;gap:6px;margin-top:5px}
 .b{font-size:10px;font-weight:800;padding:2px 7px;border-radius:6px;background:rgba(30,215,96,0.2);color:#86efac}
 .b.ll{background:linear-gradient(135deg,#1ed760,#38bdf8);color:#04120a}
-.bar{height:4px;border-radius:99px;background:rgba(255,255,255,0.15);margin-top:8px;overflow:hidden}
+.bar{height:4px;border-radius:99px;background:rgba(255,255,255,0.15);margin-top:7px;overflow:hidden}
 .fill{height:100%;background:#1ed760;width:0%;transition:width .5s linear}
 </style></head><body>
 <div class="card"><img id="cov" src="" alt=""><div class="info">
 <div class="t" id="ti">Spotify</div><div class="a" id="ar">Taurus Audio Suite</div>
-<div class="badges" id="bg"></div><div class="bar"><div class="fill" id="fl"></div></div>
+<div class="l" id="ly"></div><div class="badges" id="bg"></div>
+<div class="bar"><div class="fill" id="fl"></div></div>
 </div></div>
 <script>
 async function tick(){try{const r=await fetch('/obs/data');const d=await r.json();
 document.getElementById('ti').textContent=d.title||'Spotify';
 document.getElementById('ar').textContent=d.artist||'Taurus Audio Suite';
-if(d.cover)document.getElementById('cov').src=d.cover;
-let h='';if(d.qualityBadge)h+='<span class="b ll">'+d.qualityBadge+'</span>';
-if(d.dspBadge)h+='<span class="b">'+d.dspBadge+'</span>';
-document.getElementById('bg').innerHTML=h;
-const p=d.durationSec>0?Math.min(100,(d.positionSec/d.durationSec)*100):0;
+document.getElementById('ly').textContent=d.lyric||'';
+if(d.cover&&/^https:\/\//i.test(d.cover))document.getElementById('cov').src=d.cover;
+const bg=document.getElementById('bg');bg.textContent='';
+if(d.qualityBadge){const s=document.createElement('span');s.className='b ll';s.textContent=d.qualityBadge;bg.appendChild(s);}
+if(d.dspBadge){const s=document.createElement('span');s.className='b';s.textContent=d.dspBadge;bg.appendChild(s);}
+const p=d.durationSec>0?Math.max(0,Math.min(100,(d.positionSec/d.durationSec)*100)):0;
 document.getElementById('fl').style.width=p+'%';
-}catch{}}setInterval(tick,1000);tick();
+}catch{}}setInterval(tick,900);tick();
 </script></body></html>)HTML";
 }
 
@@ -1291,12 +1871,16 @@ SystemTelemetry ReadSystemTelemetry() {
     SystemTelemetry t;
     AcquireSRWLockShared(&g_sysLock);
     t.audioDeviceName = g_deviceName;
+    t.audioDeviceId = g_deviceId;
     t.duckingActive = g_duckingNow;
     t.discordConnected = g_discordConnected;
+    t.gamingFullscreenActive = g_gamingFullscreen;
     t.cacheSizeMb = g_cacheSizeMb;
     t.lastTrimFreedMb = g_lastTrimFreedMb;
     t.recordFile = g_recFileName;
+    t.lastSampleFile = g_lastSampleFile;
     ReleaseSRWLockShared(&g_sysLock);
+    t.safeModeActive = g_safeMode.load(std::memory_order_acquire);
     t.recording = g_recActive.load(std::memory_order_acquire);
     t.recordPostDsp = g_recPostDsp.load(std::memory_order_relaxed);
     uint32_t sr = g_recRate.load(std::memory_order_relaxed);
@@ -1305,7 +1889,7 @@ SystemTelemetry ReadSystemTelemetry() {
 }
 
 void PushNativeHudCommand(const std::string& action) {
-    EnqueueWebJamCommandJson("{\"action\":\"" + JsonEsc(action) + "\"}");
+    PushWebJamCommand("{\"action\":\"" + JsonEsc(action) + "\"}");
 }
 
 } // namespace taurus

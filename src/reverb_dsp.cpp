@@ -44,6 +44,7 @@ constexpr float kDiffFb[4]  = { 0.58f, 0.54f, 0.50f, 0.46f  };
 
 inline uint32_t NextPow2(uint32_t v) {
     if (v <= 1) return 2;
+    if (v >= (1u << 30)) return 1u << 30;
     v--;
     v |= v >> 1;
     v |= v >> 2;
@@ -112,13 +113,13 @@ AtomicReverbConfig::AtomicReverbConfig() {
 
 ReverbConfig AtomicReverbConfig::Load() const {
     ReverbConfig c;
+    c.generation = generation_.load(std::memory_order_acquire);
     c.enabled    = enabled_.load(std::memory_order_relaxed) != 0;
     c.preset     = preset_.load(std::memory_order_relaxed);
     c.amount     = BitsToFloat(amountBits_.load(std::memory_order_relaxed));
     c.decayScale = BitsToFloat(decayScaleBits_.load(std::memory_order_relaxed));
     c.damping    = BitsToFloat(dampingBits_.load(std::memory_order_relaxed));
     c.width      = BitsToFloat(widthBits_.load(std::memory_order_relaxed));
-    c.generation = generation_.load(std::memory_order_acquire);
     return c;
 }
 
@@ -156,6 +157,7 @@ void FdnReverb::DelayLine::Clear() {
 }
 
 inline float FdnReverb::DelayLine::ReadFrac(float delay) const {
+    if (buf.size() < 4 || !std::isfinite(delay)) return 0.0f;
     float maxD = static_cast<float>(mask - 2);
     if (delay < 1.0f) delay = 1.0f;
     if (delay > maxD) delay = maxD;

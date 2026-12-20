@@ -6,7 +6,9 @@
 namespace taurus {
 
 struct LosslessFileInfo {
-    std::string name;
+    std::string name;      // Display / lookup key (unique filename or "[dir#N] filename")
+    std::string folder;    // Source folder tag ("default" or extra folder path)
+    bool deletable = true; // Only true for files inside %APPDATA%\TaurusReverb\lossless
     uint64_t sizeBytes = 0;
     uint32_t sampleRate = 0;
     uint32_t bitDepth = 0;
@@ -25,30 +27,37 @@ struct LosslessStatus {
     float gain = 1.0f;
     double replacedSec = 0.0;
     double filePosSec = 0.0;
+    int abxMode = 0;             // C6: 0=Normal, 1=ForceSpotifyDry, 2=ForceLossless
     std::string error;
 };
 
-// Returns %APPDATA%\TaurusReverb\lossless (creates directory if needed).
+// Returns primary lossless directory (%APPDATA%\TaurusReverb\lossless on Windows).
 std::wstring GetLosslessDirectory();
 
-// Scans %APPDATA%\TaurusReverb\lossless for .flac and .wav files with header metadata.
+// C3: Multi-folder extra local/NAS directories persisted in extra_lossless_dirs.txt.
+std::vector<std::string> GetExtraLosslessDirs();
+bool SetExtraLosslessDirs(const std::vector<std::string>& dirs);
+
+// Scans primary + extra directories for .flac and .wav files with header metadata.
 std::vector<LosslessFileInfo> ListLosslessFiles();
 
 // Starts asynchronous capture + cross-correlation anchor + streaming PCM replacement for `filename`.
-// hintSec < 0 searches the whole file; otherwise searches [hintSec - 12, hintSec + 15] first with full fallback.
 bool StartLosslessAnchor(const std::string& filename, double hintSec);
 
 // Stops active replacement / cancels pending anchor cleanly.
 void StopLossless();
 
-// Deletes a file inside %APPDATA%\TaurusReverb\lossless safely (stops playback if active on it).
+// Deletes a file inside the primary lossless directory ONLY (never deletes files in external user/NAS dirs).
 bool DeleteLosslessFile(const std::string& filename);
 
 // Sets analog varispeed playback rate (0.5..2.0x; 1.0 = exact sync) for active Lossless FLAC/WAV.
 void SetLosslessSpeed(float speed);
 
-// Called on WASAPI audio render thread BEFORE TaurusDspChain runs.
-// Captures mono reference frames when armed, and smoothly substitutes aligned FLAC PCM when locked.
+// C6: Instant lock-free Blind ABX toggle (0=Normal, 1=ForceSpotifyDry, 2=ForceLossless).
+void SetLosslessAbxMode(int mode);
+int GetLosslessAbxMode();
+
+// Called on audio render thread BEFORE TaurusDspChain runs.
 void ProcessLosslessOnAudioThread(float* interleaved, uint32_t frames, uint32_t strideChannels,
                                   double sampleRate, uint64_t sourceEpoch, uint64_t sourceFrame,
                                   bool inputIsSilent);

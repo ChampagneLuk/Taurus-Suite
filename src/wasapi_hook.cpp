@@ -49,6 +49,7 @@ struct StreamFormat {
     uint32_t channels = 2;
     uint32_t bitsPerSample = 32;
     bool isFloat = true;
+    bool exclusive = false;
     bool valid = false;
 };
 
@@ -59,6 +60,7 @@ struct ClientFormatEntry {
 };
 
 struct RenderStreamSlot {
+    SRWLOCK slotLock = SRWLOCK_INIT; // Per-slot lock keeps global g_stateLock free during DSP execution
     IAudioRenderClient* render = nullptr;
     IAudioClient* ownerClient = nullptr;
     StreamFormat fmt;
@@ -86,10 +88,11 @@ struct PatchedVtable {
     void* original = nullptr;
     void* replacement = nullptr;
 };
-constexpr size_t kMaxPatches = 24;
+constexpr size_t kMaxPatches = 64;
 PatchedVtable g_patches[kMaxPatches]{};
 size_t g_patchCount = 0;
 
+// Fallback originals (multi-vtable safe lookup first, fallback to primary)
 FnInitialize g_origInitialize = nullptr;
 FnInitializeShared g_origInitShared = nullptr;
 FnReset g_origReset = nullptr;
@@ -97,7 +100,9 @@ FnGetService g_origGetService = nullptr;
 FnGetBuffer g_origGetBuffer = nullptr;
 FnReleaseBuffer g_origReleaseBuffer = nullptr;
 
+std::atomic<uint32_t> g_inFlightHooks{0};
 std::atomic<bool> g_hookInstalled{false};
+std::atomic<bool> g_exclusiveActive{false};
 std::atomic<uint32_t> g_activeStreams{0};
 std::atomic<uint32_t> g_lastSampleRate{0};
 std::atomic<uint32_t> g_lastChannels{0};
@@ -110,38 +115,62 @@ std::atomic<uint32_t> g_lastProcessUs{0};
 std::atomic<uint64_t> g_sourceEpoch{1};
 LARGE_INTEGER g_qpcFreq{};
 
-StreamFormat ParseWaveFormat(const WAVEFORMATEX* wfx) {
+struct HookGuard {
+    HookGuard() { g_inFlightHooks.fetch_add(1, std::memory_order_acquire); }
+    ~HookGuard() { g_inFlightHooks.fetch_sub(1, std::memory_order_release); }
+};
+
+template <typename Fn>
+Fn ResolveOriginalFor(void* comObj, size_t slot, Fn fallback) {
+    if (comObj) {
+        void** vtbl = *reinterpret_cast<void***>(comObj);
+        AcquireSRWLockShared(&g_stateLock);
+        for (size_t i = 0; i < g_patchCount; ++i) {
+            if (g_patches[i].vtbl == vtbl && g_patches[i].slot == slot && g_patches[i].original) {
+                void* orig = g_patches[i].original;
+                ReleaseSRWLockShared(&g_stateLock);
+                return reinterpret_cast<Fn>(orig);
+            }
+        }
+        ReleaseSRWLockShared(&g_stateLock);
+    }
+    return fallback;
+}
+
+StreamFormat ParseWaveFormat(const WAVEFORMATEX* wfx, bool exclusive = false) {
     StreamFormat fmt;
     if (!wfx) return fmt;
     fmt.sampleRate = wfx->nSamplesPerSec;
     fmt.channels = wfx->nChannels;
     fmt.bitsPerSample = wfx->wBitsPerSample;
+    fmt.exclusive = exclusive;
     fmt.isFloat = false;
 
     if (wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
         fmt.isFloat = (wfx->wBitsPerSample == 32);
-        fmt.valid = fmt.isFloat && fmt.channels >= 1 && fmt.sampleRate >= 8000;
+        fmt.valid = fmt.isFloat && fmt.channels >= 1 && fmt.channels <= 8 && fmt.sampleRate >= 8000 && fmt.sampleRate <= 384000;
     } else if (wfx->wFormatTag == WAVE_FORMAT_PCM) {
         fmt.isFloat = false;
-        fmt.valid = (wfx->wBitsPerSample == 16 || wfx->wBitsPerSample == 32)
-                    && fmt.channels >= 1 && fmt.sampleRate >= 8000;
+        fmt.valid = (wfx->wBitsPerSample == 16 || wfx->wBitsPerSample == 24 || wfx->wBitsPerSample == 32)
+                    && fmt.channels >= 1 && fmt.channels <= 8 && fmt.sampleRate >= 8000 && fmt.sampleRate <= 384000;
     } else if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->cbSize >= 22) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wfx);
         if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
             fmt.isFloat = (wfx->wBitsPerSample == 32);
-            fmt.valid = fmt.isFloat && fmt.channels >= 1 && fmt.sampleRate >= 8000;
+            fmt.valid = fmt.isFloat && fmt.channels >= 1 && fmt.channels <= 8 && fmt.sampleRate >= 8000 && fmt.sampleRate <= 384000;
         } else if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM)) {
             fmt.isFloat = false;
-            fmt.valid = (wfx->wBitsPerSample == 16 || wfx->wBitsPerSample == 32)
-                        && fmt.channels >= 1 && fmt.sampleRate >= 8000;
+            fmt.valid = (wfx->wBitsPerSample == 16 || wfx->wBitsPerSample == 24 || wfx->wBitsPerSample == 32)
+                        && fmt.channels >= 1 && fmt.channels <= 8 && fmt.sampleRate >= 8000 && fmt.sampleRate <= 384000;
         }
     }
     return fmt;
 }
 
-bool PatchVtableSlot(void** vtbl, size_t slot, void* replacement, void** outOriginal) {
+bool PatchVtableSlotLocked(void** vtbl, size_t slot, void* replacement, void** outOriginal) {
     if (!vtbl || !replacement) return false;
     if (vtbl[slot] == replacement) return true;
+    if (g_patchCount >= kMaxPatches) return false;
     DWORD oldProt = 0;
     if (!VirtualProtect(&vtbl[slot], sizeof(void*), PAGE_READWRITE, &oldProt)) {
         LogPrintf("VirtualProtect failed on vtbl=%p slot=%zu err=%lu", vtbl, slot, GetLastError());
@@ -152,9 +181,7 @@ bool PatchVtableSlot(void** vtbl, size_t slot, void* replacement, void** outOrig
     VirtualProtect(&vtbl[slot], sizeof(void*), oldProt, &dummy);
 
     if (outOriginal && !*outOriginal) *outOriginal = prev;
-    if (g_patchCount < kMaxPatches) {
-        g_patches[g_patchCount++] = {vtbl, slot, prev, replacement};
-    }
+    g_patches[g_patchCount++] = {vtbl, slot, prev, replacement};
     return true;
 }
 
@@ -195,7 +222,9 @@ RenderStreamSlot* BindRenderSlotLocked(IAudioRenderClient* render, IAudioClient*
     }
     if (!slot) slot = oldest;
 
-    bool needReconfig = (!slot->dsp) || (slot->render != render) || (slot->fmt.sampleRate != fmt.sampleRate);
+    AcquireSRWLockExclusive(&slot->slotLock);
+    bool needReconfig = (!slot->dsp) || (slot->render != render) || (slot->ownerClient != owner) ||
+                        (slot->fmt.sampleRate != fmt.sampleRate);
     slot->render = render;
     slot->ownerClient = owner;
     slot->fmt = fmt;
@@ -204,15 +233,21 @@ RenderStreamSlot* BindRenderSlotLocked(IAudioRenderClient* render, IAudioClient*
     slot->lastUsedTick = GetTickCount64();
     if (g_cfg) slot->lastResetEpoch = g_cfg->ResetEpoch();
 
+    // Pre-allocate scratch buffer on control thread so audio callbacks never allocate
+    if (slot->scratchFloat.size() < 16384) slot->scratchFloat.resize(16384);
     if (needReconfig) {
         if (!slot->dsp) slot->dsp = std::make_unique<TaurusDspChain>();
         slot->dsp->Configure(static_cast<double>(fmt.sampleRate));
         slot->sourceFrame = 0;
     }
+    ReleaseSRWLockExclusive(&slot->slotLock);
 
     uint32_t count = 0;
-    for (const auto& s : g_renderSlots) { if (s.render) ++count; }
-    g_activeStreams.store(count, std::memory_order_relaxed);
+    uint64_t now = GetTickCount64();
+    for (const auto& s : g_renderSlots) {
+        if (s.render && (now - s.lastUsedTick) < 30000) ++count;
+    }
+    g_activeStreams.store(std::max<uint32_t>(1, count), std::memory_order_relaxed);
     return slot;
 }
 
@@ -223,26 +258,74 @@ HRESULT STDMETHODCALLTYPE Hook_Initialize(
     IAudioClient* self, AUDCLNT_SHAREMODE shareMode, DWORD streamFlags,
     REFERENCE_TIME hnsBufferDuration, REFERENCE_TIME hnsPeriodicity,
     const WAVEFORMATEX* pFormat, LPCGUID audioSessionGuid) {
+    HookGuard guard;
+    FnInitialize orig = ResolveOriginalFor(self, kSlotInitialize, g_origInitialize);
     HRESULT hr = E_FAIL;
-    // #24 Optional WASAPI Exclusive Mode (falls back seamlessly to shared if hardware rejects format)
+    bool usedExclusive = (shareMode == AUDCLNT_SHAREMODE_EXCLUSIVE);
+    const WAVEFORMATEX* chosenFmt = pFormat;
+    WAVEFORMATEXTENSIBLE pcmFallback{};
+
+    // M5: Hardened Bit-Perfect WASAPI Exclusive negotiation (GetDevicePeriod + IsFormatSupported + alignment retry)
     if (g_cfg && g_cfg->Load().exclusiveMode && shareMode == AUDCLNT_SHAREMODE_SHARED && pFormat) {
-        DWORD exclFlags = streamFlags & ~AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-        hr = g_origInitialize(self, AUDCLNT_SHAREMODE_EXCLUSIVE, exclFlags, hnsBufferDuration,
-                              hnsBufferDuration, pFormat, audioSessionGuid);
-        if (SUCCEEDED(hr)) {
-            LogPrintf("IAudioClient::Initialize upgraded to WASAPI EXCLUSIVE mode!");
+        DWORD exclFlags = streamFlags & ~(AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY);
+        REFERENCE_TIME defPeriod = 0, minPeriod = 0;
+        self->GetDevicePeriod(&defPeriod, &minPeriod);
+        REFERENCE_TIME exclDur = (defPeriod > 0) ? defPeriod : std::max<REFERENCE_TIME>(hnsBufferDuration, 100000);
+
+        const WAVEFORMATEX* tryFmt = nullptr;
+        if (self->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, pFormat, nullptr) == S_OK) {
+            tryFmt = pFormat;
+        } else if (pFormat->nChannels >= 1 && pFormat->nChannels <= 2 && pFormat->nSamplesPerSec >= 44100) {
+            // Many USB DACs require 32-bit or 24-bit integer PCM in Exclusive Mode instead of IEEE Float
+            for (WORD bits : {static_cast<WORD>(32), static_cast<WORD>(24), static_cast<WORD>(16)}) {
+                std::memset(&pcmFallback, 0, sizeof(pcmFallback));
+                pcmFallback.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+                pcmFallback.Format.nChannels = pFormat->nChannels;
+                pcmFallback.Format.nSamplesPerSec = pFormat->nSamplesPerSec;
+                pcmFallback.Format.wBitsPerSample = bits;
+                pcmFallback.Format.nBlockAlign = static_cast<WORD>(pFormat->nChannels * (bits / 8));
+                pcmFallback.Format.nAvgBytesPerSec = pcmFallback.Format.nSamplesPerSec * pcmFallback.Format.nBlockAlign;
+                pcmFallback.Format.cbSize = 22;
+                pcmFallback.Samples.wValidBitsPerSample = (bits == 32) ? 24 : bits;
+                pcmFallback.dwChannelMask = (pFormat->nChannels == 2) ? (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT) : SPEAKER_FRONT_CENTER;
+                pcmFallback.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+                if (self->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &pcmFallback.Format, nullptr) == S_OK) {
+                    tryFmt = &pcmFallback.Format;
+                    break;
+                }
+            }
+        }
+
+        if (tryFmt) {
+            hr = orig(self, AUDCLNT_SHAREMODE_EXCLUSIVE, exclFlags, exclDur, exclDur, tryFmt, audioSessionGuid);
+            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+                UINT32 alignedFrames = 0;
+                if (SUCCEEDED(self->GetBufferSize(&alignedFrames)) && alignedFrames > 0) {
+                    exclDur = static_cast<REFERENCE_TIME>((10000.0 * 1000.0 / tryFmt->nSamplesPerSec * alignedFrames) + 0.5);
+                    hr = orig(self, AUDCLNT_SHAREMODE_EXCLUSIVE, exclFlags, exclDur, exclDur, tryFmt, audioSessionGuid);
+                }
+            }
+            if (SUCCEEDED(hr)) {
+                usedExclusive = true;
+                chosenFmt = tryFmt;
+                LogPrintf("M5: IAudioClient::Initialize upgraded to Bit-Perfect WASAPI EXCLUSIVE (%u Hz / %u-bit)",
+                          tryFmt->nSamplesPerSec, tryFmt->wBitsPerSample);
+            }
         }
     }
+
     if (FAILED(hr)) {
-        hr = g_origInitialize(self, shareMode, streamFlags, hnsBufferDuration,
-                              hnsPeriodicity, pFormat, audioSessionGuid);
+        usedExclusive = (shareMode == AUDCLNT_SHAREMODE_EXCLUSIVE);
+        chosenFmt = pFormat;
+        hr = orig(self, shareMode, streamFlags, hnsBufferDuration, hnsPeriodicity, pFormat, audioSessionGuid);
     }
-    if (SUCCEEDED(hr) && pFormat) {
-        StreamFormat fmt = ParseWaveFormat(pFormat);
+    if (SUCCEEDED(hr) && chosenFmt) {
+        StreamFormat fmt = ParseWaveFormat(chosenFmt, usedExclusive);
         if (fmt.valid) {
             RecordClientFormat(self, fmt);
-            LogPrintf("IAudioClient::Initialize client=%p rate=%u ch=%u bits=%u float=%d mode=%d",
-                      self, fmt.sampleRate, fmt.channels, fmt.bitsPerSample, fmt.isFloat ? 1 : 0, (int)shareMode);
+            g_exclusiveActive.store(usedExclusive, std::memory_order_relaxed);
+            LogPrintf("IAudioClient::Initialize client=%p rate=%u ch=%u bits=%u float=%d excl=%d",
+                      self, fmt.sampleRate, fmt.channels, fmt.bitsPerSample, fmt.isFloat ? 1 : 0, usedExclusive ? 1 : 0);
         }
     }
     return hr;
@@ -251,11 +334,14 @@ HRESULT STDMETHODCALLTYPE Hook_Initialize(
 HRESULT STDMETHODCALLTYPE Hook_InitializeShared(
     IAudioClient3* self, DWORD streamFlags, UINT32 periodInFrames,
     const WAVEFORMATEX* pFormat, LPCGUID audioSessionGuid) {
-    HRESULT hr = g_origInitShared(self, streamFlags, periodInFrames, pFormat, audioSessionGuid);
+    HookGuard guard;
+    FnInitializeShared orig = ResolveOriginalFor(self, kSlotInitShared, g_origInitShared);
+    HRESULT hr = orig(self, streamFlags, periodInFrames, pFormat, audioSessionGuid);
     if (SUCCEEDED(hr) && pFormat) {
-        StreamFormat fmt = ParseWaveFormat(pFormat);
+        StreamFormat fmt = ParseWaveFormat(pFormat, false);
         if (fmt.valid) {
             RecordClientFormat(static_cast<IAudioClient*>(self), fmt);
+            g_exclusiveActive.store(false, std::memory_order_relaxed);
             LogPrintf("IAudioClient3::InitializeSharedAudioStream client=%p rate=%u ch=%u bits=%u float=%d",
                       self, fmt.sampleRate, fmt.channels, fmt.bitsPerSample, fmt.isFloat ? 1 : 0);
         }
@@ -264,30 +350,40 @@ HRESULT STDMETHODCALLTYPE Hook_InitializeShared(
 }
 
 HRESULT STDMETHODCALLTYPE Hook_Reset(IAudioClient* self) {
-    HRESULT hr = g_origReset(self);
+    HookGuard guard;
+    FnReset orig = ResolveOriginalFor(self, kSlotReset, g_origReset);
+    HRESULT hr = orig(self);
     uint64_t newEpoch = g_sourceEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
-    AcquireSRWLockExclusive(&g_stateLock);
+    AcquireSRWLockShared(&g_stateLock);
     for (auto& s : g_renderSlots) {
-        if (s.ownerClient == self && s.dsp) {
-            s.dsp->Reset();
-            s.lastBuffer = nullptr;
-            s.sourceFrame = 0;
+        if (s.ownerClient == self) {
+            AcquireSRWLockExclusive(&s.slotLock);
+            if (s.ownerClient == self && s.dsp) {
+                s.dsp->Reset();
+                s.lastBuffer = nullptr;
+                s.lastRequested = 0;
+                s.sourceFrame = 0;
+            }
+            ReleaseSRWLockExclusive(&s.slotLock);
         }
     }
-    ReleaseSRWLockExclusive(&g_stateLock);
+    ReleaseSRWLockShared(&g_stateLock);
     NotifyLosslessSourceReset(newEpoch);
+    ResetIntegratedLoudness();
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Hook_GetService(IAudioClient* self, REFIID riid, void** ppv) {
-    HRESULT hr = g_origGetService(self, riid, ppv);
+    HookGuard guard;
+    FnGetService orig = ResolveOriginalFor(self, kSlotGetService, g_origGetService);
+    HRESULT hr = orig(self, riid, ppv);
     if (SUCCEEDED(hr) && ppv && *ppv && IsEqualIID(riid, __uuidof(IAudioRenderClient))) {
         auto* render = static_cast<IAudioRenderClient*>(*ppv);
         StreamFormat fmt = LookupClientFormat(self);
         if (!fmt.valid) {
             WAVEFORMATEX* mix = nullptr;
             if (SUCCEEDED(self->GetMixFormat(&mix)) && mix) {
-                fmt = ParseWaveFormat(mix);
+                fmt = ParseWaveFormat(mix, false);
                 CoTaskMemFree(mix);
             }
         }
@@ -295,57 +391,68 @@ HRESULT STDMETHODCALLTYPE Hook_GetService(IAudioClient* self, REFIID riid, void*
 
         AcquireSRWLockExclusive(&g_stateLock);
         void** rvtbl = *reinterpret_cast<void***>(render);
-        PatchVtableSlot(rvtbl, kSlotGetBuffer, reinterpret_cast<void*>(&Hook_GetBuffer),
-                        reinterpret_cast<void**>(&g_origGetBuffer));
-        PatchVtableSlot(rvtbl, kSlotReleaseBuffer, reinterpret_cast<void*>(&Hook_ReleaseBuffer),
-                        reinterpret_cast<void**>(&g_origReleaseBuffer));
+        PatchVtableSlotLocked(rvtbl, kSlotGetBuffer, reinterpret_cast<void*>(&Hook_GetBuffer),
+                              reinterpret_cast<void**>(&g_origGetBuffer));
+        PatchVtableSlotLocked(rvtbl, kSlotReleaseBuffer, reinterpret_cast<void*>(&Hook_ReleaseBuffer),
+                              reinterpret_cast<void**>(&g_origReleaseBuffer));
         BindRenderSlotLocked(render, self, fmt);
         ReleaseSRWLockExclusive(&g_stateLock);
 
-        LogPrintf("IAudioClient::GetService(IAudioRenderClient) client=%p render=%p rate=%u ch=%u float=%d",
-                  self, render, fmt.sampleRate, fmt.channels, fmt.isFloat ? 1 : 0);
+        LogPrintf("IAudioClient::GetService(IAudioRenderClient) client=%p render=%p rate=%u ch=%u bits=%u float=%d",
+                  self, render, fmt.sampleRate, fmt.channels, fmt.bitsPerSample, fmt.isFloat ? 1 : 0);
     }
     return hr;
 }
 
+RenderStreamSlot* FindSlotShared(IAudioRenderClient* self) {
+    AcquireSRWLockShared(&g_stateLock);
+    RenderStreamSlot* slot = nullptr;
+    for (auto& s : g_renderSlots) {
+        if (s.render == self) { slot = &s; break; }
+    }
+    ReleaseSRWLockShared(&g_stateLock);
+    return slot;
+}
+
 HRESULT STDMETHODCALLTYPE Hook_GetBuffer(IAudioRenderClient* self, UINT32 numFrames, BYTE** ppData) {
-    HRESULT hr = g_origGetBuffer(self, numFrames, ppData);
+    HookGuard guard;
+    FnGetBuffer orig = ResolveOriginalFor(self, kSlotGetBuffer, g_origGetBuffer);
+    HRESULT hr = orig(self, numFrames, ppData);
     if (SUCCEEDED(hr) && ppData && *ppData && numFrames > 0) {
-        AcquireSRWLockExclusive(&g_stateLock);
-        RenderStreamSlot* slot = nullptr;
-        for (auto& s : g_renderSlots) {
-            if (s.render == self) { slot = &s; break; }
-        }
+        RenderStreamSlot* slot = FindSlotShared(self);
         if (!slot && g_defaultMixFmt.valid) {
+            AcquireSRWLockExclusive(&g_stateLock);
             slot = BindRenderSlotLocked(self, nullptr, g_defaultMixFmt);
+            ReleaseSRWLockExclusive(&g_stateLock);
         }
         if (slot) {
+            AcquireSRWLockExclusive(&slot->slotLock);
             slot->lastBuffer = *ppData;
             slot->lastRequested = numFrames;
             slot->lastUsedTick = GetTickCount64();
+            ReleaseSRWLockExclusive(&slot->slotLock);
         }
-        ReleaseSRWLockExclusive(&g_stateLock);
     }
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 numFrames, DWORD dwFlags) {
-    if (g_cfg && numFrames > 0) {
+    HookGuard guard;
+    FnReleaseBuffer orig = ResolveOriginalFor(self, kSlotReleaseBuffer, g_origReleaseBuffer);
+
+    RenderStreamSlot* slot = g_cfg ? FindSlotShared(self) : nullptr;
+    if (slot) {
         LARGE_INTEGER t0{}, t1{};
         QueryPerformanceCounter(&t0);
 
-        AcquireSRWLockExclusive(&g_stateLock);
-        RenderStreamSlot* slot = nullptr;
-        for (auto& s : g_renderSlots) {
-            if (s.render == self) { slot = &s; break; }
-        }
+        AcquireSRWLockExclusive(&slot->slotLock);
+        BYTE* buf = slot->lastBuffer;
+        UINT32 safeFrames = std::min(numFrames, slot->lastRequested);
+        // Always clear lastBuffer even on ReleaseBuffer(0, 0) so no dangling pointer persists
+        slot->lastBuffer = nullptr;
+        slot->lastRequested = 0;
 
-        if (slot && slot->lastBuffer && slot->dsp && slot->fmt.valid) {
-            BYTE* buf = slot->lastBuffer;
-            UINT32 safeFrames = std::min(numFrames, slot->lastRequested);
-            slot->lastBuffer = nullptr;
-            slot->lastRequested = 0;
-
+        if (numFrames > 0 && buf && slot->dsp && slot->fmt.valid && safeFrames > 0 && safeFrames <= 65536) {
             uint32_t resetEpoch = g_cfg->ResetEpoch();
             if (slot->lastResetEpoch != resetEpoch) {
                 slot->dsp->Reset();
@@ -359,12 +466,15 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
             const uint64_t srcFrame = slot->sourceFrame;
             bool tailAlive = false;
 
-            if (safeFrames > 0 && ch >= 1) {
+            if (ch >= 1 && ch <= 8) {
                 SetLosslessSpeed(cfg.losslessSpeed);
+                const size_t total = static_cast<size_t>(safeFrames) * ch;
+                const bool canClearSilent = (safeFrames == numFrames);
+
                 if (slot->fmt.isFloat && slot->fmt.bitsPerSample == 32) {
                     auto* fbuf = reinterpret_cast<float*>(buf);
-                    if (isSilent && (slot->dsp->TailActive() || cfg.ambientEnabled)) {
-                        std::memset(fbuf, 0, static_cast<size_t>(safeFrames) * ch * sizeof(float));
+                    if (isSilent && (slot->dsp->TailActive() || cfg.ambientEnabled || cfg.binauralEnabled || cfg.metronomeEnabled)) {
+                        std::memset(fbuf, 0, total * sizeof(float));
                     }
                     ProcessLosslessOnAudioThread(fbuf, safeFrames, ch, static_cast<double>(slot->fmt.sampleRate),
                                                  srcEpoch, srcFrame, isSilent);
@@ -372,52 +482,61 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
                     tailAlive = slot->dsp->ProcessInterleaved(fbuf, safeFrames, ch, cfg, isSilent);
                     if (!isSilent || tailAlive) {
                         RecordAudioTap(fbuf, safeFrames, ch, slot->fmt.sampleRate, true);
+                        SampleLoopTap(fbuf, safeFrames, ch, slot->fmt.sampleRate);
                         PublishLanStreamSamples(fbuf, safeFrames, ch, slot->fmt.sampleRate);
                     }
-                    if (isSilent && tailAlive) dwFlags &= ~AUDCLNT_BUFFERFLAGS_SILENT;
-                } else if (!slot->fmt.isFloat && slot->fmt.bitsPerSample == 16) {
-                    const size_t total = static_cast<size_t>(safeFrames) * ch;
+                    if (isSilent && tailAlive && canClearSilent) dwFlags &= ~AUDCLNT_BUFFERFLAGS_SILENT;
+                } else {
                     if (slot->scratchFloat.size() < total) slot->scratchFloat.resize(total);
-                    auto* ibuf = reinterpret_cast<int16_t*>(buf);
                     if (!isSilent) {
-                        for (size_t i = 0; i < total; ++i) slot->scratchFloat[i] = static_cast<float>(ibuf[i]) * (1.0f / 32768.0f);
+                        if (slot->fmt.bitsPerSample == 16) {
+                            auto* ibuf = reinterpret_cast<int16_t*>(buf);
+                            for (size_t i = 0; i < total; ++i) slot->scratchFloat[i] = static_cast<float>(ibuf[i]) * (1.0f / 32768.0f);
+                        } else if (slot->fmt.bitsPerSample == 24) {
+                            const uint8_t* p = buf;
+                            for (size_t i = 0; i < total; ++i, p += 3) {
+                                int32_t v = p[0] | (p[1] << 8) | (static_cast<int32_t>(static_cast<int8_t>(p[2])) << 16);
+                                slot->scratchFloat[i] = static_cast<float>(v) * (1.0f / 8388608.0f);
+                            }
+                        } else if (slot->fmt.bitsPerSample == 32) {
+                            auto* ibuf = reinterpret_cast<int32_t*>(buf);
+                            for (size_t i = 0; i < total; ++i) slot->scratchFloat[i] = static_cast<float>(ibuf[i]) * (1.0f / 2147483648.0f);
+                        }
                     } else {
                         std::fill_n(slot->scratchFloat.data(), total, 0.0f);
                     }
+
                     ProcessLosslessOnAudioThread(slot->scratchFloat.data(), safeFrames, ch, static_cast<double>(slot->fmt.sampleRate),
                                                  srcEpoch, srcFrame, isSilent);
                     if (!isSilent) RecordAudioTap(slot->scratchFloat.data(), safeFrames, ch, slot->fmt.sampleRate, false);
                     tailAlive = slot->dsp->ProcessInterleaved(slot->scratchFloat.data(), safeFrames, ch, cfg, isSilent);
                     if (!isSilent || tailAlive) {
                         RecordAudioTap(slot->scratchFloat.data(), safeFrames, ch, slot->fmt.sampleRate, true);
+                        SampleLoopTap(slot->scratchFloat.data(), safeFrames, ch, slot->fmt.sampleRate);
                         PublishLanStreamSamples(slot->scratchFloat.data(), safeFrames, ch, slot->fmt.sampleRate);
-                        for (size_t i = 0; i < total; ++i) {
-                            float v = std::max(-1.0f, std::min(1.0f, slot->scratchFloat[i]));
-                            ibuf[i] = static_cast<int16_t>(std::lround(v * 32767.0f));
+                        if (slot->fmt.bitsPerSample == 16) {
+                            auto* ibuf = reinterpret_cast<int16_t*>(buf);
+                            for (size_t i = 0; i < total; ++i) {
+                                float v = std::max(-1.0f, std::min(1.0f, slot->scratchFloat[i]));
+                                ibuf[i] = static_cast<int16_t>(std::lround(v * 32767.0f));
+                            }
+                        } else if (slot->fmt.bitsPerSample == 24) {
+                            uint8_t* p = buf;
+                            for (size_t i = 0; i < total; ++i, p += 3) {
+                                float v = std::max(-0.9999f, std::min(0.9999f, slot->scratchFloat[i]));
+                                int32_t q = static_cast<int32_t>(std::lround(v * 8388607.0f));
+                                p[0] = static_cast<uint8_t>(q & 0xFF);
+                                p[1] = static_cast<uint8_t>((q >> 8) & 0xFF);
+                                p[2] = static_cast<uint8_t>((q >> 16) & 0xFF);
+                            }
+                        } else if (slot->fmt.bitsPerSample == 32) {
+                            auto* ibuf = reinterpret_cast<int32_t*>(buf);
+                            for (size_t i = 0; i < total; ++i) {
+                                float v = std::max(-1.0f, std::min(1.0f, slot->scratchFloat[i]));
+                                ibuf[i] = static_cast<int32_t>(std::llround(static_cast<double>(v) * 2147483647.0));
+                            }
                         }
-                        if (isSilent && tailAlive) dwFlags &= ~AUDCLNT_BUFFERFLAGS_SILENT;
-                    }
-                } else if (!slot->fmt.isFloat && slot->fmt.bitsPerSample == 32) {
-                    const size_t total = static_cast<size_t>(safeFrames) * ch;
-                    if (slot->scratchFloat.size() < total) slot->scratchFloat.resize(total);
-                    auto* ibuf = reinterpret_cast<int32_t*>(buf);
-                    if (!isSilent) {
-                        for (size_t i = 0; i < total; ++i) slot->scratchFloat[i] = static_cast<float>(ibuf[i]) * (1.0f / 2147483648.0f);
-                    } else {
-                        std::fill_n(slot->scratchFloat.data(), total, 0.0f);
-                    }
-                    ProcessLosslessOnAudioThread(slot->scratchFloat.data(), safeFrames, ch, static_cast<double>(slot->fmt.sampleRate),
-                                                 srcEpoch, srcFrame, isSilent);
-                    if (!isSilent) RecordAudioTap(slot->scratchFloat.data(), safeFrames, ch, slot->fmt.sampleRate, false);
-                    tailAlive = slot->dsp->ProcessInterleaved(slot->scratchFloat.data(), safeFrames, ch, cfg, isSilent);
-                    if (!isSilent || tailAlive) {
-                        RecordAudioTap(slot->scratchFloat.data(), safeFrames, ch, slot->fmt.sampleRate, true);
-                        PublishLanStreamSamples(slot->scratchFloat.data(), safeFrames, ch, slot->fmt.sampleRate);
-                        for (size_t i = 0; i < total; ++i) {
-                            float v = std::max(-1.0f, std::min(1.0f, slot->scratchFloat[i]));
-                            ibuf[i] = static_cast<int32_t>(std::llround(static_cast<double>(v) * 2147483647.0));
-                        }
-                        if (isSilent && tailAlive) dwFlags &= ~AUDCLNT_BUFFERFLAGS_SILENT;
+                        if (isSilent && tailAlive && canClearSilent) dwFlags &= ~AUDCLNT_BUFFERFLAGS_SILENT;
                     }
                 }
 
@@ -429,12 +548,13 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
                 g_lastChannels.store(ch, std::memory_order_relaxed);
                 g_lastBits.store(slot->fmt.bitsPerSample, std::memory_order_relaxed);
                 g_lastIsFloat.store(slot->fmt.isFloat, std::memory_order_relaxed);
+                g_exclusiveActive.store(slot->fmt.exclusive, std::memory_order_relaxed);
                 g_tailActive.store(tailAlive, std::memory_order_relaxed);
                 g_framesProcessed.fetch_add(safeFrames, std::memory_order_relaxed);
                 g_callbackCount.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        ReleaseSRWLockExclusive(&g_stateLock);
+        ReleaseSRWLockExclusive(&slot->slotLock);
 
         QueryPerformanceCounter(&t1);
         if (g_qpcFreq.QuadPart > 0) {
@@ -443,7 +563,7 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
         }
     }
 
-    return g_origReleaseBuffer(self, numFrames, dwFlags);
+    return orig(self, numFrames, dwFlags);
 }
 
 } // namespace
@@ -474,7 +594,7 @@ bool InstallWasapiHooks(AtomicAudioConfig* cfg) {
         if (FAILED(hr) || !client) break;
         hr = client->GetMixFormat(&mixFmt);
         if (FAILED(hr) || !mixFmt) break;
-        g_defaultMixFmt = ParseWaveFormat(mixFmt);
+        g_defaultMixFmt = ParseWaveFormat(mixFmt, false);
 
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, mixFmt, nullptr);
         if (FAILED(hr)) break;
@@ -483,29 +603,44 @@ bool InstallWasapiHooks(AtomicAudioConfig* cfg) {
         client->QueryInterface(__uuidof(IAudioClient3), reinterpret_cast<void**>(&client3));
 
         AcquireSRWLockExclusive(&g_stateLock);
+        size_t basePatchCount = g_patchCount;
         void** cVtbl = *reinterpret_cast<void***>(client);
         void** rVtbl = *reinterpret_cast<void***>(render);
 
-        bool p1 = PatchVtableSlot(cVtbl, kSlotInitialize, reinterpret_cast<void*>(&Hook_Initialize),
-                                  reinterpret_cast<void**>(&g_origInitialize));
-        bool p2 = PatchVtableSlot(cVtbl, kSlotReset, reinterpret_cast<void*>(&Hook_Reset),
-                                  reinterpret_cast<void**>(&g_origReset));
-        bool p3 = PatchVtableSlot(cVtbl, kSlotGetService, reinterpret_cast<void*>(&Hook_GetService),
-                                  reinterpret_cast<void**>(&g_origGetService));
+        bool p1 = PatchVtableSlotLocked(cVtbl, kSlotInitialize, reinterpret_cast<void*>(&Hook_Initialize),
+                                        reinterpret_cast<void**>(&g_origInitialize));
+        bool p2 = PatchVtableSlotLocked(cVtbl, kSlotReset, reinterpret_cast<void*>(&Hook_Reset),
+                                        reinterpret_cast<void**>(&g_origReset));
+        bool p3 = PatchVtableSlotLocked(cVtbl, kSlotGetService, reinterpret_cast<void*>(&Hook_GetService),
+                                        reinterpret_cast<void**>(&g_origGetService));
         if (client3) {
             void** c3Vtbl = *reinterpret_cast<void***>(client3);
-            PatchVtableSlot(c3Vtbl, kSlotInitShared, reinterpret_cast<void*>(&Hook_InitializeShared),
-                            reinterpret_cast<void**>(&g_origInitShared));
+            PatchVtableSlotLocked(c3Vtbl, kSlotInitShared, reinterpret_cast<void*>(&Hook_InitializeShared),
+                                  reinterpret_cast<void**>(&g_origInitShared));
         }
-        bool p4 = PatchVtableSlot(rVtbl, kSlotGetBuffer, reinterpret_cast<void*>(&Hook_GetBuffer),
-                                  reinterpret_cast<void**>(&g_origGetBuffer));
-        bool p5 = PatchVtableSlot(rVtbl, kSlotReleaseBuffer, reinterpret_cast<void*>(&Hook_ReleaseBuffer),
-                                  reinterpret_cast<void**>(&g_origReleaseBuffer));
-        ReleaseSRWLockExclusive(&g_stateLock);
+        bool p4 = PatchVtableSlotLocked(rVtbl, kSlotGetBuffer, reinterpret_cast<void*>(&Hook_GetBuffer),
+                                        reinterpret_cast<void**>(&g_origGetBuffer));
+        bool p5 = PatchVtableSlotLocked(rVtbl, kSlotReleaseBuffer, reinterpret_cast<void*>(&Hook_ReleaseBuffer),
+                                        reinterpret_cast<void**>(&g_origReleaseBuffer));
 
         ok = p1 && p2 && p3 && p4 && p5;
+        if (!ok) {
+            // Rollback partial patches on failure
+            for (size_t i = basePatchCount; i < g_patchCount; ++i) {
+                auto& p = g_patches[i];
+                DWORD oldProt = 0;
+                if (p.vtbl && p.original && VirtualProtect(&p.vtbl[p.slot], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+                    InterlockedExchangePointer(&p.vtbl[p.slot], p.original);
+                    DWORD dummy = 0;
+                    VirtualProtect(&p.vtbl[p.slot], sizeof(void*), oldProt, &dummy);
+                }
+            }
+            g_patchCount = basePatchCount;
+        }
+        ReleaseSRWLockExclusive(&g_stateLock);
+
         g_hookInstalled.store(ok, std::memory_order_release);
-        LogPrintf("WASAPI Suite hooks installed=%d cVtbl=%p rVtbl=%p defaultRate=%u ch=%u float=%d",
+        LogPrintf("WASAPI Suite v4.0 hooks installed=%d cVtbl=%p rVtbl=%p defaultRate=%u ch=%u float=%d",
                   ok ? 1 : 0, cVtbl, rVtbl, g_defaultMixFmt.sampleRate, g_defaultMixFmt.channels,
                   g_defaultMixFmt.isFloat ? 1 : 0);
     } while (false);
@@ -535,11 +670,17 @@ void UninstallWasapiHooks() {
     g_patchCount = 0;
     g_hookInstalled.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_stateLock);
+
+    // Wait briefly for any in-flight hook callbacks to drain cleanly
+    for (int i = 0; i < 50 && g_inFlightHooks.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(5);
+    }
 }
 
 WasapiTelemetry ReadWasapiTelemetry() {
     WasapiTelemetry t;
     t.hookInstalled   = g_hookInstalled.load(std::memory_order_acquire);
+    t.exclusiveActive = g_exclusiveActive.load(std::memory_order_relaxed);
     t.activeStreams   = g_activeStreams.load(std::memory_order_relaxed);
     t.sampleRate      = g_lastSampleRate.load(std::memory_order_relaxed);
     t.channels        = g_lastChannels.load(std::memory_order_relaxed);

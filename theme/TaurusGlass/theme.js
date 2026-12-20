@@ -1,31 +1,45 @@
 // Taurus Liquid Glass — GPU-light cover backdrop (pre-blurs once per track on a 96x96 canvas)
 (function taurusGlassTheme() {
   let lastSource = "";
+  let loadSeq = 0;
   const offscreen = document.createElement("canvas");
   offscreen.width = 96;
   offscreen.height = 96;
   const ctx = offscreen.getContext("2d", { alpha: false });
 
+  function isSafeCoverUrl(u) {
+    try {
+      const p = new URL(String(u || ""));
+      return p.protocol === "https:" || (p.protocol === "http:" && (p.hostname === "127.0.0.1" || p.hostname === "localhost"));
+    } catch {
+      return false;
+    }
+  }
+
+  function applyCssCover(val) {
+    document.documentElement.style.setProperty("--taurus-cover-url", `url(${JSON.stringify(val)})`);
+  }
+
   function renderBlurredBackdrop(url) {
-    if (!url || url === lastSource) return;
+    if (!isSafeCoverUrl(url) || url === lastSource) return;
     lastSource = url;
+    const seq = ++loadSeq;
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
+      if (seq !== loadSeq) return;
       try {
         ctx.save();
         ctx.filter = "blur(12px) saturate(165%) brightness(0.40)";
         ctx.drawImage(img, -12, -12, 120, 120);
         ctx.restore();
-        const dataUrl = offscreen.toDataURL("image/jpeg", 0.72);
-        document.documentElement.style.setProperty("--taurus-cover-url", `url("${dataUrl}")`);
+        applyCssCover(offscreen.toDataURL("image/jpeg", 0.72));
       } catch {
-        // Fallback if CORS blocks canvas readback
-        document.documentElement.style.setProperty("--taurus-cover-url", `url("${url}")`);
+        applyCssCover(url);
       }
     };
     img.onerror = () => {
-      document.documentElement.style.setProperty("--taurus-cover-url", `url("${url}")`);
+      if (seq === loadSeq) applyCssCover(url);
     };
     img.src = url;
   }

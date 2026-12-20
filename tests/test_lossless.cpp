@@ -20,9 +20,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Deterministic rich broadband + rhythmic stereo signal (unique at every timestamp)
 void SynthFrame(double t, float& outL, float& outR, bool includeLosslessSparkle) {
-    // Slowly varying chirp + percussive beats + harmonic structure so autocorrelation has one sharp peak
     double beatPhase = std::fmod(t * 2.13, 1.0);
     double env = 0.35 + 0.65 * std::exp(-beatPhase * 5.0);
     double f1 = 180.0 + 95.0 * std::sin(2.0 * kPi * 0.27 * t) + 14.0 * t;
@@ -39,7 +37,6 @@ void SynthFrame(double t, float& outL, float& outR, bool includeLosslessSparkle)
     sL *= env;
     sR *= env;
 
-    // 14.5 kHz stereo sparkle present ONLY in lossless master (absent in simulated lossy Spotify feed)
     if (includeLosslessSparkle) {
         sL += 0.12 * std::sin(2.0 * kPi * 14500.0 * t);
         sR -= 0.12 * std::sin(2.0 * kPi * 14500.0 * t);
@@ -96,36 +93,55 @@ bool WriteWav24Stereo(const std::wstring& path, uint32_t sampleRate, double seco
     return ok != FALSE;
 }
 
+bool WriteMalformedWrapWav(const std::wstring& path) {
+    // Crafted WAV with 0xFFFFFFFF chunk size to verify parser never infinite-loops on uint32 wrap.
+    uint8_t bad[28] = {};
+    std::memcpy(bad + 0, "RIFF", 4);
+    uint32_t sz = 20; std::memcpy(bad + 4, &sz, 4);
+    std::memcpy(bad + 8, "WAVE", 4);
+    std::memcpy(bad + 12, "JUNK", 4);
+    uint32_t wrapSz = 0xFFFFFFFFu; std::memcpy(bad + 16, &wrapSz, 4);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    BOOL ok = WriteFile(h, bad, sizeof(bad), &w, nullptr) && w == sizeof(bad);
+    CloseHandle(h);
+    return ok != FALSE;
+}
+
 } // namespace
 
 int main() {
     using namespace taurus;
 
-    const std::string testFile = "_test_anchor_24bit.wav";
-    const std::wstring fullPath = GetLosslessDirectory() + L"\\_test_anchor_24bit.wav";
+    // 0. Ellipsis filename + malformed WAV resilience check
+    const std::string testFile = "_test_anchor...24bit.wav";
+    const std::wstring fullPath = GetLosslessDirectory() + L"\\_test_anchor...24bit.wav";
+    const std::wstring badWavPath = GetLosslessDirectory() + L"\\_test_malformed_wrap.wav";
     const uint32_t fileRate = 44100;
-    const double streamRate = 48000.0; // Deliberately mismatched rate to verify resampling + alignment
+    const double streamRate = 48000.0;
 
-    if (!WriteWav24Stereo(fullPath, fileRate, 12.0)) {
-        std::printf("FAIL: could not write synthetic 24-bit WAV\n");
+    if (!WriteWav24Stereo(fullPath, fileRate, 12.0) || !WriteMalformedWrapWav(badWavPath)) {
+        std::printf("FAIL: could not write synthetic test WAVs\n");
         return 1;
     }
 
-    // 1. Verify header metadata enumeration
+    // 1. Verify header metadata enumeration (must NOT hang on malformed WAV and MUST accept "..." in song title)
     auto files = ListLosslessFiles();
+    DeleteFileW(badWavPath.c_str());
     bool foundMeta = false;
     for (const auto& f : files) {
-        if (f.name == testFile && f.sampleRate == fileRate && f.bitDepth == 24 && f.channels == 2 && f.durationSec > 11.9) {
+        if (f.name == testFile && f.sampleRate == fileRate && f.bitDepth == 24 && f.channels == 2 && f.durationSec > 11.9 && f.deletable) {
             foundMeta = true;
             break;
         }
     }
     if (!foundMeta) {
-        std::printf("FAIL: ListLosslessFiles did not return expected 24-bit/44.1kHz metadata\n");
+        std::printf("FAIL: ListLosslessFiles did not return expected ellipsis-name 24-bit/44.1kHz metadata\n");
         DeleteLosslessFile(testFile);
         return 1;
     }
-    std::printf("[PASS] ListLosslessFiles metadata (44100 Hz / 24-bit / 2ch / 12.0s)\n");
+    std::printf("[PASS] ListLosslessFiles metadata + ellipsis filename + malformed WAV wrap guard\n");
 
     // 2. Verify cross-correlation anchor + gain match + lossless PCM replacement across sample rates
     const double startOffsetSec = 4.25;
@@ -139,10 +155,8 @@ int main() {
         return 1;
     }
 
-    // Wait briefly for worker thread to arm capture
     Sleep(40);
 
-    // First send 0.25s of digital silence (must be skipped by capture gate)
     std::vector<float> block(480 * 2, 0.0f);
     for (int i = 0; i < 25; ++i) {
         std::fill(block.begin(), block.end(), 0.0f);
@@ -150,7 +164,6 @@ int main() {
         srcFrame += 480;
     }
 
-    // Feed 3.1 seconds of simulated lossy Spotify audio (no 14.5 kHz sparkle, scaled by 0.72x)
     const uint64_t audioStartFrame = srcFrame;
     for (int b = 0; b < 310; ++b) {
         for (uint32_t i = 0; i < 480; ++i) {
@@ -164,7 +177,6 @@ int main() {
         srcFrame += 480;
     }
 
-    // Wait for anchor worker to lock (up to 4s)
     LosslessStatus st;
     for (int w = 0; w < 80; ++w) {
         st = ReadLosslessStatus();
@@ -181,7 +193,31 @@ int main() {
     std::printf("[PASS] Anchor locked across 44.1k->48k: match=%.4f gain=%.3f (target %.2f)\n",
                 st.matchScore, st.gain, spotifyGain);
 
-    // Feed another 0.5s after lock: crossfade finishes after 40ms, then output must contain the lossless 14.5 kHz sparkle!
+    // 3. C6: Verify Blind ABX mode=1 forces Spotify dry while keeping anchor alive, then mode=2 restores lossless!
+    SetLosslessAbxMode(1);
+    double dryDiff = 0.0;
+    for (int b = 0; b < 10; ++b) {
+        std::vector<float> lossyCopy(480 * 2);
+        for (uint32_t i = 0; i < 480; ++i) {
+            double t = startOffsetSec + static_cast<double>((srcFrame - audioStartFrame) + i) / streamRate;
+            float l0 = 0.0f, r0 = 0.0f;
+            SynthFrame(t, l0, r0, false);
+            block[i * 2] = lossyCopy[i * 2] = l0 * spotifyGain;
+            block[i * 2 + 1] = lossyCopy[i * 2 + 1] = r0 * spotifyGain;
+        }
+        ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, epoch, srcFrame, false);
+        for (size_t k = 0; k < block.size(); ++k) {
+            double d = block[k] - lossyCopy[k];
+            dryDiff += d * d;
+        }
+        srcFrame += 480;
+    }
+    if (dryDiff > 1e-9) {
+        std::printf("FAIL: C6 ABX ForceSpotifyDry leaked lossless PCM (diff=%f)\n", dryDiff);
+        DeleteLosslessFile(testFile);
+        return 1;
+    }
+    SetLosslessAbxMode(2); // Switch instantaneously back to Lossless
     double diffEnergyVsLossy = 0.0;
     double errVsTrueLossless = 0.0;
     double refEnergy = 0.0;
@@ -193,15 +229,13 @@ int main() {
             float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
             SynthFrame(t, l0, r0, false);
             SynthFrame(t, l1, r1, true);
-            block[i * 2] = l0 * spotifyGain;
-            block[i * 2 + 1] = r0 * spotifyGain;
-            lossyCopy[i * 2] = block[i * 2];
-            lossyCopy[i * 2 + 1] = block[i * 2 + 1];
+            block[i * 2] = lossyCopy[i * 2] = l0 * spotifyGain;
+            block[i * 2 + 1] = lossyCopy[i * 2 + 1] = r0 * spotifyGain;
             expectedLossless[i * 2] = l1 * st.gain;
             expectedLossless[i * 2 + 1] = r1 * st.gain;
         }
         ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, epoch, srcFrame, false);
-        if (b >= 10) { // after 100ms (well past 40ms crossfade)
+        if (b >= 10) {
             for (size_t k = 0; k < block.size(); ++k) {
                 double dLossy = block[k] - lossyCopy[k];
                 double dTrue = block[k] - expectedLossless[k];
@@ -212,6 +246,7 @@ int main() {
         }
         srcFrame += 480;
     }
+    SetLosslessAbxMode(0);
 
     st = ReadLosslessStatus();
     double relErr = (refEnergy > 1e-9) ? std::sqrt(errVsTrueLossless / refEnergy) : 1.0;
@@ -221,10 +256,10 @@ int main() {
         DeleteLosslessFile(testFile);
         return 1;
     }
-    std::printf("[PASS] Stereo PCM replacement verified: replaced=%.2fs diffVsLossy=%.1f relErr=%.4f\n",
-                st.replacedSec, diffEnergyVsLossy, relErr);
+    std::printf("[PASS] C6 Blind ABX toggle + Stereo PCM replacement verified: replaced=%.2fs relErr=%.4f\n",
+                st.replacedSec, relErr);
 
-    // 3. Verify reset detaches cleanly
+    // 4. Verify reset detaches cleanly
     NotifyLosslessSourceReset(epoch + 1);
     st = ReadLosslessStatus();
     if (st.active) {
@@ -234,7 +269,7 @@ int main() {
     }
     std::printf("[PASS] Seek/reset detach verified\n");
 
-    // 4. Verify mismatched audio is rejected cleanly (never swaps wrong song)
+    // 5. Verify mismatched audio is rejected cleanly
     StartLosslessAnchor(testFile, 0.0);
     Sleep(40);
     uint64_t badSrc = 0;
@@ -260,7 +295,7 @@ int main() {
     }
     std::printf("[PASS] Wrong-track rejection verified (state=no_match)\n");
 
-    // 5. Verify DeleteLosslessFile cleans up
+    // 6. Verify DeleteLosslessFile cleans up
     if (!DeleteLosslessFile(testFile)) {
         std::printf("FAIL: DeleteLosslessFile failed\n");
         return 1;
