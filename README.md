@@ -9,7 +9,7 @@ A lightweight, all-in-one suite for Spotify Desktop that runs both as a **Spicet
 
 ## 1-Line Windows Installer (Full Suite — Recommended, Zero Compilation)
 
-Unlocks **Auto-Lossless FLAC/WAV**, **1080p Apple Music Animated Artworks**, **STFT Karaoke / Acapella**, **60 FPS Visualizer**, **Animated GDI+ Mini-HUD**, **9-Preset Reverb**, **AutoMix DJ**, **Discord RPC**, **OBS**, and **Web Jam LAN** inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, no Visual Studio needed).
+Unlocks **Auto-Lossless FLAC/WAV**, **1080p Apple Music Animated Artworks**, **STFT Karaoke / Acapella**, **60 FPS Visualizer**, **Animated GDI+ Mini-HUD**, **9-Preset Reverb**, **AutoMix DJ**, **Discord RPC**, **OBS**, and **Web Jam LAN** inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, no Visual Studio needed). Automatically installs **Spicetify CLI**, **Spicetify Marketplace**, **Python 3**, and **FFmpeg** if not already installed.
 
 Run this single line in **Windows PowerShell**:
 

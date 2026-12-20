@@ -1,38 +1,104 @@
-﻿# Taurus Suite — 1-Line Full Windows Suite Installer
+﻿# Taurus Suite — 1-Line Full Windows Suite Installer (Auto-installs Spicetify + Marketplace if missing)
 # Usage: irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex
 $ErrorActionPreference = "Stop"
 
 $Repo = "ChampagneLuk/Taurus-Suite"
 $ZipUrl = "https://github.com/$Repo/releases/latest/download/taurus-suite-win64.zip"
-$SpotifyExe = Join-Path $env:APPDATA "Spotify\Spotify.exe"
+$SpotifyDir = Join-Path $env:APPDATA "Spotify"
+$SpotifyExe = Join-Path $SpotifyDir "Spotify.exe"
+$SpotifyPrefs = Join-Path $SpotifyDir "prefs"
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "  Taurus Suite — Full Windows WASAPI + Lossless Installer " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
 if (-not (Test-Path $SpotifyExe)) {
-    throw "Classic Spotify Desktop not found at $SpotifyExe. Install the standard Spotify Desktop client (not Microsoft Store)."
+    throw "Classic Spotify Desktop not found at $SpotifyExe. Install the standard Spotify Desktop client from https://www.spotify.com/download/windows/ (not Microsoft Store), open it once, and re-run this installer."
+}
+if (-not (Test-Path $SpotifyPrefs)) {
+    Write-Host "==> Starting Spotify briefly to generate initial prefs file..." -ForegroundColor Yellow
+    $sp = Start-Process $SpotifyExe -PassThru
+    for ($i = 0; $i -lt 30 -and -not (Test-Path $SpotifyPrefs); $i++) { Start-Sleep -Milliseconds 500 }
+    if (-not (Test-Path $SpotifyPrefs)) {
+        throw "Spotify prefs file not found at $SpotifyPrefs. Open Spotify, sign in once, then re-run this command."
+    }
+    Get-Process Spotify -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 600
 }
 
-# Refresh PATH if Spicetify was just installed in this session
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+
+function Invoke-SpicetifySafe {
+    param([string[]]$SpArgs)
+    if ($IsAdmin) { & spicetify @SpArgs --bypass-admin } else { & spicetify @SpArgs }
+}
+
+# 1. Check / auto-install Spicetify CLI (non-interactive, works elevated or standard)
 $SpicetifyLocalDir = Join-Path $env:LOCALAPPDATA "spicetify"
 if ((Test-Path (Join-Path $SpicetifyLocalDir "spicetify.exe")) -and ($env:PATH -notlike "*$SpicetifyLocalDir*")) {
     $env:PATH = "$SpicetifyLocalDir;$env:PATH"
 }
 if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
-    throw "Spicetify CLI not found. Install Spicetify first: iwr -useb https://raw.githubusercontent.com/spicetify/cli/main/install.ps1 | iex"
+    Write-Host "==> Spicetify CLI not found. Installing latest Spicetify automatically..." -ForegroundColor Cyan
+    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/spicetify/cli/releases/latest" -Headers @{ "User-Agent" = "TaurusSuite-Installer" }
+    $tag = $rel.tag_name
+    $ver = $tag.TrimStart("v")
+    $arch = if ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x32" }
+    $spZipUrl = "https://github.com/spicetify/cli/releases/download/$tag/spicetify-$ver-windows-$arch.zip"
+    $spZip = Join-Path $env:TEMP "spicetify-$ver.zip"
+
+    New-Item -ItemType Directory -Force -Path $SpicetifyLocalDir | Out-Null
+    Write-Host "    Downloading Spicetify $tag..."
+    Invoke-WebRequest -Uri $spZipUrl -OutFile $spZip -UseBasicParsing
+    Expand-Archive -Path $spZip -DestinationPath $SpicetifyLocalDir -Force
+    Remove-Item -Force $spZip -ErrorAction SilentlyContinue
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $userPath -or ($userPath -notlike "*$SpicetifyLocalDir*")) {
+        $newPath = if ($userPath) { "$userPath;$SpicetifyLocalDir" } else { $SpicetifyLocalDir }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    }
+    $env:PATH = "$SpicetifyLocalDir;$env:PATH"
+    Write-Host "    Spicetify $tag installed to $SpicetifyLocalDir" -ForegroundColor Green
 }
 
-# Ensure Spicetify config-xpui.ini exists on brand-new Spicetify installs
+# Initialize Spicetify config-xpui.ini if this is a brand-new install
 $SpicetifyCfg = Join-Path $env:APPDATA "spicetify\config-xpui.ini"
 if (-not (Test-Path $SpicetifyCfg)) {
-    Write-Host "==> Initializing fresh Spicetify config..."
-    $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($isAdm) { & spicetify --bypass-admin | Out-Null } else { & spicetify | Out-Null }
+    Write-Host "==> Initializing Spicetify configuration..."
+    Invoke-SpicetifySafe @("config") | Out-Null
 }
 
-# Ensure Python 3 and FFmpeg are available (used for Apple Music 1080p Animated Artworks + Soulseek FLAC)
+# 2. Auto-install Spicetify Marketplace if not already present (non-interactive)
+$MarketDir = Join-Path $env:APPDATA "spicetify\CustomApps\marketplace"
+if (-not (Test-Path (Join-Path $MarketDir "index.js"))) {
+    Write-Host "==> Installing Spicetify Marketplace..." -ForegroundColor Cyan
+    $mkTmp = Join-Path $env:TEMP ("spicetify-mp-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    $mkZip = Join-Path $mkTmp "marketplace.zip"
+    New-Item -ItemType Directory -Force -Path $mkTmp, $MarketDir | Out-Null
+    try {
+        Invoke-WebRequest -Uri "https://github.com/spicetify/marketplace/releases/latest/download/marketplace.zip" -OutFile $mkZip -UseBasicParsing
+        Expand-Archive -Path $mkZip -DestinationPath $mkTmp -Force
+        $distDir = Join-Path $mkTmp "marketplace-dist"
+        if (Test-Path $distDir) {
+            Copy-Item -Recurse -Force "$distDir\*" $MarketDir
+        } else {
+            Copy-Item -Recurse -Force "$mkTmp\*" $MarketDir
+        }
+        Invoke-SpicetifySafe @("config", "custom_apps", "marketplace") | Out-Null
+        Write-Host "    Spicetify Marketplace installed." -ForegroundColor Green
+    } catch {
+        Write-Host "    (Spicetify Marketplace skipped: $($_.Exception.Message))" -ForegroundColor Yellow
+    } finally {
+        Remove-Item -Recurse -Force $mkTmp -ErrorAction SilentlyContinue
+    }
+}
+
+# 3. Ensure Python 3 and FFmpeg are available (for Apple Music 1080p Animated Artworks + Soulseek FLAC)
 if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Command pythonw -ErrorAction SilentlyContinue)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "==> Installing Python 3 via winget (for Animated Artwork & Soulseek helper)..."
@@ -50,13 +116,13 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     }
 }
 
+# 4. Download & install latest pre-built Taurus Suite Windows package
 $TmpDir = Join-Path $env:TEMP ("taurus-suite-install-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 $ZipPath = Join-Path $TmpDir "taurus-suite-win64.zip"
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
     Write-Host "==> Downloading latest pre-built Taurus Suite release from GitHub..."
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -Uri $ZipUrl -OutFile $ZipPath -UseBasicParsing
 
     Write-Host "==> Extracting package..."
