@@ -14,8 +14,22 @@ Write-Host "==========================================================" -Foregro
 if (-not (Test-Path $SpotifyExe)) {
     throw "Classic Spotify Desktop not found at $SpotifyExe. Install the standard Spotify Desktop client (not Microsoft Store)."
 }
+
+# Refresh PATH if Spicetify was just installed in this session
+$SpicetifyLocalDir = Join-Path $env:LOCALAPPDATA "spicetify"
+if ((Test-Path (Join-Path $SpicetifyLocalDir "spicetify.exe")) -and ($env:PATH -notlike "*$SpicetifyLocalDir*")) {
+    $env:PATH = "$SpicetifyLocalDir;$env:PATH"
+}
 if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
-    throw "Spicetify CLI not found in PATH. Install Spicetify first: https://spicetify.app/docs/getting-started"
+    throw "Spicetify CLI not found. Install Spicetify first: iwr -useb https://raw.githubusercontent.com/spicetify/cli/main/install.ps1 | iex"
+}
+
+# Ensure Spicetify config-xpui.ini exists on brand-new Spicetify installs
+$SpicetifyCfg = Join-Path $env:APPDATA "spicetify\config-xpui.ini"
+if (-not (Test-Path $SpicetifyCfg)) {
+    Write-Host "==> Initializing fresh Spicetify config..."
+    $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdm) { & spicetify --bypass-admin | Out-Null } else { & spicetify | Out-Null }
 }
 
 # Ensure Python 3 and FFmpeg are available (used for Apple Music 1080p Animated Artworks + Soulseek FLAC)
