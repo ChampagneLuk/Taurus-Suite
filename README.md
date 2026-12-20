@@ -5,8 +5,6 @@
 
 A lightweight, all-in-one suite for Spotify Desktop that runs both as a **Spicetify Marketplace extension** (Windows / macOS / Linux) and paired with the optional **native Windows x64 in-process WASAPI audio engine (`version.dll`)** for true Auto-Lossless FLAC/WAV replacement, 1080p Apple Music Animated Artworks, and zero-latency studio DSP.
 
-![Taurus Suite Preview](assets/preview.png)
-
 ## Installation
 
 ### Option A: Full Windows Suite — 1-Line Installer (Recommended, Zero Compilation)
