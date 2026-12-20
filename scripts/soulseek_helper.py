@@ -2987,6 +2987,7 @@ class CloudflareTunnelManager:
                 self._error = ""
 
             found_ev = threading.Event()
+            ready_ev = threading.Event()
             last_err_lines = []
 
             def reader():
@@ -3002,6 +3003,8 @@ class CloudflareTunnelManager:
                             with self._lock:
                                 self._url = m.group(0)
                             found_ev.set()
+                        if "Registered tunnel connection" in ln:
+                            ready_ev.set()
                 except Exception:
                     pass
 
@@ -3009,7 +3012,12 @@ class CloudflareTunnelManager:
             found_ev.wait(timeout=22.0)
             st = self.status()
             if st["url"]:
-                return {"ok": True, **st}
+                # Wait for edge registration + DNS propagation so the first browser click never hits Windows negative DNS caching.
+                ready_ev.wait(timeout=8.0)
+                time.sleep(2.5)
+                st = self.status()
+                if st["running"] and st["url"]:
+                    return {"ok": True, **st}
             tail = " | ".join(last_err_lines[-2:])[:160]
             err_msg = f"Cloudflare Quick Tunnel failed: {tail}" if tail else "Timed out waiting for Cloudflare Quick Tunnel URL"
             self.stop()
