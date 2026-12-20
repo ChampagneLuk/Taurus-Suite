@@ -212,7 +212,7 @@
       queue: { paused: false, remaining: 0, total: 0, completed: 0, failed: 0, maxGb: 0, diskUsedMb: 0, diskFreeGb: 0, diskTotalGb: 0, next: [] },
     },
     meters: { rms: 0, peak: 0, vuL: 0, vuR: 0, lufs: -70, truePeakDb: -90, bpm: 0, silenceSec: 0, duckGain: 1 },
-    motion: { squareMp4: "", tallMp4: "", hdCover: "", source: "" },
+    motion: { squareMp4: "", tallMp4: "", hudStripUrl: "", hdCover: "", source: "" },
   };
 
   let activeTab = "reverb";
@@ -1986,6 +1986,36 @@
       floatingPipBar.refresh();
       webJamBridge.pushTrackState();
       updateLivePanelIndicators();
+      scheduleQueuePrefetch();
+    }
+
+    let prefetchTimer = null;
+    const prefetchedKeys = new Set();
+    function scheduleQueuePrefetch() {
+      if (!local.animatedArtwork && !local.animatedWallpaper) return;
+      if (prefetchTimer) clearTimeout(prefetchTimer);
+      // Pre-warm Apple Music 1080p WebM + 360p backdrop + Mini-HUD filmstrip for next 2 tracks in queue!
+      prefetchTimer = setTimeout(() => {
+        prefetchTimer = null;
+        const upcoming = (window.Spicetify?.Queue?.nextTracks || []).slice(0, 2);
+        upcoming.forEach((entry, idx) => {
+          const meta = entry?.contextTrack?.metadata || {};
+          const artist = (meta.artist_name || "").split(",")[0].trim();
+          const album = meta.album_title || "";
+          const title = meta.title || "";
+          if (!artist || (!album && !title)) return;
+          const pk = `${artist.toLowerCase()}||${(album || title).toLowerCase()}`;
+          if (prefetchedKeys.has(pk) || motionCache.has(`${meta.artist_name || artist}::${album || title}`)) return;
+          prefetchedKeys.add(pk);
+          setTimeout(() => {
+            const qs = new URLSearchParams({ artist, album, title, prefetch: "1" });
+            fetch(`${SLSK_API}/artwork/motion?${qs.toString()}`, { cache: "no-store" })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d) => { if (d) motionCache.set(`${meta.artist_name || artist}::${album || title}`, d); })
+              .catch(() => {});
+          }, idx * 1400);
+        });
+      }, 1500);
     }
 
     function syncVisuals() {

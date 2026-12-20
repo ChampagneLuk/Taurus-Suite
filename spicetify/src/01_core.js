@@ -197,7 +197,7 @@
       queue: { paused: false, remaining: 0, total: 0, completed: 0, failed: 0, maxGb: 0, diskUsedMb: 0, diskFreeGb: 0, diskTotalGb: 0, next: [] },
     },
     meters: { rms: 0, peak: 0, vuL: 0, vuR: 0, lufs: -70, truePeakDb: -90, bpm: 0, silenceSec: 0, duckGain: 1 },
-    motion: { squareMp4: "", tallMp4: "", hdCover: "", source: "" },
+    motion: { squareMp4: "", tallMp4: "", hudStripUrl: "", hdCover: "", source: "" },
   };
 
   let activeTab = "reverb";

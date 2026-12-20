@@ -439,6 +439,36 @@
       floatingPipBar.refresh();
       webJamBridge.pushTrackState();
       updateLivePanelIndicators();
+      scheduleQueuePrefetch();
+    }
+
+    let prefetchTimer = null;
+    const prefetchedKeys = new Set();
+    function scheduleQueuePrefetch() {
+      if (!local.animatedArtwork && !local.animatedWallpaper) return;
+      if (prefetchTimer) clearTimeout(prefetchTimer);
+      // Pre-warm Apple Music 1080p WebM + 360p backdrop + Mini-HUD filmstrip for next 2 tracks in queue!
+      prefetchTimer = setTimeout(() => {
+        prefetchTimer = null;
+        const upcoming = (window.Spicetify?.Queue?.nextTracks || []).slice(0, 2);
+        upcoming.forEach((entry, idx) => {
+          const meta = entry?.contextTrack?.metadata || {};
+          const artist = (meta.artist_name || "").split(",")[0].trim();
+          const album = meta.album_title || "";
+          const title = meta.title || "";
+          if (!artist || (!album && !title)) return;
+          const pk = `${artist.toLowerCase()}||${(album || title).toLowerCase()}`;
+          if (prefetchedKeys.has(pk) || motionCache.has(`${meta.artist_name || artist}::${album || title}`)) return;
+          prefetchedKeys.add(pk);
+          setTimeout(() => {
+            const qs = new URLSearchParams({ artist, album, title, prefetch: "1" });
+            fetch(`${SLSK_API}/artwork/motion?${qs.toString()}`, { cache: "no-store" })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d) => { if (d) motionCache.set(`${meta.artist_name || artist}::${album || title}`, d); })
+              .catch(() => {});
+          }, idx * 1400);
+        });
+      }, 1500);
     }
 
     function syncVisuals() {
