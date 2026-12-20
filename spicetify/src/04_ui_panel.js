@@ -731,7 +731,7 @@
         makeOptRow("Animated Artwork (Apple Music + Canvas)", "Loops official Apple Music motion art / Spotify Canvas on app covers, floating bar & fullscreen", local.animatedArtwork, (v) => {
           local.animatedArtwork = v; saveLocalPrefs(); coverEngine.syncVisuals(); renderPanel();
         }),
-        makeOptRow("Animated Wallpaper Backdrop", "Live blurred motion video / Ken Burns wallpaper behind Spotify", local.animatedWallpaper, (v) => {
+        makeOptRow("Animated Wallpaper Backdrop", "Live blurred Apple Music / Spotify Canvas video behind Spotify (when album has animated art)", local.animatedWallpaper, (v) => {
           local.animatedWallpaper = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); renderPanel();
         }),
         makeOptRow("HD Cover Art (Apple Music / Deezer 1400px)", "", local.hdCovers, (v) => {
@@ -1052,6 +1052,7 @@
     installWheelFineControl();
     visualizer.sync();
     djTools.ensureAutoMixLoop();
+    losslessMgr.ensureWatcher();
 
     playbarBtn = new Spicetify.Playbar.Button("Taurus Audio Suite v3.1", ICON_SVG, () => setOpen(!isOpen), false, false);
     if (playbarBtn.element) {

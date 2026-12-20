@@ -1,5 +1,6 @@
   // =========================================================================
-  // ANIMATED ARTWORK & ANIMATED WALLPAPER ENGINE (Apple Music + Spotify Canvas + HD Ken Burns)
+  // ANIMATED ARTWORK & ANIMATED WALLPAPER ENGINE (Apple Music + Spotify Canvas -> VP8 WebM for CEF)
+  // Zero fake shaking on static covers — ONLY plays real animated artwork videos!
   // + RGB Dominant Color Extractor
   // =========================================================================
   const coverEngine = (() => {
@@ -7,6 +8,7 @@
     const hdCache = new Map();
     let dominantRgb = [30, 215, 96];
     let lastMotionKey = "";
+    let activeTrackCoverSuffix = "";
     let activeSquareVideo = "";
     let activeTallVideo = "";
     let activeHdCover = "";
@@ -16,22 +18,38 @@
     let coverObserver = null;
     let coverObsTimer = null;
 
+    // Spotify Desktop's open-source CEF (libcef.dll) has VpxVideoDecoder (VP8/VP9) & Dav1d (AV1)
+    // but NO H.264 decoder (proprietary_codecs=false). Detect once so we route MP4 -> local VP8 WebM!
+    const CAN_PLAY_H264 = (() => {
+      try {
+        const v = document.createElement("video");
+        return Boolean(v.canPlayType('video/mp4; codecs="avc1.42E01E"') || v.canPlayType('video/mp4; codecs="avc1.64001F"'));
+      } catch {
+        return false;
+      }
+    })();
+
+    function toPlayableVideoUrl(mp4Url, webmUrl, size = 540) {
+      if (webmUrl) return webmUrl;
+      if (!mp4Url) return "";
+      if (!CAN_PLAY_H264) {
+        return `${SLSK_API}/artwork/video?url=${encodeURIComponent(mp4Url)}&size=${size}`;
+      }
+      return mp4Url;
+    }
+
+    function extractSpotifyImgSuffix(url) {
+      const m = String(url || "").match(/\/image\/(?:ab67616d0000[0-9a-f]{4})?([0-9a-f]{20,40})/i);
+      if (m) return m[1].slice(-20).toLowerCase();
+      return "";
+    }
+
     function ensureMotionCss() {
       if (bgStyleInjected) return;
       bgStyleInjected = true;
       const st = document.createElement("style");
       st.id = "taurus-motion-style";
       st.textContent = `
-        @keyframes taurusKenBurnsBg {
-          0%   { transform: scale(1.12) translate3d(-1.8%, -1.2%, 0); }
-          50%  { transform: scale(1.22) translate3d(1.6%, 1.2%, 0); }
-          100% { transform: scale(1.14) translate3d(-1.0%, 1.4%, 0); }
-        }
-        @keyframes taurusKenBurnsCover {
-          0%   { transform: scale(1.00); }
-          50%  { transform: scale(1.08); }
-          100% { transform: scale(1.00); }
-        }
         .taurus-motion-cover-vid {
           position: absolute !important;
           inset: 0 !important;
@@ -40,15 +58,11 @@
           object-fit: cover !important;
           border-radius: inherit !important;
           pointer-events: none !important;
-          z-index: 2 !important;
+          z-index: 3 !important;
           opacity: 0;
-          transition: opacity 280ms ease;
+          transition: opacity 260ms ease;
         }
         .taurus-motion-cover-vid.ready { opacity: 1 !important; }
-        .taurus-kb-cover {
-          animation: taurusKenBurnsCover 16s ease-in-out infinite !important;
-          will-change: transform;
-        }
       `;
       document.head.appendChild(st);
     }
@@ -56,6 +70,7 @@
     function shouldShowAnimatedBackdrop() {
       return Boolean(
         local.animatedWallpaper &&
+        (activeTallVideo || activeSquareVideo) &&
         local.themePreset !== "amoled" &&
         local.themePreset !== "appleLight" &&
         local.themePreset !== "spotifyClean"
@@ -64,7 +79,8 @@
 
     function applyAnimatedBackdrop() {
       ensureMotionCss();
-      if (!shouldShowAnimatedBackdrop()) {
+      const vidUrl = activeTallVideo || activeSquareVideo;
+      if (!shouldShowAnimatedBackdrop() || !vidUrl) {
         if (bgWrapEl) {
           const v = bgWrapEl.querySelector("video");
           if (v) { try { v.pause(); v.removeAttribute("src"); v.load(); } catch {} }
@@ -81,44 +97,29 @@
         document.body.prepend(bgWrapEl);
       }
 
-      const vidUrl = activeTallVideo || activeSquareVideo;
-      const imgUrl = activeHdCover || getCurrentTrack()?.cover || "";
-      if (!vidUrl && !imgUrl) {
-        bgWrapEl.style.display = "none";
-        return;
-      }
-
       bgWrapEl.style.display = "block";
-      if (vidUrl) {
-        let vid = bgWrapEl.querySelector("video");
-        const curSrc = vid?.dataset?.src || "";
-        if (!vid || curSrc !== vidUrl) {
-          bgWrapEl.innerHTML = "";
-          vid = document.createElement("video");
-          vid.autoplay = true;
-          vid.loop = true;
-          vid.muted = true;
-          vid.playsInline = true;
-          vid.dataset.src = vidUrl;
-          vid.style.cssText =
-            "width:100%;height:100%;object-fit:cover;transform:scale(1.14);filter:blur(26px) saturate(165%) brightness(0.42);opacity:0;transition:opacity 550ms ease;";
-          vid.addEventListener("loadeddata", () => { vid.style.opacity = "0.94"; }, { once: true });
-          vid.addEventListener("error", () => {
-            if (imgUrl && bgWrapEl) {
-              bgWrapEl.innerHTML = `<img src="${escHtml(imgUrl)}" style="width:100%;height:100%;object-fit:cover;filter:blur(28px) saturate(165%) brightness(0.42);animation:taurusKenBurnsBg 26s ease-in-out infinite;"/>`;
-            }
-          }, { once: true });
-          vid.src = vidUrl;
-          bgWrapEl.appendChild(vid);
-          vid.play().catch(() => {});
-        } else if (!document.hidden && vid.paused) {
-          vid.play().catch(() => {});
-        }
-      } else if (imgUrl) {
-        const curImg = bgWrapEl.querySelector("img");
-        if (!curImg || curImg.dataset.src !== imgUrl) {
-          bgWrapEl.innerHTML = `<img data-src="${escHtml(imgUrl)}" src="${escHtml(imgUrl)}" style="width:100%;height:100%;object-fit:cover;filter:blur(28px) saturate(165%) brightness(0.42);animation:taurusKenBurnsBg 26s ease-in-out infinite;"/>`;
-        }
+      let vid = bgWrapEl.querySelector("video");
+      const curSrc = vid?.dataset?.src || "";
+      if (!vid || curSrc !== vidUrl) {
+        bgWrapEl.innerHTML = "";
+        vid = document.createElement("video");
+        vid.autoplay = true;
+        vid.loop = true;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.dataset.src = vidUrl;
+        vid.style.cssText =
+          "width:100%;height:100%;object-fit:cover;transform:scale(1.14);filter:blur(24px) saturate(165%) brightness(0.46);opacity:0;transition:opacity 550ms ease;";
+        vid.addEventListener("loadeddata", () => { vid.style.opacity = "0.96"; }, { once: true });
+        vid.addEventListener("playing", () => { vid.style.opacity = "0.96"; }, { once: true });
+        vid.addEventListener("error", () => {
+          if (bgWrapEl) bgWrapEl.style.display = "none";
+        }, { once: true });
+        vid.src = vidUrl;
+        bgWrapEl.appendChild(vid);
+        vid.play().catch(() => {});
+      } else if (!document.hidden && vid.paused) {
+        vid.play().catch(() => {});
       }
     }
 
@@ -127,7 +128,6 @@
         try { el.pause(); el.removeAttribute("src"); el.load(); } catch {}
         el.remove();
       });
-      document.querySelectorAll(".taurus-kb-cover").forEach((el) => el.classList.remove("taurus-kb-cover"));
     }
 
     function attachVideoToContainer(container, vidUrl) {
@@ -162,56 +162,72 @@
 
     function applyAppCoverVideos() {
       ensureMotionCss();
-      if (!local.animatedArtwork) {
+      const squareUrl = activeSquareVideo || activeTallVideo;
+      if (!local.animatedArtwork || !squareUrl) {
         clearAppCoverVideos();
         return;
       }
 
-      const squareUrl = activeSquareVideo || activeTallVideo;
-      // Target only currently-playing cover slots: playbar thumbnail + expanded cover + right sidebar Now Playing View
       const targets = new Set();
+      // 1. Known playbar & Now Playing View containers across Spotify Desktop 1.2.x & 1.3.x
       const selectors = [
-        '[data-testid="CoverSlotCollapsed__container"]',
+        '[data-testid="cover-art-container"]',
+        '[data-testid="cover-art-slot"]',
         '[data-testid="cover-art-button"]',
+        '[data-testid="CoverSlotCollapsed__container"]',
+        '[data-testid="now-playing-widget-v2"] img',
+        '.Root__now-playing-bar img[src*="scdn.co/image"]',
         '.main-nowPlayingWidget-coverArt .cover-art',
         '.main-coverSlotCollapsed-container',
         '.main-coverSlotExpanded-container',
         '.main-nowPlayingView-coverArtContainer',
         '.main-nowPlayingView-coverArt',
-        '[data-testid="NPV_Panel_OpenDiv"] [data-testid="cover-art-image"]',
+        '[data-testid="NPV_Panel_OpenDiv"] img[src*="scdn.co/image"]',
       ];
       for (const sel of selectors) {
         document.querySelectorAll(sel).forEach((el) => {
           const box = el.tagName === "IMG" ? el.parentElement : el;
-          if (box && box.offsetWidth >= 32 && box.offsetHeight >= 32) targets.add(box);
+          if (!box || box.closest("#" + PANEL_ID)) return;
+          if (box.offsetWidth >= 32 && box.offsetHeight >= 32) targets.add(box);
         });
       }
 
-      if (squareUrl) {
-        document.querySelectorAll(".taurus-kb-cover").forEach((el) => el.classList.remove("taurus-kb-cover"));
-        targets.forEach((box) => attachVideoToContainer(box, squareUrl));
-      } else {
-        document.querySelectorAll(".taurus-motion-cover-vid").forEach((el) => {
-          try { el.pause(); el.removeAttribute("src"); el.load(); } catch {}
-          el.remove();
-        });
-        // Subtle Ken Burns fallback on currently-playing artwork images when no MP4 is available
-        targets.forEach((box) => {
-          const img = box.querySelector("img");
-          if (img) img.classList.add("taurus-kb-cover");
+      // 2. Hash-matched covers in Playbar, Right Sidebar (NPV), and Album/Track Entity Header!
+      if (activeTrackCoverSuffix) {
+        document.querySelectorAll('img[src*="scdn.co/image"]').forEach((img) => {
+          if (img.closest("#" + PANEL_ID) || img.closest("#" + FULLSCREEN_ID)) return;
+          if (img.closest('[data-testid="tracklist-row"], .main-trackList-trackListRow')) return;
+          const suf = extractSpotifyImgSuffix(img.currentSrc || img.src);
+          if (suf !== activeTrackCoverSuffix) return;
+          const w = img.offsetWidth, h = img.offsetHeight;
+          const inPlaybarOrNpv = Boolean(img.closest('.Root__now-playing-bar, footer, .Root__right-sidebar, aside'));
+          const isBigHeader = w >= 120 && h >= 120;
+          if ((inPlaybarOrNpv && w >= 32 && h >= 32) || isBigHeader) {
+            if (img.parentElement) targets.add(img.parentElement);
+          }
         });
       }
+
+      // Clean up stale videos on containers no longer matching
+      document.querySelectorAll(".taurus-motion-cover-vid").forEach((v) => {
+        if (!targets.has(v.parentElement)) {
+          try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
+          v.remove();
+        }
+      });
+
+      targets.forEach((box) => attachVideoToContainer(box, squareUrl));
     }
 
     function ensureCoverObserver() {
       if (coverObserver) return;
       coverObserver = new MutationObserver(() => {
-        if (!local.animatedArtwork) return;
+        if (!local.animatedArtwork || (!activeSquareVideo && !activeTallVideo)) return;
         if (coverObsTimer) return;
         coverObsTimer = setTimeout(() => {
           coverObsTimer = null;
           applyAppCoverVideos();
-        }, 650);
+        }, 550);
       });
       coverObserver.observe(document.body, { childList: true, subtree: true });
       document.addEventListener("visibilitychange", () => {
@@ -248,34 +264,38 @@
       ensureCoverObserver();
       if (!tr || !tr.rawTitle || tr.isEpisode) {
         lastMotionKey = "";
+        activeTrackCoverSuffix = "";
         activeSquareVideo = "";
         activeTallVideo = "";
         activeHdCover = "";
         activeSource = "";
         state.motion = { squareMp4: "", tallMp4: "", hdCover: "", source: "" };
         applyAnimatedBackdrop();
-        applyAppCoverVideos();
+        clearAppCoverVideos();
         updateLivePanelIndicators();
         return;
       }
 
       const key = `${tr.artist}::${tr.album || tr.rawTitle}`;
       lastMotionKey = key;
+      activeTrackCoverSuffix = extractSpotifyImgSuffix(tr.cover);
 
-      // Immediately reflect Spotify Canvas + cover while Apple Music resolves
-      let sq = tr.canvasUrl || "";
-      let tl = tr.canvasUrl || "";
+      const canvasPlayable = tr.canvasUrl ? toPlayableVideoUrl(tr.canvasUrl, "", 540) : "";
+      let sq = canvasPlayable;
+      let tl = canvasPlayable;
       let hd = tr.cover || "";
-      let src = tr.canvasUrl ? "Spotify Canvas" : "HD Motion";
+      let src = canvasPlayable ? "Spotify Canvas" : "";
 
       if (motionCache.has(key)) {
         const c = motionCache.get(key);
-        sq = c.squareMp4 || tr.canvasUrl || "";
-        tl = c.tallMp4 || c.squareMp4 || tr.canvasUrl || "";
+        const aSq = toPlayableVideoUrl(c.squareMp4, c.squareWebm, 540);
+        const aTl = toPlayableVideoUrl(c.tallMp4 || c.squareMp4, c.tallWebm || c.squareWebm, 540);
+        sq = aSq || canvasPlayable;
+        tl = aTl || aSq || canvasPlayable;
         hd = c.hdCover || tr.cover || "";
-        src = c.squareMp4 || c.tallMp4 ? (c.source || "Apple Music") : (tr.canvasUrl ? "Spotify Canvas" : "HD Motion");
+        src = (aSq || aTl) ? (c.source || "Apple Music") : (canvasPlayable ? "Spotify Canvas" : "");
       } else {
-        // Apply immediate fallback before async Apple Music lookup completes
+        // Clear previous track's video immediately while resolving new track
         activeSquareVideo = sq;
         activeTallVideo = tl;
         activeHdCover = hd;
@@ -294,18 +314,19 @@
           if (res.ok) {
             const d = await res.json();
             motionCache.set(key, d);
-            if (lastMotionKey !== key) return; // Track changed while fetching
-            sq = d.squareMp4 || tr.canvasUrl || "";
-            tl = d.tallMp4 || d.squareMp4 || tr.canvasUrl || "";
+            if (lastMotionKey !== key) return;
+            const aSq = toPlayableVideoUrl(d.squareMp4, d.squareWebm, 540);
+            const aTl = toPlayableVideoUrl(d.tallMp4 || d.squareMp4, d.tallWebm || d.squareWebm, 540);
+            sq = aSq || canvasPlayable;
+            tl = aTl || aSq || canvasPlayable;
             hd = d.hdCover || tr.cover || "";
-            src = (d.squareMp4 || d.tallMp4) ? (d.source || "Apple Music") : (tr.canvasUrl ? "Spotify Canvas" : "HD Motion");
+            src = (aSq || aTl) ? (d.source || "Apple Music") : (canvasPlayable ? "Spotify Canvas" : "");
           }
         } catch {
-          // Helper offline (Standalone mode): fetch iTunes 1400px HD cover + keep Spotify Canvas if present
           const itunesCov = await getHdCover(tr);
           if (lastMotionKey !== key) return;
           hd = itunesCov || tr.cover || "";
-          motionCache.set(key, { squareMp4: "", tallMp4: "", hdCover: hd, source: "" });
+          motionCache.set(key, { squareMp4: "", tallMp4: "", squareWebm: "", tallWebm: "", hdCover: hd, source: "" });
         }
       }
 
@@ -373,8 +394,10 @@
 
     function getMotionStatusText() {
       if (!local.animatedArtwork && !local.animatedWallpaper) return "Animated artwork disabled";
-      if (activeSquareVideo || activeTallVideo) return `Active: ${activeSource} (HD looping video)`;
-      if (activeHdCover) return "Active: HD Ken Burns fallback (no motion video for this album)";
+      if (activeSquareVideo || activeTallVideo) {
+        return `Active: ${activeSource || "Apple Music"} Animated Artwork (${CAN_PLAY_H264 ? "H.264" : "VP8 WebM"})`;
+      }
+      if (lastMotionKey) return "Static HD cover (no animated artwork published for this album)";
       return "Waiting for track...";
     }
 
@@ -765,7 +788,7 @@
       el.innerHTML = `
         <div id="tfs-bg-layer" style="position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none">
           <video id="tfs-bg-vid" autoplay loop muted playsinline style="display:none;width:100%;height:100%;object-fit:cover;transform:scale(1.15);filter:blur(34px) saturate(165%) brightness(0.38)"></video>
-          <img id="tfs-bg-img" style="width:100%;height:100%;object-fit:cover;filter:blur(38px) saturate(160%) brightness(0.36);animation:taurusKenBurnsBg 26s ease-in-out infinite"/>
+          <img id="tfs-bg-img" style="width:100%;height:100%;object-fit:cover;filter:blur(38px) saturate(160%) brightness(0.36)"/>
           <div style="position:absolute;inset:0;background:radial-gradient(circle at 50% 35%, rgba(0,0,0,0.12), rgba(5,6,10,0.82) 86%)"></div>
         </div>
         <button id="tfs-close" style="position:absolute;top:22px;right:26px;z-index:3;background:rgba(255,255,255,0.12);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.2);color:#fff;border-radius:10px;padding:7px 14px;cursor:pointer;font-weight:700">Close (ESC)</button>
@@ -812,7 +835,7 @@
           if (bgImg.src !== covUrl) bgImg.src = covUrl;
         }
 
-        // Animated square artwork video in center stage
+        // Animated square artwork video in center stage (static crisp cover when album has no animated art)
         const covVid = el.querySelector("#tfs-cover-vid");
         const wantCovVid = local.animatedArtwork ? (mot.squareMp4 || mot.tallMp4) : "";
         if (wantCovVid) {
@@ -821,12 +844,11 @@
             covVid.style.opacity = "0";
             covVid.src = wantCovVid;
             covVid.onloadeddata = () => { covVid.style.opacity = "1"; };
+            covVid.onplaying = () => { covVid.style.opacity = "1"; };
             covVid.play().catch(() => {});
           }
-          imgEl.classList.remove("taurus-kb-cover");
-        } else {
-          if (lastCovSrc) { lastCovSrc = ""; covVid.pause(); covVid.removeAttribute("src"); covVid.load(); covVid.style.opacity = "0"; }
-          imgEl.classList.toggle("taurus-kb-cover", Boolean(local.animatedArtwork));
+        } else if (lastCovSrc) {
+          lastCovSrc = ""; covVid.pause(); covVid.removeAttribute("src"); covVid.load(); covVid.style.opacity = "0";
         }
 
         // Animated tall/square blurred wallpaper video in background
@@ -1009,6 +1031,7 @@
               covVid.classList.remove("ready");
               covVid.src = wantVid;
               covVid.onloadeddata = () => covVid.classList.add("ready");
+              covVid.onplaying = () => covVid.classList.add("ready");
               covVid.play().catch(() => {});
             }
           } else {

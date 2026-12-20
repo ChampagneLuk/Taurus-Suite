@@ -21,6 +21,7 @@ import select
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -1141,7 +1142,7 @@ class AppleMotionResolver:
         return ""
 
     @staticmethod
-    def _pick_mp4_from_m3u8(m3u8_url: str, max_width: int = 1100) -> str:
+    def _pick_mp4_from_m3u8(m3u8_url: str, max_width: int = 768) -> str:
         if not m3u8_url:
             return ""
         try:
@@ -1149,21 +1150,25 @@ class AppleMotionResolver:
                 urllib.request.Request(m3u8_url, headers={"User-Agent": SAFARI_UA}), timeout=7
             ).read().decode("utf-8", "ignore")
             lines = [ln.strip() for ln in master.splitlines() if ln.strip()]
-            best_rel, best_area, best_avc = "", 0, False
-            for i in range(len(lines) - 1):
-                if not lines[i].startswith("#EXT-X-STREAM-INF:") or lines[i + 1].startswith("#"):
-                    continue
-                res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", lines[i])
-                if not res_m:
-                    continue
-                w, h = int(res_m.group(1)), int(res_m.group(2))
-                if w > max_width:
-                    continue
-                is_avc = ("avc1" in lines[i].lower())
-                area = w * h
-                # Prefer H.264 (avc1) for universal Chromium <video> playback!
-                if (not best_rel) or (is_avc and not best_avc) or (is_avc == best_avc and area > best_area):
-                    best_rel, best_area, best_avc = lines[i + 1], area, is_avc
+
+            def pick(limit_w: int):
+                best_rel, best_area, best_avc = "", 0, False
+                for i in range(len(lines) - 1):
+                    if not lines[i].startswith("#EXT-X-STREAM-INF:") or lines[i + 1].startswith("#"):
+                        continue
+                    res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", lines[i])
+                    if not res_m:
+                        continue
+                    w, h = int(res_m.group(1)), int(res_m.group(2))
+                    if w > limit_w:
+                        continue
+                    is_avc = ("avc1" in lines[i].lower())
+                    area = w * h
+                    if (not best_rel) or (is_avc and not best_avc) or (is_avc == best_avc and area > best_area):
+                        best_rel, best_area, best_avc = lines[i + 1], area, is_avc
+                return best_rel
+
+            best_rel = pick(max_width) or pick(1200) or pick(4096)
             if not best_rel:
                 return ""
             sub_url = urllib.parse.urljoin(m3u8_url, best_rel)
@@ -1184,14 +1189,37 @@ class AppleMotionResolver:
     def _plain(s: str) -> str:
         s = _fold_diacritics(s or "")
         s = re.sub(r"\([^)]*\)|\[[^\]]*\]|\s+-\s+.*$", " ", s)
+        s = re.sub(r"['’`]", "", s)
         return " ".join(re.findall(r"[a-z0-9]+", s))
+
+    @staticmethod
+    def _decorate_webm(res: dict) -> dict:
+        out = dict(res)
+        sq = out.get("squareMp4") or ""
+        tl = out.get("tallMp4") or sq
+        if WEBM_CACHE.available():
+            if sq:
+                out["squareWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(sq, safe='')}&size=540"
+                WEBM_CACHE.prewarm_async(sq, 540)
+            else:
+                out["squareWebm"] = ""
+            if tl:
+                out["tallWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(tl, safe='')}&size=540"
+                if tl != sq:
+                    WEBM_CACHE.prewarm_async(tl, 540)
+            else:
+                out["tallWebm"] = ""
+        else:
+            out["squareWebm"] = ""
+            out["tallWebm"] = ""
+        return out
 
     def resolve(self, artist: str, album: str, title: str) -> dict:
         key = f"{self._plain(artist)}||{self._plain(album or title)}"
         with self._lock:
             hit = self._cache.get(key)
         if hit:
-            return hit
+            return self._decorate_webm(hit)
 
         res = {"squareMp4": "", "tallMp4": "", "hdCover": "", "source": "", "at": time.time()}
         tok = self._get_token()
@@ -1199,55 +1227,80 @@ class AppleMotionResolver:
             lead_artist = (artist or "").split(",")[0].strip()
             wanted_a = self._plain(lead_artist)
             wanted_alb = self._plain(album or title)
+            wanted_title = self._plain(title)
             queries = [f"{lead_artist} {re.sub(r'[(\\[][^)\\]]*[)\\]]', '', album or '').strip()}".strip()]
-            if title and self._plain(title) != wanted_alb:
+            if title and wanted_title != wanted_alb:
                 queries.append(f"{lead_artist} {title}".strip())
 
-            for q in queries:
-                if not q:
-                    continue
-                try:
-                    qs = urllib.parse.urlencode({"term": q, "types": "albums", "limit": "10", "extend": "editorialVideo"})
-                    u = f"https://amp-api.music.apple.com/v1/catalog/us/search?{qs}"
-                    req = urllib.request.Request(
-                        u, headers={"Authorization": "Bearer " + tok, "Origin": "https://music.apple.com", "User-Agent": SAFARI_UA}
-                    )
-                    data = json.loads(urllib.request.urlopen(req, timeout=7).read().decode("utf-8"))
-                    albs = data.get("results", {}).get("albums", {}).get("data", [])
-                    chosen = None
-                    for entry in albs:
-                        attr = entry.get("attributes") or {}
-                        ea = self._plain(attr.get("artistName") or "")
-                        en = self._plain(attr.get("name") or "")
-                        if wanted_a and ea and (wanted_a not in ea and ea not in wanted_a):
-                            continue
-                        if not res["hdCover"] and attr.get("artwork", {}).get("url"):
-                            res["hdCover"] = attr["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
-                        ev = attr.get("editorialVideo") or {}
-                        if ev:
-                            if en == wanted_alb or not chosen:
+            def alb_matches(en: str) -> bool:
+                if not en:
+                    return False
+                for target in (wanted_alb, wanted_title):
+                    if not target:
+                        continue
+                    if en == target:
+                        return True
+                    if len(target) >= 3 and len(en) >= 3 and (target in en or en in target):
+                        return True
+                return False
+
+            for storefront in ("us", "mx"):
+                for q in queries:
+                    if not q:
+                        continue
+                    try:
+                        qs = urllib.parse.urlencode({"term": q, "types": "albums", "limit": "10", "extend": "editorialVideo"})
+                        u = f"https://amp-api.music.apple.com/v1/catalog/{storefront}/search?{qs}"
+                        req = urllib.request.Request(
+                            u, headers={"Authorization": "Bearer " + tok, "Origin": "https://music.apple.com", "User-Agent": SAFARI_UA}
+                        )
+                        data = json.loads(urllib.request.urlopen(req, timeout=7).read().decode("utf-8"))
+                        albs = data.get("results", {}).get("albums", {}).get("data", [])
+                        chosen = None
+                        for entry in albs:
+                            attr = entry.get("attributes") or {}
+                            ea = self._plain(attr.get("artistName") or "")
+                            en = self._plain(attr.get("name") or "")
+                            if wanted_a and ea and (wanted_a not in ea and ea not in wanted_a):
+                                continue
+                            if not res["hdCover"] and attr.get("artwork", {}).get("url") and alb_matches(en):
+                                res["hdCover"] = attr["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
+                            ev = attr.get("editorialVideo") or {}
+                            if ev and alb_matches(en):
                                 chosen = attr
-                            if en == wanted_alb:
+                                if en == wanted_alb:
+                                    break
+                        if chosen:
+                            ev = chosen.get("editorialVideo") or {}
+                            sq_m3u8 = (
+                                ev.get("motionSquareVideo1x1")
+                                or ev.get("motionDetailSquare")
+                                or ev.get("motionSquareVideo")
+                                or {}
+                            ).get("video") or ""
+                            tl_m3u8 = (
+                                ev.get("motionTallVideo3x4")
+                                or ev.get("motionDetailTall")
+                                or ev.get("motionDetailTall1x1")
+                                or {}
+                            ).get("video") or ""
+                            if sq_m3u8:
+                                res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 768)
+                            if tl_m3u8:
+                                res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 768)
+                            if not res["tallMp4"]:
+                                res["tallMp4"] = res["squareMp4"]
+                            if not res["squareMp4"]:
+                                res["squareMp4"] = res["tallMp4"]
+                            if chosen.get("artwork", {}).get("url"):
+                                res["hdCover"] = chosen["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
+                            if res["squareMp4"] or res["tallMp4"]:
+                                res["source"] = "Apple Music"
                                 break
-                    if chosen:
-                        ev = chosen.get("editorialVideo") or {}
-                        sq_m3u8 = (ev.get("motionSquareVideo1x1") or ev.get("motionDetailSquare") or {}).get("video") or ""
-                        tl_m3u8 = (ev.get("motionTallVideo3x4") or ev.get("motionDetailTall") or {}).get("video") or ""
-                        if sq_m3u8:
-                            res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 1080)
-                        if tl_m3u8:
-                            res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 1080)
-                        if not res["tallMp4"]:
-                            res["tallMp4"] = res["squareMp4"]
-                        if not res["squareMp4"]:
-                            res["squareMp4"] = res["tallMp4"]
-                        if chosen.get("artwork", {}).get("url"):
-                            res["hdCover"] = chosen["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
-                        if res["squareMp4"] or res["tallMp4"]:
-                            res["source"] = "Apple Music"
-                            break
-                except Exception:
-                    continue
+                    except Exception:
+                        continue
+                if res["squareMp4"] or res["tallMp4"]:
+                    break
 
         # Fallback HD Cover via Deezer public API if Apple Music missed
         if not res["hdCover"] and (artist or title):
@@ -1269,9 +1322,135 @@ class AppleMotionResolver:
                 for ok_k, _ in oldest:
                     self._cache.pop(ok_k, None)
         self._save_cache()
-        return res
+        return self._decorate_webm(res)
 
 
+class MotionWebmCache:
+    """Transcodes H.264 Apple Music / Spotify Canvas MP4 loops to VP8 WebM so Spotify's open-source CEF decodes them natively."""
+
+    ALLOWED_HOSTS = (".apple.com", ".mzstatic.com", ".scdn.co", ".spotifycdn.com", ".deezer.com")
+
+    def __init__(self):
+        self._ffmpeg = self._find_ffmpeg()
+        self._dir = os.path.join(get_config_dir(), "motion_webm")
+        os.makedirs(self._dir, exist_ok=True)
+        self._locks = {}
+        self._meta_lock = threading.Lock()
+
+    @staticmethod
+    def _find_ffmpeg() -> str:
+        p = shutil.which("ffmpeg")
+        if p:
+            return p
+        candidates = [
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+        ]
+        for c in candidates:
+            if c and os.path.isfile(c):
+                return c
+        return ""
+
+    def available(self) -> bool:
+        if not self._ffmpeg:
+            self._ffmpeg = self._find_ffmpeg()
+        return bool(self._ffmpeg)
+
+    def _is_allowed_url(self, url: str) -> bool:
+        try:
+            u = urllib.parse.urlparse(url)
+            if u.scheme != "https":
+                return False
+            host = (u.hostname or "").lower()
+            return any(host.endswith(suf) for suf in self.ALLOWED_HOSTS)
+        except Exception:
+            return False
+
+    def _key_lock(self, key: str) -> threading.Lock:
+        with self._meta_lock:
+            lk = self._locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._locks[key] = lk
+            return lk
+
+    def _prune_cache(self, max_bytes: int = 350 * 1024 * 1024):
+        try:
+            entries = []
+            total = 0
+            for fn in os.listdir(self._dir):
+                if not fn.endswith(".webm"):
+                    continue
+                fp = os.path.join(self._dir, fn)
+                st = os.stat(fp)
+                entries.append((st.st_mtime, st.st_size, fp))
+                total += st.st_size
+            if total <= max_bytes:
+                return
+            entries.sort()
+            for _, sz, fp in entries:
+                if total <= max_bytes * 0.8:
+                    break
+                try:
+                    os.remove(fp)
+                    total -= sz
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def ensure_webm(self, url: str, size: int = 540) -> str:
+        if not self.available() or not self._is_allowed_url(url):
+            return ""
+        size = max(240, min(720, int(size or 540)))
+        key = hashlib.sha1(f"{size}|{url}".encode("utf-8")).hexdigest()[:24]
+        out_path = os.path.join(self._dir, f"{key}.webm")
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 4096:
+            try:
+                os.utime(out_path, None)
+            except OSError:
+                pass
+            return out_path
+
+        lk = self._key_lock(key)
+        with lk:
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 4096:
+                return out_path
+            tmp_path = os.path.join(self._dir, f"{key}.{os.getpid()}.tmp.webm")
+            cmd = [
+                self._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-user_agent", SAFARI_UA,
+                "-i", url,
+                "-an", "-sn",
+                "-vf", f"scale='min({size},iw)':-2:flags=fast_bilinear",
+                "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
+                "-crf", "20", "-b:v", "1200k", "-threads", "4",
+                tmp_path,
+            ]
+            try:
+                creationflags = 0x08000000 if os.name == "nt" else 0
+                res = subprocess.run(cmd, capture_output=True, timeout=45, creationflags=creationflags)
+                if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 4096:
+                    os.replace(tmp_path, out_path)
+                    self._prune_cache()
+                    return out_path
+            except Exception:
+                pass
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return ""
+
+    def prewarm_async(self, url: str, size: int = 540):
+        if not self.available() or not self._is_allowed_url(url):
+            return
+        threading.Thread(target=self.ensure_webm, args=(url, size), daemon=True).start()
+
+
+WEBM_CACHE = MotionWebmCache()
 MOTION_RESOLVER = AppleMotionResolver()
 
 
@@ -1792,6 +1971,67 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.end_headers()
 
+    def _serve_video_file(self, path: str, head_only: bool = False):
+        if not path or not os.path.isfile(path):
+            self._send_json(404, {"error": "video_unavailable"})
+            return
+        total = os.path.getsize(path)
+        start, end = 0, total - 1
+        status = 200
+        rng = self.headers.get("Range") or ""
+        m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+        if m:
+            if m.group(1):
+                start = int(m.group(1))
+            if m.group(2):
+                end = min(total - 1, int(m.group(2)))
+            elif not m.group(1):
+                start = 0
+            if start >= total or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        length = (end - start) + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "video/webm")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Cache-Control", "public, max-age=604800")
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+        except OSError:
+            pass
+
+    def do_HEAD(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/artwork/video":
+            qs = urllib.parse.parse_qs(parsed.query)
+            url = (qs.get("url") or [""])[0]
+            size = int((qs.get("size") or ["540"])[0] or "540")
+            self._serve_video_file(WEBM_CACHE.ensure_webm(url, size), head_only=True)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/slsk/status", "/"):
@@ -1802,6 +2042,11 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             album = (qs.get("album") or [""])[0]
             title = (qs.get("title") or [""])[0]
             self._send_json(200, MOTION_RESOLVER.resolve(artist, album, title))
+        elif parsed.path == "/artwork/video":
+            qs = urllib.parse.parse_qs(parsed.query)
+            url = (qs.get("url") or [""])[0]
+            size = int((qs.get("size") or ["540"])[0] or "540")
+            self._serve_video_file(WEBM_CACHE.ensure_webm(url, size), head_only=False)
         else:
             self._send_json(404, {"error": "not_found"})
 

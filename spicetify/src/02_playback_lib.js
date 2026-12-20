@@ -110,30 +110,74 @@
   // =========================================================================
   const losslessMgr = (() => {
     let lastUri = "", lastProgressMs = 0, matchedFile = "";
-    let songChangeTimer = null, seekTimer = null, retryTimer = null;
+    let songChangeTimer = null, seekTimer = null, retryTimer = null, watchTimer = null;
     let lastFilesRefresh = 0, lastSlskJobState = "idle";
+    let attemptCount = 0, waitingForPlay = false;
 
-    function normKey(s) {
+    function rawKey(s) {
+      return String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase().replace(/[^a-z0-9]+/g, "");
+    }
+
+    // Never eats across the "Artist - Title" separator (uses [^-]* on trailing suffix only!)
+    function cleanTitleKey(s) {
       return String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
         .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
-        .replace(/\s-\s.*\b(remaster|remastered|version|edit|mix|single|radio|deluxe|bonus)\b.*$/i, " ")
+        .replace(/\s+-\s+[^-]*\b(remaster|remastered|version|edit|mix|single|radio|deluxe|bonus|explicit|acoustic|live|mono|stereo)\b[^-]*$/i, " ")
         .toLowerCase().replace(/[^a-z0-9]+/g, "");
+    }
+
+    function titleWords(s) {
+      return String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+        .replace(/\s+-\s+[^-]*\b(remaster|remastered|version|edit|mix|single|radio|deluxe|bonus|explicit)\b[^-]*$/i, " ")
+        .toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
     }
 
     function findLocalMatch(track) {
       if (!track || !track.rawTitle || track.isEpisode || !state.losslessFiles.length) return "";
-      const tKey = normKey(track.rawTitle);
-      const aKey = normKey((track.artist || "").split(",")[0] || "");
-      if (!tKey) return "";
+      const tClean = cleanTitleKey(track.rawTitle);
+      const tRaw = rawKey(track.rawTitle);
+      const tWords = titleWords(track.rawTitle);
+      const aKey = rawKey((track.artist || "").split(",")[0] || "");
+      if (!tClean && !tRaw) return "";
+
       let bestName = "", bestScore = -1;
       for (const f of state.losslessFiles) {
-        const fKey = normKey(f.name.replace(/\.(flac|wav)$/i, ""));
-        if (!fKey.includes(tKey)) continue;
-        let sc = 10;
-        if (aKey.length >= 2 && fKey.includes(aKey)) sc += 15;
+        const base = f.name.replace(/\.(flac|wav)$/i, "");
+        const sepIdx = base.indexOf(" - ");
+        const fArtistRaw = sepIdx > 0 ? base.slice(0, sepIdx) : "";
+        const fTitleRaw = sepIdx > 0 ? base.slice(sepIdx + 3) : base;
+
+        const fTitleClean = cleanTitleKey(fTitleRaw);
+        const fTitleRawK = rawKey(fTitleRaw);
+        const fAllRaw = rawKey(base);
+        const fArtistK = rawKey(fArtistRaw || base);
+
+        let sc = 0;
+        if (tClean && fTitleClean && fTitleClean === tClean) {
+          sc = 32;
+        } else if (tRaw.length >= 3 && (fTitleRawK.includes(tRaw) || fAllRaw.includes(tRaw))) {
+          sc = 26;
+        } else if (tClean.length >= 3 && (fTitleClean.includes(tClean) || fTitleRawK.includes(tClean))) {
+          sc = 22;
+        } else if (fTitleClean.length >= 4 && tClean.includes(fTitleClean)) {
+          sc = 18;
+        } else if (tWords.length >= 2) {
+          const fw = new Set(titleWords(fTitleRaw));
+          const hits = tWords.filter((w) => fw.has(w)).length;
+          if (hits / tWords.length >= 0.75) sc = 14;
+        }
+        if (sc === 0) continue;
+
+        if (aKey.length >= 2 && (fArtistK.includes(aKey) || aKey.includes(fArtistK) || fAllRaw.includes(aKey))) {
+          sc += 18;
+        }
         if (track.durationSec > 0 && f.durationSec > 0) {
           const diff = Math.abs(f.durationSec - track.durationSec);
-          if (diff <= 3) sc += 12; else if (diff <= 10) sc += 5; else if (diff > 25) continue;
+          if (diff <= 4) sc += 14;
+          else if (diff <= 12) sc += 6;
+          else if (diff > 30) continue;
         }
         if (f.name.toLowerCase().endsWith(".flac")) sc += 2;
         if (sc > bestScore) { bestScore = sc; bestName = f.name; }
@@ -271,45 +315,89 @@
       try { await fetch(`${SLSK_API}/slsk/cancel`, { method: "POST" }); await fetchSlsk(); renderPanel(); } catch {}
     }
 
-    // FIXED: debounced post-track-switch detection + automatic refresh + race-proof retry!
+    // FIXED: debounced post-track-switch detection + clean stop + pause/resume awareness + auto-retry!
+    async function tryAutoAttachCurrent(targetUri) {
+      const tr = getCurrentTrack();
+      if (!tr || tr.uri !== targetUri || tr.isEpisode || !state.connected || !local.autoLossless) return;
+      if (!tr.isPlaying) {
+        waitingForPlay = true;
+        return;
+      }
+      waitingForPlay = false;
+
+      if (!state.losslessFiles.length || (Date.now() - lastFilesRefresh) > 6000) {
+        await refreshFiles();
+      }
+      const hit = findLocalMatch(tr);
+      matchedFile = hit;
+      if (!hit) return;
+
+      // Avoid double-attaching if already playing or capturing this exact file
+      if (state.lossless.file === hit && (state.lossless.active || state.lossless.state === "capturing" || state.lossless.state === "matching")) {
+        return;
+      }
+
+      attemptCount++;
+      await attachFile(hit, tr.positionSec);
+
+      // Single safety retry if Spotify's audio buffer hadn't finished switching during the first 3s capture
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      if (attemptCount < 2) {
+        retryTimer = setTimeout(async () => {
+          retryTimer = null;
+          const cur = getCurrentTrack();
+          if (!cur || cur.uri !== targetUri || !cur.isPlaying || !local.autoLossless) return;
+          await fetchState(false);
+          const st = state.lossless.state;
+          if (!state.lossless.active && st !== "capturing" && st !== "matching") {
+            attemptCount++;
+            attachFile(hit, cur.positionSec);
+          }
+        }, 4600);
+      }
+    }
+
     function onSongChange() {
       if (songChangeTimer) { clearTimeout(songChangeTimer); songChangeTimer = null; }
       if (seekTimer) { clearTimeout(seekTimer); seekTimer = null; }
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
       matchedFile = "";
+      attemptCount = 0;
+      waitingForPlay = false;
 
-      // Stop old track's active lossless stream immediately so audio never mismatches during switch
-      if (state.connected && (state.lossless.active || state.lossless.state === "playing")) {
-        stop();
-      }
+      const immediateTr = getCurrentTrack();
+      lastUri = immediateTr?.uri || "";
+      lastProgressMs = immediateTr?.positionMs || 0;
+
+      // Stop any previous track's lossless stream/capture/no_match state immediately
+      const stopPromise = (state.connected && (state.lossless.active || state.lossless.state !== "idle"))
+        ? stop()
+        : Promise.resolve();
 
       songChangeTimer = setTimeout(async () => {
         songChangeTimer = null;
+        await stopPromise;
         const tr = getCurrentTrack();
         lastUri = tr?.uri || "";
         lastProgressMs = tr?.positionMs || 0;
-        if (!tr || tr.isEpisode || !state.connected) return;
+        if (tr?.uri) await tryAutoAttachCurrent(tr.uri);
+      }, 650);
+    }
 
-        if (!state.losslessFiles.length || (Date.now() - lastFilesRefresh) > 8000) {
-          await refreshFiles();
+    function ensureWatcher() {
+      if (watchTimer) return;
+      watchTimer = setInterval(() => {
+        if (!state.connected || !local.autoLossless) return;
+        const tr = getCurrentTrack();
+        if (!tr || tr.isEpisode || !tr.uri) return;
+        if (tr.uri !== lastUri) {
+          onSongChange();
+          return;
         }
-        const hit = findLocalMatch(tr);
-        matchedFile = hit;
-        if (local.autoLossless && hit) {
-          await attachFile(hit, tr.positionSec);
-          // Safety retry if Spotify's audio engine initialized slightly late
-          const targetUri = tr.uri;
-          retryTimer = setTimeout(async () => {
-            retryTimer = null;
-            const cur = getCurrentTrack();
-            if (!cur || cur.uri !== targetUri || !local.autoLossless) return;
-            await fetchState(false);
-            if (!state.lossless.active && state.lossless.state === "idle") {
-              attachFile(hit, cur.positionSec);
-            }
-          }, 2600);
+        if (waitingForPlay && tr.isPlaying) {
+          tryAutoAttachCurrent(tr.uri);
         }
-      }, 450);
+      }, 1200);
     }
 
     function onProgress(posMs) {
@@ -319,7 +407,7 @@
         if (Math.abs(posMs - lastProgressMs) > 2800) {
           if (seekTimer) clearTimeout(seekTimer);
           const hint = posMs / 1000;
-          seekTimer = setTimeout(() => { seekTimer = null; if (matchedFile && local.autoLossless) attachFile(matchedFile, hint); }, 450);
+          seekTimer = setTimeout(() => { seekTimer = null; if (matchedFile && local.autoLossless) attachFile(matchedFile, hint); }, 550);
         }
       }
       lastProgressMs = posMs;
@@ -328,7 +416,7 @@
     return {
       refreshFiles, fetchSlsk, attachFile, stop, deleteFile,
       saveAccount, logoutAccount, downloadCurrentTrack, enqueueCurrentContext,
-      queueAction, cancelDownload, onSongChange, onProgress,
+      queueAction, cancelDownload, onSongChange, onProgress, ensureWatcher,
     };
   })();
 
