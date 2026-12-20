@@ -11,6 +11,7 @@
     let activeTrackCoverSuffix = "";
     let activeSquareVideo = "";
     let activeTallVideo = "";
+    let activeHudStripUrl = "";
     let activeHdCover = "";
     let activeSource = "";
     let bgWrapEl = null;
@@ -29,7 +30,7 @@
       }
     })();
 
-    function toPlayableVideoUrl(mp4Url, webmUrl, size = 540) {
+    function toPlayableVideoUrl(mp4Url, webmUrl, size = 1080) {
       if (webmUrl) return webmUrl;
       if (!mp4Url) return "";
       if (!CAN_PLAY_H264) {
@@ -355,9 +356,10 @@
         activeTrackCoverSuffix = "";
         activeSquareVideo = "";
         activeTallVideo = "";
+        activeHudStripUrl = "";
         activeHdCover = "";
         activeSource = "";
-        state.motion = { squareMp4: "", tallMp4: "", hdCover: "", source: "" };
+        state.motion = { squareMp4: "", tallMp4: "", hudStripUrl: "", hdCover: "", source: "" };
         applyAnimatedBackdrop();
         clearAppCoverVideos();
         updateLivePanelIndicators();
@@ -368,29 +370,34 @@
       lastMotionKey = key;
       activeTrackCoverSuffix = extractSpotifyImgSuffix(tr.cover);
 
-      const canvasPlayable = tr.canvasUrl ? toPlayableVideoUrl(tr.canvasUrl, "", 540) : "";
+      const canvasPlayable = tr.canvasUrl ? toPlayableVideoUrl(tr.canvasUrl, "", 1080) : "";
+      const canvasHudStrip = tr.canvasUrl ? `${SLSK_API}/artwork/hud-frames?url=${encodeURIComponent(tr.canvasUrl)}` : "";
       let sq = canvasPlayable;
       let tl = canvasPlayable;
+      let hudStrip = canvasHudStrip;
       let hd = tr.cover || "";
       let src = canvasPlayable ? "Spotify Canvas" : "";
 
       if (motionCache.has(key)) {
         const c = motionCache.get(key);
-        const aSq = toPlayableVideoUrl(c.squareMp4, c.squareWebm, 540);
-        const aTl = toPlayableVideoUrl(c.tallMp4 || c.squareMp4, c.tallWebm || c.squareWebm, 540);
+        const aSq = toPlayableVideoUrl(c.squareMp4, c.squareWebm, 1080);
+        const aTl = toPlayableVideoUrl(c.tallMp4 || c.squareMp4, c.tallWebm || c.squareWebm, 1080);
         sq = aSq || canvasPlayable;
         tl = aTl || aSq || canvasPlayable;
+        hudStrip = c.hudStripUrl || (c.squareMp4 ? `${SLSK_API}/artwork/hud-frames?url=${encodeURIComponent(c.squareMp4)}` : canvasHudStrip);
         hd = c.hdCover || tr.cover || "";
         src = (aSq || aTl) ? (c.source || "Apple Music") : (canvasPlayable ? "Spotify Canvas" : "");
       } else {
         // Clear previous track's video immediately while resolving new track
         activeSquareVideo = sq;
         activeTallVideo = tl;
+        activeHudStripUrl = hudStrip;
         activeHdCover = hd;
         activeSource = src;
-        state.motion = { squareMp4: sq, tallMp4: tl, hdCover: hd, source: src };
+        state.motion = { squareMp4: sq, tallMp4: tl, hudStripUrl: hudStrip, hdCover: hd, source: src };
         applyAnimatedBackdrop();
         applyAppCoverVideos();
+        webJamBridge.pushTrackState();
 
         try {
           const qs = new URLSearchParams({
@@ -403,10 +410,11 @@
             const d = await res.json();
             motionCache.set(key, d);
             if (lastMotionKey !== key) return;
-            const aSq = toPlayableVideoUrl(d.squareMp4, d.squareWebm, 540);
-            const aTl = toPlayableVideoUrl(d.tallMp4 || d.squareMp4, d.tallWebm || d.squareWebm, 540);
+            const aSq = toPlayableVideoUrl(d.squareMp4, d.squareWebm, 1080);
+            const aTl = toPlayableVideoUrl(d.tallMp4 || d.squareMp4, d.tallWebm || d.squareWebm, 1080);
             sq = aSq || canvasPlayable;
             tl = aTl || aSq || canvasPlayable;
+            hudStrip = d.hudStripUrl || (d.squareMp4 ? `${SLSK_API}/artwork/hud-frames?url=${encodeURIComponent(d.squareMp4)}` : canvasHudStrip);
             hd = d.hdCover || tr.cover || "";
             src = (aSq || aTl) ? (d.source || "Apple Music") : (canvasPlayable ? "Spotify Canvas" : "");
           }
@@ -414,15 +422,16 @@
           const itunesCov = await getHdCover(tr);
           if (lastMotionKey !== key) return;
           hd = itunesCov || tr.cover || "";
-          motionCache.set(key, { squareMp4: "", tallMp4: "", squareWebm: "", tallWebm: "", hdCover: hd, source: "" });
+          motionCache.set(key, { squareMp4: "", tallMp4: "", squareWebm: "", tallWebm: "", hudStripUrl: "", hdCover: hd, source: "" });
         }
       }
 
       activeSquareVideo = sq;
       activeTallVideo = tl;
+      activeHudStripUrl = hudStrip;
       activeHdCover = hd;
       activeSource = src;
-      state.motion = { squareMp4: sq, tallMp4: tl, hdCover: hd, source: src };
+      state.motion = { squareMp4: sq, tallMp4: tl, hudStripUrl: hudStrip, hdCover: hd, source: src };
 
       applyAnimatedBackdrop();
       applyAppCoverVideos();
@@ -493,7 +502,7 @@
       getHdCover, loadMotionForTrack, syncVisuals, applyAppCoverVideos, applyAnimatedBackdrop,
       extractColorAndPushRgb, pushRgbColor, syncRgbConfig, getMotionStatusText,
       getRgb: () => dominantRgb,
-      getMotion: () => ({ squareMp4: activeSquareVideo, tallMp4: activeTallVideo, hdCover: activeHdCover, source: activeSource }),
+      getMotion: () => ({ squareMp4: activeSquareVideo, tallMp4: activeTallVideo, hudStripUrl: activeHudStripUrl, hdCover: activeHdCover, source: activeSource }),
     };
   })();
 
@@ -745,6 +754,7 @@
       statusText = lines.length ? `${lines.length} lines loaded` : "No lyrics found on LRCLIB for this track";
       syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
       renderOverlay();
+      fullscreenView.updateLyric();
       await processAnnotations(true);
       updateLivePanelIndicators();
     }
@@ -861,60 +871,244 @@
   }
 
   // =========================================================================
-  // CINEMATIC FULLSCREEN MODE (Animated Video Cover & Backdrop + Lyrics + Clock + Lossless)
+  // APPLE MUSIC / APPLE TV SPLIT-SCREEN CINEMATIC FULLSCREEN (Shift+F)
+  // 1080p Animated Artwork & Ambient Backdrop + Scrolling Synced Lyrics + Scrub Timeline
   // =========================================================================
   const fullscreenView = (() => {
-    let el = null, open = false, timer = null, lastBgSrc = "", lastCovSrc = "";
+    let el = null, open = false, timer = null, progTimer = null, idleTimer = null;
+    let lastBgSrc = "", lastCovSrc = "", renderedLinesSig = "", lastScrolledIdx = -999;
+    let styleInjected = false;
+
+    const SVG_PREV = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2.2v12H6V6zm3.5 6l9.5 6.5V5.5L9.5 12z"/></svg>';
+    const SVG_NEXT = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M15.8 6H18v12h-2.2V6zM5 18.5L14.5 12 5 5.5v13z"/></svg>';
+    const SVG_PLAY = '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 4.8l12.2 7.2-12.2 7.2V4.8z"/></svg>';
+    const SVG_PAUSE = '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>';
+    const SVG_CLOSE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+    function fmtTime(ms) {
+      const s = Math.max(0, Math.floor((ms || 0) / 1000));
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    }
+
+    function ensureFsStyles() {
+      if (styleInjected) return;
+      styleInjected = true;
+      const st = document.createElement("style");
+      st.id = "taurus-fs-style";
+      st.textContent = `
+        #${FULLSCREEN_ID} {
+          position:fixed; inset:0; z-index:999998; display:none;
+          align-items:center; justify-content:center; overflow:hidden;
+          background:#080c16; color:#fff; user-select:none;
+          font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",sans-serif;
+        }
+        #${FULLSCREEN_ID} .tfs-bg { position:absolute; inset:0; z-index:0; overflow:hidden; pointer-events:none; }
+        #${FULLSCREEN_ID} .tfs-bg video, #${FULLSCREEN_ID} .tfs-bg img {
+          width:100%; height:100%; object-fit:cover; transform:scale(1.24);
+          filter:blur(58px) saturate(195%) brightness(0.46);
+        }
+        #${FULLSCREEN_ID} .tfs-bg-wash {
+          position:absolute; inset:0;
+          background:radial-gradient(ellipse at 28% 42%, rgba(255,255,255,0.06), rgba(5,10,22,0.52) 78%);
+        }
+        #${FULLSCREEN_ID} .tfs-close {
+          position:absolute; top:24px; right:26px; z-index:5;
+          width:36px; height:36px; border-radius:50%;
+          display:flex; align-items:center; justify-content:center;
+          background:rgba(255,255,255,0.12); backdrop-filter:blur(14px);
+          border:1px solid rgba(255,255,255,0.16); color:rgba(255,255,255,0.88);
+          cursor:pointer; transition:opacity 320ms ease, background 160ms ease, transform 160ms ease;
+        }
+        #${FULLSCREEN_ID} .tfs-close:hover { background:rgba(255,255,255,0.24); transform:scale(1.06); }
+        #${FULLSCREEN_ID}.tfs-idle .tfs-close { opacity:0; pointer-events:none; }
+        #${FULLSCREEN_ID}.tfs-idle .tfs-ctrls { opacity:0.22; }
+        #${FULLSCREEN_ID} .tfs-grid {
+          position:relative; z-index:2; width:min(1440px, 90vw); height:100vh;
+          display:grid; grid-template-columns:minmax(320px, 44%) minmax(0, 1fr);
+          align-items:center; gap:clamp(36px, 5.5vw, 96px); padding:0 clamp(18px, 3vw, 48px);
+        }
+        #${FULLSCREEN_ID}.no-lyrics .tfs-grid {
+          grid-template-columns:1fr; justify-items:center;
+        }
+        #${FULLSCREEN_ID}.no-lyrics .tfs-right { display:none; }
+        #${FULLSCREEN_ID} .tfs-left {
+          display:flex; flex-direction:column; align-items:center; width:100%;
+          max-width:min(460px, 40vw, 56vh); margin:0 auto;
+        }
+        #${FULLSCREEN_ID}.no-lyrics .tfs-left { max-width:min(520px, 56vh); }
+        #${FULLSCREEN_ID} .tfs-art {
+          position:relative; width:100%; aspect-ratio:1/1; border-radius:14px; overflow:hidden;
+          box-shadow:0 32px 84px rgba(0,0,0,0.56), 0 4px 16px rgba(0,0,0,0.28);
+          border:1px solid rgba(255,255,255,0.10); background:rgba(255,255,255,0.04);
+        }
+        #${FULLSCREEN_ID} .tfs-art img, #${FULLSCREEN_ID} .tfs-art video {
+          position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:block;
+        }
+        #${FULLSCREEN_ID} .tfs-art video { opacity:0; transition:opacity 360ms ease; }
+        #${FULLSCREEN_ID} .tfs-timeline { width:100%; margin-top:26px; }
+        #${FULLSCREEN_ID} .tfs-times {
+          display:flex; justify-content:space-between; font-size:12px; font-weight:500;
+          color:rgba(255,255,255,0.62); font-variant-numeric:tabular-nums; margin-bottom:7px;
+        }
+        #${FULLSCREEN_ID} .tfs-bar-hit { padding:6px 0; cursor:pointer; }
+        #${FULLSCREEN_ID} .tfs-bar {
+          width:100%; height:4px; border-radius:99px; background:rgba(255,255,255,0.22);
+          overflow:hidden; transition:height 140ms ease;
+        }
+        #${FULLSCREEN_ID} .tfs-bar-hit:hover .tfs-bar { height:6px; }
+        #${FULLSCREEN_ID} .tfs-bar-fill {
+          height:100%; width:0%; border-radius:99px; background:#ffffff;
+          transition:width 240ms linear;
+        }
+        #${FULLSCREEN_ID} .tfs-meta { text-align:center; margin-top:10px; width:100%; }
+        #${FULLSCREEN_ID} .tfs-title-line {
+          display:flex; align-items:center; justify-content:center; gap:8px;
+        }
+        #${FULLSCREEN_ID} .tfs-title {
+          font-size:19px; font-weight:750; letter-spacing:-0.015em; color:#ffffff;
+          white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%;
+        }
+        #${FULLSCREEN_ID} .tfs-sub {
+          font-size:15px; font-weight:500; color:rgba(255,255,255,0.66); margin-top:3px;
+          white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+        }
+        #${FULLSCREEN_ID} .tfs-ctrls {
+          display:flex; align-items:center; justify-content:center; gap:20px; margin-top:18px;
+          transition:opacity 320ms ease;
+        }
+        #${FULLSCREEN_ID} .tfs-ctl {
+          width:38px; height:38px; border-radius:50%; border:none;
+          background:transparent; color:rgba(255,255,255,0.82); cursor:pointer;
+          display:flex; align-items:center; justify-content:center;
+          transition:background 150ms ease, color 150ms ease, transform 150ms ease;
+        }
+        #${FULLSCREEN_ID} .tfs-ctl:hover { background:rgba(255,255,255,0.14); color:#fff; transform:scale(1.08); }
+        #${FULLSCREEN_ID} .tfs-ctl-play {
+          width:46px; height:46px; background:rgba(255,255,255,0.14); backdrop-filter:blur(10px);
+          color:#fff; border:1px solid rgba(255,255,255,0.16);
+        }
+        #${FULLSCREEN_ID} .tfs-ctl-play:hover { background:rgba(255,255,255,0.24); }
+        #${FULLSCREEN_ID} .tfs-right {
+          height:78vh; overflow-y:auto; scrollbar-width:none; padding:26vh 6px 38vh 0;
+          -webkit-mask-image:linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.92) 15%, rgba(0,0,0,1) 74%, transparent 100%);
+          mask-image:linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.92) 15%, rgba(0,0,0,1) 74%, transparent 100%);
+        }
+        #${FULLSCREEN_ID} .tfs-right::-webkit-scrollbar { display:none; }
+        #${FULLSCREEN_ID} .tfs-line {
+          padding:11px 0; cursor:pointer; transform-origin:left center;
+          transition:opacity 380ms cubic-bezier(0.22,1,0.36,1), transform 380ms cubic-bezier(0.22,1,0.36,1), color 380ms ease, filter 380ms ease;
+        }
+        #${FULLSCREEN_ID} .tfs-line-main {
+          font-size:clamp(26px, 2.95vw, 42px); font-weight:800; line-height:1.18; letter-spacing:-0.02em;
+          color:rgba(255,255,255,0.28);
+        }
+        #${FULLSCREEN_ID} .tfs-line.past .tfs-line-main { color:rgba(255,255,255,0.18); }
+        #${FULLSCREEN_ID} .tfs-line.far .tfs-line-main { filter:blur(0.7px); }
+        #${FULLSCREEN_ID} .tfs-line:hover .tfs-line-main { color:rgba(255,255,255,0.68); filter:none; }
+        #${FULLSCREEN_ID} .tfs-line.active { transform:scale(1.02); }
+        #${FULLSCREEN_ID} .tfs-line.active .tfs-line-main {
+          color:#ffffff; filter:none; text-shadow:0 2px 28px rgba(255,255,255,0.18);
+        }
+        #${FULLSCREEN_ID} .tfs-line-rom {
+          font-size:clamp(15px, 1.35vw, 20px); font-weight:600; color:rgba(186,230,253,0.42); margin-top:4px;
+        }
+        #${FULLSCREEN_ID} .tfs-line.active .tfs-line-rom { color:#bae6fd; }
+        #${FULLSCREEN_ID} .tfs-line-tr {
+          font-size:clamp(14px, 1.25vw, 18px); font-weight:500; color:rgba(187,247,208,0.40); margin-top:3px;
+        }
+        #${FULLSCREEN_ID} .tfs-line.active .tfs-line-tr { color:#bbf7d0; }
+      `;
+      document.head.appendChild(st);
+    }
+
+    function bumpIdle() {
+      if (!el) return;
+      el.classList.remove("tfs-idle");
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { if (el && open) el.classList.add("tfs-idle"); }, 2800);
+    }
 
     function build() {
       if (el) return el;
+      ensureFsStyles();
       el = document.createElement("div");
       el.id = FULLSCREEN_ID;
-      el.style.cssText =
-        "position:fixed;inset:0;z-index:999998;display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;" +
-        "background:#07080c;color:#fff;padding:36px;user-select:none;overflow:hidden;";
       el.innerHTML = `
-        <div id="tfs-bg-layer" style="position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none">
-          <video id="tfs-bg-vid" autoplay loop muted playsinline style="display:none;width:100%;height:100%;object-fit:cover;transform:scale(1.15);filter:blur(34px) saturate(165%) brightness(0.38)"></video>
-          <img id="tfs-bg-img" style="width:100%;height:100%;object-fit:cover;filter:blur(38px) saturate(160%) brightness(0.36)"/>
-          <div style="position:absolute;inset:0;background:radial-gradient(circle at 50% 35%, rgba(0,0,0,0.12), rgba(5,6,10,0.82) 86%)"></div>
+        <div class="tfs-bg">
+          <video id="tfs-bg-vid" autoplay loop muted playsinline style="display:none"></video>
+          <img id="tfs-bg-img" src=""/>
+          <div id="tfs-bg-wash" class="tfs-bg-wash"></div>
         </div>
-        <button id="tfs-close" style="position:absolute;top:22px;right:26px;z-index:3;background:rgba(255,255,255,0.12);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.2);color:#fff;border-radius:10px;padding:7px 14px;cursor:pointer;font-weight:700">Close (ESC)</button>
-        <div id="tfs-clock" style="position:absolute;top:24px;left:28px;z-index:3;font-size:15px;font-weight:650;color:rgba(255,255,255,0.72)"></div>
-        <div id="tfs-art-stage" style="position:relative;z-index:2;width:min(360px,44vh);height:min(360px,44vh);border-radius:26px;overflow:hidden;box-shadow:0 28px 76px rgba(0,0,0,0.75);border:1px solid rgba(255,255,255,0.14)">
-          <img id="tfs-cover" style="width:100%;height:100%;object-fit:cover;display:block"/>
-          <video id="tfs-cover-vid" autoplay loop muted playsinline style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity 320ms ease"></video>
-        </div>
-        <div style="position:relative;z-index:2;text-align:center;max-width:740px">
-          <div id="tfs-title" style="font-size:30px;font-weight:800;letter-spacing:-0.02em;text-shadow:0 2px 16px rgba(0,0,0,0.5)"></div>
-          <div id="tfs-artist" style="font-size:17px;color:rgba(255,255,255,0.76);margin-top:4px"></div>
-          <div id="tfs-badges" style="margin-top:10px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap"></div>
-        </div>
-        <div id="tfs-lyric" style="position:relative;z-index:2;min-height:66px;max-width:760px;text-align:center;font-size:21px;font-weight:700;color:#fff;line-height:1.35"></div>
-        <div style="position:relative;z-index:2;display:flex;gap:18px;align-items:center">
-          <button id="tfs-prev" class="ts-btn" style="padding:10px 18px;font-size:15px">⏮</button>
-          <button id="tfs-play" class="ts-btn ts-btn-pri" style="padding:12px 26px;font-size:16px">⏯</button>
-          <button id="tfs-next" class="ts-btn" style="padding:10px 18px;font-size:15px">⏭</button>
+        <button id="tfs-close" class="tfs-close" title="Close (ESC)">${SVG_CLOSE}</button>
+        <div class="tfs-grid">
+          <div class="tfs-left">
+            <div class="tfs-art">
+              <img id="tfs-cover" src=""/>
+              <video id="tfs-cover-vid" autoplay loop muted playsinline></video>
+            </div>
+            <div class="tfs-timeline">
+              <div class="tfs-times"><span id="tfs-elapsed">0:00</span><span id="tfs-remain">-0:00</span></div>
+              <div id="tfs-bar-hit" class="tfs-bar-hit"><div class="tfs-bar"><div id="tfs-bar-fill" class="tfs-bar-fill"></div></div></div>
+            </div>
+            <div class="tfs-meta">
+              <div class="tfs-title-line">
+                <span id="tfs-title" class="tfs-title"></span>
+                <span id="tfs-ll-pill" class="ts-badge-ll" style="display:none">LOSSLESS</span>
+              </div>
+              <div id="tfs-sub" class="tfs-sub"></div>
+            </div>
+            <div class="tfs-ctrls">
+              <button id="tfs-prev" class="tfs-ctl" title="Previous">${SVG_PREV}</button>
+              <button id="tfs-play" class="tfs-ctl tfs-ctl-play" title="Play / Pause">${SVG_PLAY}</button>
+              <button id="tfs-next" class="tfs-ctl" title="Next">${SVG_NEXT}</button>
+            </div>
+          </div>
+          <div id="tfs-lyrics-col" class="tfs-right"></div>
         </div>
       `;
       document.body.appendChild(el);
+      el.addEventListener("mousemove", bumpIdle);
+      el.addEventListener("pointerdown", bumpIdle);
       el.querySelector("#tfs-close").addEventListener("click", () => setOpen(false));
       el.querySelector("#tfs-prev").addEventListener("click", () => Spicetify.Player?.back?.());
-      el.querySelector("#tfs-play").addEventListener("click", () => Spicetify.Player?.togglePlay?.());
+      el.querySelector("#tfs-play").addEventListener("click", () => { Spicetify.Player?.togglePlay?.(); setTimeout(updateTimeline, 80); });
       el.querySelector("#tfs-next").addEventListener("click", () => Spicetify.Player?.next?.());
+      el.querySelector("#tfs-bar-hit").addEventListener("click", (e) => {
+        const dur = Spicetify.Player?.getDuration?.() || 0;
+        if (dur <= 0) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        Spicetify.Player?.seek?.(Math.round(frac * dur));
+        updateTimeline();
+      });
       return el;
+    }
+
+    function updateTimeline() {
+      if (!open || !el) return;
+      const pos = Spicetify.Player?.getProgress?.() || 0;
+      const dur = Spicetify.Player?.getDuration?.() || 0;
+      const playing = Boolean(Spicetify.Player?.isPlaying?.());
+      el.querySelector("#tfs-elapsed").textContent = fmtTime(pos);
+      el.querySelector("#tfs-remain").textContent = dur > 0 ? `-${fmtTime(Math.max(0, dur - pos))}` : "-0:00";
+      const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;
+      el.querySelector("#tfs-bar-fill").style.width = `${pct.toFixed(2)}%`;
+      el.querySelector("#tfs-play").innerHTML = playing ? SVG_PAUSE : SVG_PLAY;
     }
 
     async function refresh() {
       if (!open || !el) return;
       const tr = getCurrentTrack();
-      const now = new Date();
-      el.querySelector("#tfs-clock").textContent = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       const mot = coverEngine.getMotion();
 
       if (tr) {
         el.querySelector("#tfs-title").textContent = tr.title || "Spotify";
-        el.querySelector("#tfs-artist").textContent = tr.artist || "";
+        const subText = tr.album && tr.album.toLowerCase() !== tr.title.toLowerCase()
+          ? `${tr.artist} — ${tr.album}`
+          : (tr.artist || "");
+        el.querySelector("#tfs-sub").textContent = subText;
+        el.querySelector("#tfs-ll-pill").style.display = state.lossless.active ? "inline-block" : "none";
+
         const covUrl = mot.hdCover || (await coverEngine.getHdCover(tr)) || tr.cover;
         const imgEl = el.querySelector("#tfs-cover");
         const bgImg = el.querySelector("#tfs-bg-img");
@@ -923,7 +1117,11 @@
           if (bgImg.src !== covUrl) bgImg.src = covUrl;
         }
 
-        // Animated square artwork video in center stage (static crisp cover when album has no animated art)
+        const rgb = coverEngine.getRgb();
+        el.querySelector("#tfs-bg-wash").style.background =
+          `radial-gradient(ellipse at 30% 42%, rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.22), rgba(5,10,22,0.58) 78%)`;
+
+        // 1080p VP8 WebM animated artwork on the left square stage
         const covVid = el.querySelector("#tfs-cover-vid");
         const wantCovVid = local.animatedArtwork ? (mot.squareMp4 || mot.tallMp4) : "";
         if (wantCovVid) {
@@ -941,7 +1139,7 @@
           lastCovSrc = ""; covVid.pause(); covVid.removeAttribute("src"); covVid.load(); covVid.style.opacity = "0";
         }
 
-        // Animated tall/square blurred wallpaper video in background
+        // Animated blurred wallpaper video in background
         const bgVid = el.querySelector("#tfs-bg-vid");
         const wantBgVid = local.animatedWallpaper ? (mot.tallMp4 || mot.squareMp4) : "";
         if (wantBgVid) {
@@ -961,30 +1159,56 @@
         }
       }
 
-      const ll = state.lossless;
-      let badges = "";
-      if (ll.active) badges += `<span class="ts-badge-ll">LOSSLESS · ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}kHz</span>`;
-      if (local.animatedArtwork && (mot.squareMp4 || mot.tallMp4)) {
-        badges += `<span class="ts-btn" style="cursor:default;border-color:rgba(56,189,248,0.45);color:#bae6fd">${escHtml(mot.source || "Animated Art")}</span>`;
-      }
-      if (state.meters.bpm > 0) badges += `<span class="ts-btn" style="cursor:default">${Math.round(state.meters.bpm)} BPM</span>`;
-      if (state.meters.lufs > -60) badges += `<span class="ts-btn" style="cursor:default">${state.meters.lufs.toFixed(1)} LUFS</span>`;
-      el.querySelector("#tfs-badges").innerHTML = badges;
+      updateTimeline();
       updateLyric();
     }
 
     function updateLyric() {
       if (!open || !el) return;
-      const idx = lyricsEngine.getActiveIdx();
       const all = lyricsEngine.getLines();
-      const cur = idx >= 0 ? all[idx] : null;
-      const nxt = idx >= 0 ? all[idx + 1] : null;
-      el.querySelector("#tfs-lyric").innerHTML = cur
-        ? `<div>${escHtml(cur.text)}</div>` +
-          (cur.rom && local.lyricsRomanize ? `<div style="font-size:15.5px;color:#93c5fd;margin-top:4px">${escHtml(cur.rom)}</div>` : "") +
-          (cur.trans && local.lyricsTranslate ? `<div style="font-size:15px;color:#86efac;margin-top:4px">${escHtml(cur.trans)}</div>` : "") +
-          (nxt ? `<div style="font-size:14px;color:rgba(255,255,255,0.44);margin-top:5px">${escHtml(nxt.text)}</div>` : "")
-        : "";
+      const idx = lyricsEngine.getActiveIdx();
+      const col = el.querySelector("#tfs-lyrics-col");
+
+      el.classList.toggle("no-lyrics", !all.length);
+      if (!all.length) {
+        if (renderedLinesSig) { renderedLinesSig = ""; col.innerHTML = ""; }
+        return;
+      }
+
+      // Rebuild lyrics list only when song lines or romanize/translate content changes
+      const sig = `${all.length}|${all[0]?.text || ""}|${local.lyricsRomanize ? 1 : 0}|${local.lyricsTranslate ? 1 : 0}|${all[0]?.rom || ""}|${all[0]?.trans || ""}`;
+      if (sig !== renderedLinesSig) {
+        renderedLinesSig = sig;
+        lastScrolledIdx = -999;
+        col.innerHTML = all.map((ln, i) => {
+          const romHtml = (local.lyricsRomanize && ln.rom) ? `<div class="tfs-line-rom">${escHtml(ln.rom)}</div>` : "";
+          const trHtml = (local.lyricsTranslate && ln.trans) ? `<div class="tfs-line-tr">${escHtml(ln.trans)}</div>` : "";
+          return `<div class="tfs-line" data-i="${i}" data-ms="${Math.round(ln.ms)}"><div class="tfs-line-main">${escHtml(ln.text)}</div>${romHtml}${trHtml}</div>`;
+        }).join("");
+        col.querySelectorAll(".tfs-line").forEach((node) => {
+          node.addEventListener("click", () => {
+            const ms = Number(node.dataset.ms || 0);
+            Spicetify.Player?.seek?.(ms);
+            updateTimeline();
+          });
+        });
+      }
+
+      const effIdx = idx >= 0 ? idx : 0;
+      const nodes = col.children;
+      for (let i = 0; i < nodes.length; i++) {
+        const nd = nodes[i];
+        nd.classList.toggle("active", i === effIdx);
+        nd.classList.toggle("past", i < effIdx);
+        nd.classList.toggle("far", Math.abs(i - effIdx) >= 3);
+      }
+
+      if (effIdx !== lastScrolledIdx && nodes[effIdx]) {
+        lastScrolledIdx = effIdx;
+        const target = nodes[effIdx];
+        const scrollTop = Math.max(0, target.offsetTop - col.clientHeight * 0.30);
+        col.scrollTo({ top: scrollTop, behavior: "smooth" });
+      }
     }
 
     function setOpen(next) {
@@ -993,12 +1217,18 @@
       el.style.display = open ? "flex" : "none";
       lyricsEngine.renderOverlay();
       if (open) {
-        lyricsEngine.loadForTrack(getCurrentTrack());
+        renderedLinesSig = "";
+        lastScrolledIdx = -999;
+        bumpIdle();
+        lyricsEngine.loadForTrack(getCurrentTrack(), false);
         refresh();
-        if (!timer) timer = setInterval(refresh, 1500);
+        if (!timer) timer = setInterval(refresh, 1600);
+        if (!progTimer) progTimer = setInterval(updateTimeline, 250);
         try { document.documentElement.requestFullscreen?.(); } catch {}
       } else {
         if (timer) { clearInterval(timer); timer = null; }
+        if (progTimer) { clearInterval(progTimer); progTimer = null; }
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
         el.querySelectorAll("video").forEach((v) => { try { v.pause(); } catch {} });
         try { if (document.fullscreenElement) document.exitFullscreen?.(); } catch {}
       }
@@ -1067,9 +1297,9 @@
             <div id="tp-lyric" class="lyric"></div>
           </div>
           <div class="ctrls">
-            <button id="tp-prev" class="btn" title="Previous">⏮</button>
-            <button id="tp-play" class="btn btn-play" title="Play / Pause">⏯</button>
-            <button id="tp-next" class="btn" title="Next">⏭</button>
+            <button id="tp-prev" class="btn" title="Previous"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2.2v12H6V6zm3.5 6l9.5 6.5V5.5L9.5 12z"/></svg></button>
+            <button id="tp-play" class="btn btn-play" title="Play / Pause"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 4.8l12.2 7.2-12.2 7.2V4.8z"/></svg></button>
+            <button id="tp-next" class="btn" title="Next"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M15.8 6H18v12h-2.2V6zM5 18.5L14.5 12 5 5.5v13z"/></svg></button>
           </div>
           <div class="prog"><div id="tp-prog" class="prog-fill"></div></div>
         </div>
@@ -1102,7 +1332,9 @@
         const llEl = root.querySelector("#tp-ll");
         if (tEl) tEl.textContent = tr.title || "Spotify";
         if (aEl) aEl.textContent = tr.artist || "";
-        if (pBtn) pBtn.textContent = tr.isPlaying ? "⏸" : "▶";
+        if (pBtn) pBtn.innerHTML = tr.isPlaying
+          ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>'
+          : '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 4.8l12.2 7.2-12.2 7.2V4.8z"/></svg>';
         if (prEl && tr.durationMs > 0) prEl.style.width = `${Math.max(0, Math.min(100, (tr.positionMs / tr.durationMs) * 100)).toFixed(1)}%`;
         if (llEl) llEl.style.display = state.lossless.active ? "inline-block" : "none";
 

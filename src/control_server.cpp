@@ -549,6 +549,7 @@ bool ProcessClientBuffer(ClientSlot& slot) {
             ExtractJsonString(body, "artist", m.artist);
             ExtractJsonString(body, "album", m.album);
             ExtractJsonString(body, "cover", m.cover);
+            ExtractJsonString(body, "motionStripUrl", m.motionStripUrl);
             ExtractJsonString(body, "qualityBadge", m.qualityBadge);
             ExtractJsonString(body, "dspBadge", m.dspBadge);
             ExtractJsonBool(body, "isPlaying", m.isPlaying);

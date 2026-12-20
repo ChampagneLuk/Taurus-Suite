@@ -1,7 +1,7 @@
 [
   {
     "name": "Taurus Suite",
-    "description": "All-in-one Spotify Desktop suite: Animated Artwork & Wallpapers (Apple Music + Spotify Canvas), Animated Floating PiP Bar & GDI+ Mini-HUD, Synced LRCLIB Lyrics with Kanji/Hangul/Cyrillic Romanization & Translation, 60 FPS Live Visualizer, 5 Themes (TaurusGlass, AMOLED, Apple Dark/Light, Clean), Local Wrapped & 10k History, AutoMix DJ, True Shuffle, A-B Loop, Playlist Dedup/Export, plus optional Windows WASAPI DSP (STFT Karaoke/Acapella, 9-preset Reverb, 15-band EQ/AutoEq, 7-room HRIR, Spatial, BS2B, Native Ambient) and Auto-Lossless FLAC + Soulseek.",
+    "description": "All-in-one Spotify Desktop suite: 1080p Animated Artwork & Wallpapers (Apple Music + Spotify Canvas via VP8 WebM), Apple Music-style Split-Screen Cinematic Fullscreen with scrolling synced lyrics, Animated Floating PiP Bar & Animated GDI+ Mini-HUD, Synced LRCLIB Lyrics with Kanji/Hangul/Cyrillic Romanization & Translation, 60 FPS Visualizer, 5 Themes (TaurusGlass, AMOLED, Apple Dark/Light, Clean), Local Wrapped & 10k History, AutoMix DJ, True Shuffle, A-B Loop, Playlist Dedup/Export, plus optional Windows WASAPI DSP (STFT Karaoke/Acapella, 9-preset Reverb, 15-band EQ/AutoEq, 7-room HRIR, Spatial, BS2B, Native Ambient) and Auto-Lossless FLAC + Soulseek.",
     "preview": "assets/preview.png",
     "main": "dist/taurus-suite.js",
     "readme": "README.md",

@@ -23,6 +23,7 @@ struct TrackMetadata {
     std::string artist;
     std::string album;
     std::string cover;
+    std::string motionStripUrl;
     std::string qualityBadge;
     std::string dspBadge;
     bool isPlaying = false;

@@ -7,7 +7,7 @@ A complete, lightweight, 100% English suite for Spotify Desktop built to work bo
 ## Installation
 
 ### Option A: Spicetify Marketplace (Windows / macOS / Linux — Standalone Mode)
-Works immediately with Animated Artwork (Spotify Canvas + HD Ken Burns), Animated Wallpaper Backdrop, Animated Floating PiP Bar, Synced Lyrics (LRCLIB + Japanese/Korean/Cyrillic/Greek Romanization & Translation), Cinematic Fullscreen (`Shift+F`), 5 Visual Themes (`TaurusGlass`, `AMOLED #000`, `Apple Dark`, `Apple Light`, `Spotify Clean`), Local Wrapped & 10,000-track History Search, Custom Mood Tags, True Shuffle (Fisher-Yates), Smart Radio, Artist/Keyword Blocklist Auto-Skip, A-B Loop, Track Bookmarks, Stop After Track, Playlist Deduplicator & JSON/CSV/M3U Export, Clean Links (`?si=`), SponsorBlock, Mouse Wheel Fine Control, WebAudio Ambient Sounds, and Config Backup/Restore:
+Works immediately with Animated Artwork (Spotify Canvas), Animated Wallpaper Backdrop, Animated Floating PiP Bar, Synced Lyrics (LRCLIB + Japanese/Korean/Cyrillic/Greek Romanization & Translation), Apple Music-style Split-Screen Cinematic Fullscreen (`Shift+F`), 5 Visual Themes (`TaurusGlass`, `AMOLED #000`, `Apple Dark`, `Apple Light`, `Spotify Clean`), Local Wrapped & 10,000-track History Search, Custom Mood Tags, True Shuffle (Fisher-Yates), Smart Radio, Artist/Keyword Blocklist Auto-Skip, A-B Loop, Track Bookmarks, Stop After Track, Playlist Deduplicator & JSON/CSV/M3U Export, Clean Links (`?si=`), SponsorBlock, Mouse Wheel Fine Control, WebAudio Ambient Sounds, and Config Backup/Restore:
 
 1. Search **Taurus Suite** in **Spicetify Marketplace** (or add this repository URL as a custom extension).
 2. Or install manually:
@@ -35,8 +35,8 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
 ## Key Highlights in v3.1
-- **Animated Artworks & Animated Wallpapers**: Fetches official Apple Music `editorialVideo` H.264 loops (with Spotify Canvas and HD Ken Burns fallbacks) across **Spotify app covers**, **blurred animated wallpaper backdrop**, **Cinematic Fullscreen (`Shift+F`)**, and the **Always-on-Top Animated Floating Bar (Document Picture-in-Picture)**.
-- **Upgraded Floating Bars**: Both an **Always-on-Top Animated Floating Bar (PiP)** with live looping video artwork/lyrics and a redesigned **32-bit GDI+ Glass Native Mini-HUD** featuring downloaded HD cover art, ambient glow, LOSSLESS pill badge, and crisp transport controls.
+- **1080p Animated Artworks & Animated Wallpapers**: Fetches official Apple Music `editorialVideo` master loops (with Spotify Canvas fallback), automatically transcoded and cached as crisp 1080p VP8 WebM for Spotify Desktop CEF across **app covers**, **Spotify Native Fullscreen (Cinema Mode)**, **blurred animated wallpaper backdrop**, **Apple Music-style Split-Screen Cinematic Fullscreen (`Shift+F`)**, and the **Always-on-Top Animated Floating Bar (PiP)**.
+- **Upgraded Floating Bars**: Both an **Always-on-Top Animated Floating Bar (PiP)** with live looping video artwork/lyrics and a redesigned **32-bit GDI+ Glass Native Mini-HUD** playing real looping animated artwork filmstrips (or crisp static cover art with zero shake), LOSSLESS pill badge, and crisp vector transport controls.
 - **STFT Spectral Karaoke & Vocal Isolation**: 512-point Sqrt-Hann 50%-OLA frequency-domain Center/Side masking engine (>40 dB vocal suppression at `0%`, >26 dB backing music suppression at `200%`) with 1-click `Karaoke 0%`, `Normal 100%`, and `Acapella 200%` presets.
 - **Auto-Lossless FLAC/WAV & Soulseek**: Automatic track-switch detection with post-reset recovery, 3s cross-correlation sample-accurate sync, real drive free-space reporting, and Windows DPAPI-encrypted Soulseek login + batch playlist queue.
 - **60 FPS Live Visualizer**: Decoupled `requestAnimationFrame` renderer with peak-hold caps across 4 modes (`FFT Bars`, `Mirrored`, `Oscilloscope`, `VU Meter`).

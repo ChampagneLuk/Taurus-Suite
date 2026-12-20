@@ -1142,7 +1142,7 @@ class AppleMotionResolver:
         return ""
 
     @staticmethod
-    def _pick_mp4_from_m3u8(m3u8_url: str, max_width: int = 768) -> str:
+    def _pick_mp4_from_m3u8(m3u8_url: str, max_width: int = 2160) -> str:
         if not m3u8_url:
             return ""
         try:
@@ -1168,7 +1168,7 @@ class AppleMotionResolver:
                         best_rel, best_area, best_avc = lines[i + 1], area, is_avc
                 return best_rel
 
-            best_rel = pick(max_width) or pick(1200) or pick(4096)
+            best_rel = pick(max_width) or pick(4096)
             if not best_rel:
                 return ""
             sub_url = urllib.parse.urljoin(m3u8_url, best_rel)
@@ -1199,19 +1199,22 @@ class AppleMotionResolver:
         tl = out.get("tallMp4") or sq
         if WEBM_CACHE.available():
             if sq:
-                out["squareWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(sq, safe='')}&size=540"
-                WEBM_CACHE.prewarm_async(sq, 540)
+                out["squareWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(sq, safe='')}&size=1080"
+                out["hudStripUrl"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/hud-frames?url={urllib.parse.quote(sq, safe='')}"
+                WEBM_CACHE.prewarm_async(sq, 1080)
             else:
                 out["squareWebm"] = ""
+                out["hudStripUrl"] = ""
             if tl:
-                out["tallWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(tl, safe='')}&size=540"
+                out["tallWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(tl, safe='')}&size=1080"
                 if tl != sq:
-                    WEBM_CACHE.prewarm_async(tl, 540)
+                    WEBM_CACHE.prewarm_async(tl, 1080)
             else:
                 out["tallWebm"] = ""
         else:
             out["squareWebm"] = ""
             out["tallWebm"] = ""
+            out["hudStripUrl"] = ""
         return out
 
     def resolve(self, artist: str, album: str, title: str) -> dict:
@@ -1285,9 +1288,9 @@ class AppleMotionResolver:
                                 or {}
                             ).get("video") or ""
                             if sq_m3u8:
-                                res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 768)
+                                res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 2160)
                             if tl_m3u8:
-                                res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 768)
+                                res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 2160)
                             if not res["tallMp4"]:
                                 res["tallMp4"] = res["squareMp4"]
                             if not res["squareMp4"]:
@@ -1333,7 +1336,9 @@ class MotionWebmCache:
     def __init__(self):
         self._ffmpeg = self._find_ffmpeg()
         self._dir = os.path.join(get_config_dir(), "motion_webm")
+        self._hud_dir = os.path.join(get_config_dir(), "motion_hud")
         os.makedirs(self._dir, exist_ok=True)
+        os.makedirs(self._hud_dir, exist_ok=True)
         self._locks = {}
         self._meta_lock = threading.Lock()
 
@@ -1375,7 +1380,7 @@ class MotionWebmCache:
                 self._locks[key] = lk
             return lk
 
-    def _prune_cache(self, max_bytes: int = 350 * 1024 * 1024):
+    def _prune_cache(self, max_bytes: int = 800 * 1024 * 1024):
         try:
             entries = []
             total = 0
@@ -1400,11 +1405,11 @@ class MotionWebmCache:
         except Exception:
             pass
 
-    def ensure_webm(self, url: str, size: int = 540) -> str:
+    def ensure_webm(self, url: str, size: int = 1080) -> str:
         if not self.available() or not self._is_allowed_url(url):
             return ""
-        size = max(240, min(720, int(size or 540)))
-        key = hashlib.sha1(f"{size}|{url}".encode("utf-8")).hexdigest()[:24]
+        size = max(240, min(1440, int(size or 1080)))
+        key = hashlib.sha1(f"hq|{size}|{url}".encode("utf-8")).hexdigest()[:24]
         out_path = os.path.join(self._dir, f"{key}.webm")
         if os.path.isfile(out_path) and os.path.getsize(out_path) > 4096:
             try:
@@ -1423,14 +1428,14 @@ class MotionWebmCache:
                 "-user_agent", SAFARI_UA,
                 "-i", url,
                 "-an", "-sn",
-                "-vf", f"scale='min({size},iw)':-2:flags=fast_bilinear",
-                "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
-                "-crf", "20", "-b:v", "1200k", "-threads", "4",
+                "-vf", f"scale='min({size},iw)':-2:flags=lanczos",
+                "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "7",
+                "-crf", "12", "-b:v", "4200k", "-qmin", "4", "-qmax", "24", "-threads", "8",
                 tmp_path,
             ]
             try:
                 creationflags = 0x08000000 if os.name == "nt" else 0
-                res = subprocess.run(cmd, capture_output=True, timeout=45, creationflags=creationflags)
+                res = subprocess.run(cmd, capture_output=True, timeout=60, creationflags=creationflags)
                 if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 4096:
                     os.replace(tmp_path, out_path)
                     self._prune_cache()
@@ -1444,7 +1449,46 @@ class MotionWebmCache:
                 pass
             return ""
 
-    def prewarm_async(self, url: str, size: int = 540):
+    def ensure_hud_strip(self, url: str) -> str:
+        """Extracts a 64x64 12fps 120-frame vertical PNG filmstrip for native Win32 GDI+ Mini-HUD."""
+        if not self.available() or not self._is_allowed_url(url):
+            return ""
+        key = hashlib.sha1(f"hud64|{url}".encode("utf-8")).hexdigest()[:24]
+        out_path = os.path.join(self._hud_dir, f"{key}.png")
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 4096:
+            return out_path
+
+        lk = self._key_lock("hud_" + key)
+        with lk:
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 4096:
+                return out_path
+            tmp_path = os.path.join(self._hud_dir, f"{key}.{os.getpid()}.tmp.png")
+            cmd = [
+                self._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-user_agent", SAFARI_UA,
+                "-stream_loop", "-1", "-t", "10",
+                "-i", url,
+                "-an", "-sn",
+                "-vf", "fps=12,scale=64:64:force_original_aspect_ratio=increase:flags=lanczos,crop=64:64,tile=1x120",
+                "-frames:v", "1",
+                tmp_path,
+            ]
+            try:
+                creationflags = 0x08000000 if os.name == "nt" else 0
+                res = subprocess.run(cmd, capture_output=True, timeout=35, creationflags=creationflags)
+                if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 4096:
+                    os.replace(tmp_path, out_path)
+                    return out_path
+            except Exception:
+                pass
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return ""
+
+    def prewarm_async(self, url: str, size: int = 1080):
         if not self.available() or not self._is_allowed_url(url):
             return
         threading.Thread(target=self.ensure_webm, args=(url, size), daemon=True).start()
@@ -2025,7 +2069,7 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
         if parsed.path == "/artwork/video":
             qs = urllib.parse.parse_qs(parsed.query)
             url = (qs.get("url") or [""])[0]
-            size = int((qs.get("size") or ["540"])[0] or "540")
+            size = int((qs.get("size") or ["1080"])[0] or "1080")
             self._serve_video_file(WEBM_CACHE.ensure_webm(url, size), head_only=True)
         else:
             self.send_response(404)
@@ -2045,8 +2089,27 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/artwork/video":
             qs = urllib.parse.parse_qs(parsed.query)
             url = (qs.get("url") or [""])[0]
-            size = int((qs.get("size") or ["540"])[0] or "540")
+            size = int((qs.get("size") or ["1080"])[0] or "1080")
             self._serve_video_file(WEBM_CACHE.ensure_webm(url, size), head_only=False)
+        elif parsed.path == "/artwork/hud-frames":
+            qs = urllib.parse.parse_qs(parsed.query)
+            url = (qs.get("url") or [""])[0]
+            p = WEBM_CACHE.ensure_hud_strip(url)
+            if not p or not os.path.isfile(p):
+                self._send_json(404, {"error": "hud_strip_unavailable"})
+                return
+            try:
+                with open(p, "rb") as f:
+                    raw = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "public, max-age=604800")
+                self.end_headers()
+                self.wfile.write(raw)
+            except OSError:
+                self._send_json(500, {"error": "read_failed"})
         else:
             self._send_json(404, {"error": "not_found"})
 

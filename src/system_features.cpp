@@ -61,6 +61,9 @@ std::string g_osdFlashText;
 std::vector<uint8_t> g_coverBytes;
 std::string g_coverUrlLoaded;
 std::atomic<uint64_t> g_coverRev{0};
+std::vector<uint8_t> g_hudStripBytes;
+std::string g_hudStripUrlLoaded;
+std::atomic<uint64_t> g_hudStripRev{0};
 uint8_t g_coverAccent[3] = {30, 215, 96};
 
 // --- #13 Lock-Free 24-bit WAV Recorder ---
@@ -388,6 +391,8 @@ constexpr int kHudH = 76;
 
 Gdiplus::Bitmap* g_hudCoverBmp = nullptr;
 uint64_t g_hudCoverBmpRev = 0;
+Gdiplus::Bitmap* g_hudAnimStrip = nullptr;
+uint64_t g_hudAnimStripRev = 0;
 
 void FlashOsd(const std::string& msg) {
     AcquireSRWLockExclusive(&g_sysLock);
@@ -409,7 +414,7 @@ bool DownloadUrlBytes(const std::string& url, std::vector<uint8_t>& out) {
 
     HINTERNET hSess = WinHttpOpen(L"TaurusSuite/3.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
-    WinHttpSetTimeouts(hSess, 3000, 3000, 3000, 4000);
+    WinHttpSetTimeouts(hSess, 3000, 4000, 4000, 18000);
     HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
     HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
                                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -417,19 +422,24 @@ bool DownloadUrlBytes(const std::string& url, std::vector<uint8_t>& out) {
     bool ok = false;
     if (hReq && WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
         WinHttpReceiveResponse(hReq, nullptr)) {
+        DWORD status = 0, stSz = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &stSz, WINHTTP_NO_HEADER_INDEX);
         DWORD avail = 0;
-        while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && out.size() < 768 * 1024) {
-            size_t oldSz = out.size();
-            size_t take = std::min<size_t>(avail, 32768);
-            out.resize(oldSz + take);
-            DWORD rd = 0;
-            if (!WinHttpReadData(hReq, out.data() + oldSz, static_cast<DWORD>(take), &rd) || rd == 0) {
-                out.resize(oldSz);
-                break;
+        if (status >= 200 && status < 300) {
+            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && out.size() < 4 * 1024 * 1024) {
+                size_t oldSz = out.size();
+                size_t take = std::min<size_t>(avail, 32768);
+                out.resize(oldSz + take);
+                DWORD rd = 0;
+                if (!WinHttpReadData(hReq, out.data() + oldSz, static_cast<DWORD>(take), &rd) || rd == 0) {
+                    out.resize(oldSz);
+                    break;
+                }
+                out.resize(oldSz + rd);
             }
-            out.resize(oldSz + rd);
+            ok = !out.empty();
         }
-        ok = !out.empty();
     }
     if (hReq) WinHttpCloseHandle(hReq);
     if (hConn) WinHttpCloseHandle(hConn);
@@ -446,27 +456,39 @@ void AddRoundedRectPath(Gdiplus::GraphicsPath& p, float x, float y, float w, flo
     p.CloseFigure();
 }
 
-void RefreshHudCoverBitmap() {
-    uint64_t rev = g_coverRev.load(std::memory_order_acquire);
-    if (rev == g_hudCoverBmpRev) return;
-    g_hudCoverBmpRev = rev;
-    if (g_hudCoverBmp) { delete g_hudCoverBmp; g_hudCoverBmp = nullptr; }
-
-    std::vector<uint8_t> bytes;
-    AcquireSRWLockShared(&g_sysLock);
-    bytes = g_coverBytes;
-    ReleaseSRWLockShared(&g_sysLock);
-    if (bytes.empty()) return;
-
+Gdiplus::Bitmap* DecodeBitmapFromBytes(const std::vector<uint8_t>& bytes) {
+    if (bytes.empty()) return nullptr;
     HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
-    if (!hg) return;
+    if (!hg) return nullptr;
     void* ptr = GlobalLock(hg);
     if (ptr) { std::memcpy(ptr, bytes.data(), bytes.size()); GlobalUnlock(hg); }
     IStream* stm = nullptr;
+    Gdiplus::Bitmap* result = nullptr;
     if (SUCCEEDED(CreateStreamOnHGlobal(hg, TRUE, &stm)) && stm) {
         auto* bmp = Gdiplus::Bitmap::FromStream(stm);
         if (bmp && bmp->GetLastStatus() == Gdiplus::Ok && bmp->GetWidth() > 0) {
-            // Sample cover dominant color for HUD ambient glow
+            result = bmp;
+        } else {
+            delete bmp;
+        }
+        stm->Release();
+    } else {
+        GlobalFree(hg);
+    }
+    return result;
+}
+
+void RefreshHudCoverBitmap() {
+    uint64_t rev = g_coverRev.load(std::memory_order_acquire);
+    if (rev != g_hudCoverBmpRev) {
+        g_hudCoverBmpRev = rev;
+        if (g_hudCoverBmp) { delete g_hudCoverBmp; g_hudCoverBmp = nullptr; }
+        std::vector<uint8_t> bytes;
+        AcquireSRWLockShared(&g_sysLock);
+        bytes = g_coverBytes;
+        ReleaseSRWLockShared(&g_sysLock);
+        auto* bmp = DecodeBitmapFromBytes(bytes);
+        if (bmp) {
             uint64_t rs = 0, gs = 0, bs = 0, cnt = 0;
             UINT bw = bmp->GetWidth(), bh = bmp->GetHeight();
             for (UINT y = bh / 8; y < bh * 7 / 8; y += std::max<UINT>(1, bh / 8)) {
@@ -484,12 +506,18 @@ void RefreshHudCoverBitmap() {
                 g_coverAccent[2] = static_cast<uint8_t>(bs / cnt);
             }
             g_hudCoverBmp = bmp;
-        } else {
-            delete bmp;
         }
-        stm->Release();
-    } else {
-        GlobalFree(hg);
+    }
+
+    uint64_t srev = g_hudStripRev.load(std::memory_order_acquire);
+    if (srev != g_hudAnimStripRev) {
+        g_hudAnimStripRev = srev;
+        if (g_hudAnimStrip) { delete g_hudAnimStrip; g_hudAnimStrip = nullptr; }
+        std::vector<uint8_t> sbytes;
+        AcquireSRWLockShared(&g_sysLock);
+        sbytes = g_hudStripBytes;
+        ReleaseSRWLockShared(&g_sysLock);
+        g_hudAnimStrip = DecodeBitmapFromBytes(sbytes);
     }
 }
 
@@ -523,9 +551,6 @@ void RenderLayeredHud(HWND hwnd) {
         ReleaseSRWLockShared(&g_sysLock);
         bool showFlash = (GetTickCount64() < g_osdExpireTick.load(std::memory_order_acquire)) && !flash.empty();
 
-        // Breathing pulse phase for animated glow while playing
-        double tSec = static_cast<double>(GetTickCount64()) * 0.001;
-        float pulse = m.isPlaying ? (0.55f + 0.45f * static_cast<float>(std::sin(tSec * 2.1))) : 0.25f;
         uint8_t ar = g_coverAccent[0], ag = g_coverAccent[1], ab = g_coverAccent[2];
 
         // Outer soft drop shadow
@@ -534,36 +559,47 @@ void RenderLayeredHud(HWND hwnd) {
         Gdiplus::SolidBrush shBr(Gdiplus::Color(95, 0, 0, 0));
         g.FillPath(&shBr, &shPath);
 
-        // Main glass pill with subtle cover-tinted ambient gradient
+        // Main glass pill with calm cover-tinted ambient gradient
         Gdiplus::GraphicsPath cardPath;
         AddRoundedRectPath(cardPath, 2.0f, 2.0f, kHudW - 4.0f, kHudH - 6.0f, 19.0f);
         Gdiplus::LinearGradientBrush bgBr(
             Gdiplus::PointF(0, 0), Gdiplus::PointF(static_cast<float>(kHudW), static_cast<float>(kHudH)),
-            Gdiplus::Color(238, static_cast<BYTE>(18 + ar / 7), static_cast<BYTE>(20 + ag / 7), static_cast<BYTE>(26 + ab / 7)),
-            Gdiplus::Color(242, 13, 15, 20));
+            Gdiplus::Color(240, static_cast<BYTE>(18 + ar / 7), static_cast<BYTE>(20 + ag / 7), static_cast<BYTE>(26 + ab / 7)),
+            Gdiplus::Color(244, 13, 15, 20));
         g.FillPath(&bgBr, &cardPath);
 
-        // Animated rim highlight
-        Gdiplus::Pen rimPen(Gdiplus::Color(static_cast<BYTE>(70 + 85 * pulse),
+        // Clean calm rim highlight
+        Gdiplus::Pen rimPen(Gdiplus::Color(95,
                             static_cast<BYTE>(std::min(255, 110 + ar / 2)),
                             static_cast<BYTE>(std::min(255, 110 + ag / 2)),
-                            static_cast<BYTE>(std::min(255, 120 + ab / 2))), 1.25f);
+                            static_cast<BYTE>(std::min(255, 120 + ab / 2))), 1.15f);
         g.DrawPath(&rimPen, &cardPath);
 
-        // Rounded 54x54 Cover Art Thumbnail on left (with subtle breathing Ken Burns zoom when playing!)
+        // Rounded 52x52 Cover Art Thumbnail: REAL animated artwork filmstrip when available, crisp static cover otherwise (ZERO shake!)
         float cx = 12.0f, cy = 10.0f, cs = 52.0f;
         Gdiplus::GraphicsPath covPath;
         AddRoundedRectPath(covPath, cx, cy, cs, cs, 11.0f);
         g.SetClip(&covPath);
-        if (g_hudCoverBmp) {
-            float zoom = m.isPlaying ? (1.0f + 0.045f * pulse) : 1.0f;
-            float dw = cs * zoom, dh = cs * zoom;
-            float dx = cx - (dw - cs) * 0.5f, dy = cy - (dh - cs) * 0.5f;
-            g.DrawImage(g_hudCoverBmp, dx, dy, dw, dh);
-        } else {
-            Gdiplus::LinearGradientBrush phBr(Gdiplus::PointF(cx, cy), Gdiplus::PointF(cx + cs, cy + cs),
-                Gdiplus::Color(255, 34, 42, 56), Gdiplus::Color(255, 20, 24, 34));
-            g.FillRectangle(&phBr, cx, cy, cs, cs);
+        bool drewAnim = false;
+        if (g_hudAnimStrip && g_hudAnimStrip->GetWidth() > 0 && g_hudAnimStrip->GetHeight() >= g_hudAnimStrip->GetWidth() * 2) {
+            UINT fw = g_hudAnimStrip->GetWidth();
+            UINT nFrames = g_hudAnimStrip->GetHeight() / fw;
+            if (nFrames >= 2) {
+                UINT fIdx = m.isPlaying ? static_cast<UINT>((GetTickCount64() / 83ULL) % nFrames) : 0u;
+                g.DrawImage(g_hudAnimStrip, Gdiplus::RectF(cx, cy, cs, cs),
+                            0.0f, static_cast<float>(fIdx * fw), static_cast<float>(fw), static_cast<float>(fw),
+                            Gdiplus::UnitPixel);
+                drewAnim = true;
+            }
+        }
+        if (!drewAnim) {
+            if (g_hudCoverBmp) {
+                g.DrawImage(g_hudCoverBmp, cx, cy, cs, cs);
+            } else {
+                Gdiplus::LinearGradientBrush phBr(Gdiplus::PointF(cx, cy), Gdiplus::PointF(cx + cs, cy + cs),
+                    Gdiplus::Color(255, 34, 42, 56), Gdiplus::Color(255, 20, 24, 34));
+                g.FillRectangle(&phBr, cx, cy, cs, cs);
+            }
         }
         g.ResetClip();
         Gdiplus::Pen covRim(Gdiplus::Color(60, 255, 255, 255), 1.0f);
@@ -758,7 +794,7 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
         }
     };
 
-    SetTimer(hwnd, 1, 120, nullptr);
+    SetTimer(hwnd, 1, 83, nullptr);
     MSG msg{};
     while (!g_sysStop.load(std::memory_order_acquire)) {
         if (g_sysCfg) syncHotkeys(g_sysCfg->Load().hotkeysEnabled);
@@ -767,7 +803,7 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        Sleep(35);
+        Sleep(20);
     }
 
     syncHotkeys(false);
@@ -775,6 +811,7 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
     DestroyWindow(hwnd);
     g_hudHwnd = nullptr;
     if (g_hudCoverBmp) { delete g_hudCoverBmp; g_hudCoverBmp = nullptr; }
+    if (g_hudAnimStrip) { delete g_hudAnimStrip; g_hudAnimStrip = nullptr; }
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     Gdiplus::GdiplusShutdown(gdiplusToken);
     return 0;
@@ -808,14 +845,20 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
             lastDevTick = now;
         }
 
-        // Fetch song cover artwork asynchronously for Mini-HUD / OSD Toast
+        // Fetch song cover artwork + real animated filmstrip asynchronously for Mini-HUD / OSD Toast
         if (cfg.miniHudEnabled || cfg.osdToastEnabled) {
-            std::string wantCover;
+            std::string wantCover, wantStrip;
+            bool stripChanged = false;
             AcquireSRWLockShared(&g_sysLock);
             if (!g_trackMeta.cover.empty() && g_trackMeta.cover != g_coverUrlLoaded) {
                 wantCover = g_trackMeta.cover;
             }
+            if (g_trackMeta.motionStripUrl != g_hudStripUrlLoaded) {
+                wantStrip = g_trackMeta.motionStripUrl;
+                stripChanged = true;
+            }
             ReleaseSRWLockShared(&g_sysLock);
+
             if (!wantCover.empty()) {
                 std::vector<uint8_t> imgData;
                 if (DownloadUrlBytes(wantCover, imgData)) {
@@ -829,6 +872,29 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
                     AcquireSRWLockExclusive(&g_sysLock);
                     g_coverUrlLoaded = wantCover;
                     ReleaseSRWLockExclusive(&g_sysLock);
+                }
+            }
+
+            if (stripChanged) {
+                // Immediately clear previous track's animated strip so it never shows over a new track
+                AcquireSRWLockExclusive(&g_sysLock);
+                g_hudStripBytes.clear();
+                g_hudStripUrlLoaded = wantStrip;
+                ReleaseSRWLockExclusive(&g_sysLock);
+                g_hudStripRev.fetch_add(1, std::memory_order_release);
+                if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
+
+                if (!wantStrip.empty()) {
+                    std::vector<uint8_t> stripData;
+                    if (DownloadUrlBytes(wantStrip, stripData)) {
+                        AcquireSRWLockExclusive(&g_sysLock);
+                        if (g_trackMeta.motionStripUrl == wantStrip) {
+                            g_hudStripBytes = std::move(stripData);
+                        }
+                        ReleaseSRWLockExclusive(&g_sysLock);
+                        g_hudStripRev.fetch_add(1, std::memory_order_release);
+                        if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
+                    }
                 }
             }
         }

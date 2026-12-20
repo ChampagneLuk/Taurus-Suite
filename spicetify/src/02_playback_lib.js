@@ -784,6 +784,7 @@
         const payload = {
           title: tr.title || "Spotify", artist: tr.artist, album: tr.album,
           cover: state.motion.hdCover || tr.cover,
+          motionStripUrl: local.animatedArtwork ? (state.motion.hudStripUrl || "") : "",
           isPlaying: tr.isPlaying, positionMs: tr.positionMs, durationMs: tr.durationMs,
           volume: typeof Spicetify.Player.getVolume === "function" ? Spicetify.Player.getVolume() : 1,
           lyric: lyricsEngine.currentLine() || "",
