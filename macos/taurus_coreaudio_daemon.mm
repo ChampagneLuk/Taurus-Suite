@@ -689,7 +689,7 @@ OSStatus TaurusCoreAudioIOProc(AudioDeviceID, const AudioTimeStamp*,
     const AudioBuffer& ob0 = outOutputData->mBuffers[0];
     if (!ob0.mData || ob0.mNumberChannels == 0) return noErr;
     uint32_t outCh0 = ob0.mNumberChannels;
-    uint32_t frames = ob0.mDataByteSize / (sizeof(float) * outCh0);
+    uint32_t frames = static_cast<uint32_t>(ob0.mDataByteSize / (static_cast<uint32_t>(sizeof(float)) * outCh0));
     if (frames == 0) return noErr;
     if (frames > kMaxIoFrames) frames = kMaxIoFrames;
 
@@ -702,7 +702,7 @@ OSStatus TaurusCoreAudioIOProc(AudioDeviceID, const AudioTimeStamp*,
         if (inInputData->mNumberBuffers == 1 && inInputData->mBuffers[0].mData) {
             const float* src = static_cast<const float*>(inInputData->mBuffers[0].mData);
             uint32_t ch = std::max<uint32_t>(1, inInputData->mBuffers[0].mNumberChannels);
-            uint32_t inFrames = std::min(frames, inInputData->mBuffers[0].mDataByteSize / (sizeof(float) * ch));
+            uint32_t inFrames = std::min<uint32_t>(frames, static_cast<uint32_t>(inInputData->mBuffers[0].mDataByteSize / (static_cast<uint32_t>(sizeof(float)) * ch)));
             for (uint32_t i = 0; i < inFrames; ++i) {
                 float l = src[static_cast<size_t>(i) * ch];
                 float r = (ch >= 2) ? src[static_cast<size_t>(i) * ch + 1] : l;
@@ -716,7 +716,7 @@ OSStatus TaurusCoreAudioIOProc(AudioDeviceID, const AudioTimeStamp*,
             const float* srcL = static_cast<const float*>(inInputData->mBuffers[0].mData);
             const float* srcR = (inInputData->mNumberBuffers >= 2 && inInputData->mBuffers[1].mData)
                 ? static_cast<const float*>(inInputData->mBuffers[1].mData) : srcL;
-            uint32_t inFrames = srcL ? std::min(frames, inInputData->mBuffers[0].mDataByteSize / static_cast<uint32_t>(sizeof(float))) : 0;
+            uint32_t inFrames = srcL ? std::min<uint32_t>(frames, static_cast<uint32_t>(inInputData->mBuffers[0].mDataByteSize / static_cast<uint32_t>(sizeof(float)))) : 0;
             for (uint32_t i = 0; i < inFrames; ++i) {
                 float l = srcL[i];
                 float r = srcR ? srcR[i] : l;
@@ -759,7 +759,7 @@ OSStatus TaurusCoreAudioIOProc(AudioDeviceID, const AudioTimeStamp*,
         for (UInt32 b = 0; b < outOutputData->mNumberBuffers; ++b) {
             float* dst = static_cast<float*>(outOutputData->mBuffers[b].mData);
             if (!dst) continue;
-            uint32_t n = std::min(frames, outOutputData->mBuffers[b].mDataByteSize / static_cast<uint32_t>(sizeof(float)));
+            uint32_t n = std::min<uint32_t>(frames, static_cast<uint32_t>(outOutputData->mBuffers[b].mDataByteSize / static_cast<uint32_t>(sizeof(float))));
             if (b == 0) {
                 for (uint32_t i = 0; i < n; ++i) dst[i] = stereo[2 * i];
             } else if (b == 1) {
