@@ -1,22 +1,27 @@
 # Taurus Suite v3.2 — All-in-One Spicetify Extension & Native Windows WASAPI Audio Engine
 
-[![Build & Release](https://github.com/ChampagneLuk/Taurus-Suite/actions/workflows/build.yml/badge.svg)](https://github.com/ChampagneLuk/Taurus-Suite/actions/workflows/build.yml)
-[![Latest Release](https://img.shields.io/github/v/release/ChampagneLuk/Taurus-Suite?label=Windows%20Suite&color=1ed760)](https://github.com/ChampagneLuk/Taurus-Suite/releases/latest)
+[![1-Line Windows Installer](https://img.shields.io/badge/1--Line_Windows_Installer-PowerShell-1ed760?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/blob/main/web-install.ps1)
+[![Download Windows Suite](https://img.shields.io/badge/Download_Windows_Suite-v3.2.2_ZIP-0ea5e9?style=for-the-badge&logo=github&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/releases/latest/download/taurus-suite-win64.zip)
 
 A lightweight, all-in-one suite for Spotify Desktop that runs both as a **Spicetify Marketplace extension** (Windows / macOS / Linux) and paired with the optional **native Windows x64 in-process WASAPI audio engine (`version.dll`)** for true Auto-Lossless FLAC/WAV replacement, 1080p Apple Music Animated Artworks, and zero-latency studio DSP.
 
 ![Taurus Suite Preview](https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/assets/preview.png?v=2)
 
-## Installation
+## 1-Line Windows Installer (Full Suite — Recommended, Zero Compilation)
 
-### Option A: Full Windows Suite — 1-Line Installer (Recommended, Zero Compilation)
-Installs everything automatically inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, no virtual audio cables, no Visual Studio needed). Downloads the pre-built `version.dll` from [GitHub Releases](https://github.com/ChampagneLuk/Taurus-Suite/releases/latest), sets up Python/FFmpeg if missing, copies the 7 built-in HRIR rooms + `TaurusGlass` theme + `taurus-suite.js`, and applies Spicetify:
+Unlocks **Auto-Lossless FLAC/WAV**, **1080p Apple Music Animated Artworks**, **STFT Karaoke / Acapella**, **60 FPS Visualizer**, **Animated GDI+ Mini-HUD**, **9-Preset Reverb**, **AutoMix DJ**, **Discord RPC**, **OBS**, and **Web Jam LAN** inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, no Visual Studio needed).
+
+Run this single line in **Windows PowerShell**:
 
 ```powershell
 irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex
 ```
 
-### Option B: Spicetify Marketplace (Windows / macOS / Linux — Standalone Mode)
+[![Download Pre-Built Windows Suite](https://img.shields.io/badge/Direct_Download-taurus--suite--win64.zip-1ed760?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/releases/latest/download/taurus-suite-win64.zip)
+
+## Installation
+
+### Option A: Spicetify Marketplace (Windows / macOS / Linux — Standalone Mode)
 1. Open **Spicetify Marketplace** -> **Extensions** and search for **Taurus Suite**, then click **Install**.
 2. Or install manually:
    - Copy [`dist/taurus-suite.js`](dist/taurus-suite.js) into your Spicetify `Extensions` folder.
@@ -28,7 +33,7 @@ irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install
 
 > **Windows users who installed from Marketplace:** Open the Taurus Suite panel inside Spotify and click **Copy 1-Line Windows Installer** at the top banner to unlock the native WASAPI DSP, Auto-Lossless FLAC, 1080p Apple Music Animated Artworks, and Animated Mini-HUD.
 
-### Option C: Build From Source (Windows x64 MSVC)
+### Option B: Build From Source (Windows x64 MSVC)
 ```powershell
 git clone https://github.com/ChampagneLuk/Taurus-Suite.git
 cd Taurus-Suite
