@@ -21,8 +21,7 @@ struct SystemTelemetry {
     std::string recordFile;
     double recordSec = 0.0;
     bool duckingActive = false;
-    bool discordConnected = false;
-    bool gamingFullscreenActive = false; // G4: fullscreen game/app foreground detected
+    bool gamingFullscreenActive = false; // fullscreen game/app foreground detected
     bool safeModeActive = false;         // O4: Safe Boot active
     double cacheSizeMb = 0.0;
     double lastTrimFreedMb = 0.0;

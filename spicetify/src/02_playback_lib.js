@@ -1031,7 +1031,7 @@
       if (!state.connected || !window.Spicetify?.Player) return;
       const c = state.config;
       const needPush = c.webJamEnabled || c.lanStreamEnabled || c.miniHudEnabled || c.osdToastEnabled ||
-        c.discordRpcEnabled || c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder;
+        c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder;
       if (!needPush) return;
       try {
         const tr = getCurrentTrack();
@@ -1039,17 +1039,18 @@
         const ll = state.lossless;
         const qBadge = ll.active ? `LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k` : "";
         const dspBadge = activeFeatureNames().filter((x) => x !== "Lossless").slice(0, 3).join(" · ");
-        const rpcCover = (state.motion.hdCover && state.motion.hdCover.startsWith("https://") && state.motion.hdCover.length <= 240)
+        const safeCover = (state.motion.hdCover && state.motion.hdCover.startsWith("https://") && state.motion.hdCover.length <= 240)
           ? state.motion.hdCover
           : tr.cover;
         const payload = {
           title: tr.title || "Spotify", artist: tr.artist, album: tr.album,
           trackUrl: tr.trackUrl || "",
-          cover: rpcCover || "",
+          cover: safeCover || "",
           motionStripUrl: local.animatedArtwork ? (state.motion.hudStripUrl || "") : "",
           isPlaying: tr.isPlaying, positionMs: tr.positionMs, durationMs: tr.durationMs,
           volume: typeof Spicetify.Player.getVolume === "function" ? Spicetify.Player.getVolume() : 1,
           lyric: lyricsEngine.currentLine() || "",
+          nextLyric: lyricsEngine.nextLine?.() || "",
           qualityBadge: qBadge, dspBadge,
         };
         await fetch(`${API}/api/track`, {
@@ -1094,9 +1095,9 @@
     function sync() {
       const c = state.config;
       const needState = state.connected && (c.webJamEnabled || c.lanStreamEnabled || c.miniHudEnabled ||
-        c.osdToastEnabled || c.discordRpcEnabled || c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder);
+        c.osdToastEnabled || c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder);
       const needCmd = state.connected && (c.webJamEnabled || c.miniHudEnabled || c.hotkeysEnabled);
-      if (needState && !stateTimer) { pushTrackState(); stateTimer = setInterval(pushTrackState, 900); }
+      if (needState && !stateTimer) { pushTrackState(); stateTimer = setInterval(pushTrackState, 500); }
       else if (!needState && stateTimer) { clearInterval(stateTimer); stateTimer = null; }
       if (needCmd && !cmdTimer) { cmdTimer = setInterval(pollCommands, 350); }
       else if (!needCmd && cmdTimer) { clearInterval(cmdTimer); cmdTimer = null; }

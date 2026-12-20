@@ -826,6 +826,7 @@
       statusText = lines.length ? `${lines.length} lines loaded` : "No lyrics found on LRCLIB";
       syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
       renderOverlay(); fullscreenView.updateLyric();
+      if (state.config.webJamEnabled) webJamBridge.pushTrackState();
       await processAnnotations(true);
       updateLivePanelIndicators();
     }
@@ -897,6 +898,7 @@
         fullscreenView.updateLyric();
         floatingPipBar.updateLyric();
         updateLivePanelIndicators();
+        if (state.config.webJamEnabled) webJamBridge.pushTrackState();
       } else if (fullscreenView.isOpen() && activeIdx >= 0) {
         fullscreenView.updateWordHighlight(posMs);
       }
@@ -943,6 +945,11 @@
         if (activeIdx < 0 || !lines[activeIdx]) return "";
         const cur = lines[activeIdx];
         return (local.lyricsRomanize && cur.rom) ? cur.rom : cur.text;
+      },
+      nextLine: () => {
+        if (activeIdx < 0 || !lines[activeIdx + 1]) return "";
+        const nxt = lines[activeIdx + 1];
+        return (local.lyricsRomanize && nxt.rom) ? nxt.rom : nxt.text;
       },
       getLines: () => lines,
       getActiveIdx: () => activeIdx,

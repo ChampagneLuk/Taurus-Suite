@@ -245,16 +245,16 @@
       balance: 0, outputGainDb: 0,
       webJamEnabled: false, lanStreamEnabled: false, hotkeysEnabled: true,
       duckEnabled: false, duckAmountDb: -12, miniHudEnabled: false, osdToastEnabled: false,
-      discordRpcEnabled: false, discordShowLyrics: false, discordClientId: "1458014647193047042", ramTrimmerEnabled: true,
+      ramTrimmerEnabled: true,
       gamingModeEnabled: false, wallpaperSyncEnabled: false, windowBackdropMode: 0,
       windowAccentBorder: false, taskbarProgressEnabled: true,
     },
     telemetry: { hookInstalled: false, exclusiveActive: false, activeStreams: 0, sampleRate: 0, channels: 0, bitsPerSample: 0, isFloat: false, framesProcessed: 0, callbackCount: 0, lastProcessUs: 0 },
-    system: { audioDeviceName: "", audioDeviceId: "", recording: false, recordPostDsp: true, recordFile: "", recordSec: 0, duckingActive: false, discordConnected: false, gamingFullscreenActive: false, safeModeActive: false, cacheSizeMb: 0, lastTrimFreedMb: 0, lastSampleFile: "" },
+    system: { audioDeviceName: "", audioDeviceId: "", recording: false, recordPostDsp: true, recordFile: "", recordSec: 0, duckingActive: false, gamingFullscreenActive: false, safeModeActive: false, cacheSizeMb: 0, lastTrimFreedMb: 0, lastSampleFile: "" },
     presets: DEFAULT_PRESETS,
     irFiles: [],
     audioDevices: [],
-    webJam: { running: false, streamClients: 0, urls: [] },
+    webJam: { running: false, streamClients: 0, onlineGuests: 0, urls: [] },
     lossless: { active: false, state: "idle", file: "", fileSampleRate: 0, fileBitDepth: 0, fileChannels: 0, matchScore: 0, gain: 1, replacedSec: 0, filePosSec: 0, abxMode: 0, error: "" },
     losslessFiles: [],
     extraLosslessDirs: [],
@@ -757,6 +757,7 @@
       setT("#ts-m-chord", studioPro.detectLiveChord(m.chroma));
     }
     setT("#ts-am-status", djTools.getAutoMixStatus());
+    setT("#ts-jam-clients", `Room: ${state.webJam.onlineGuests || 0} online · ${state.webJam.streamClients || 0} listening`);
     if (typeof coverEngine?.getMotionStatusText === "function") setT("#ts-motion-status", coverEngine.getMotionStatusText());
     const lyPrev = panelEl.querySelector("#ts-lyrics-preview");
     if (lyPrev && typeof lyricsEngine?.renderPreviewHtml === "function") lyPrev.innerHTML = lyricsEngine.renderPreviewHtml();
@@ -768,7 +769,8 @@
     const prevLlState = state.lossless.state;
     const prevLlActive = state.lossless.active;
     const prevRec = state.system.recording;
-    const prevDiscord = state.system.discordConnected;
+    const prevJamGuests = state.webJam.onlineGuests || 0;
+    const prevJamStream = state.webJam.streamClients || 0;
     const prevGame = state.system.gamingFullscreenActive;
     const prevJobState = state.slsk.job?.state;
     const prevJobProg = Math.round((state.slsk.job?.progress || 0) * 100);
@@ -824,7 +826,7 @@
       prevLlState !== state.lossless.state ||
       prevLlActive !== state.lossless.active ||
       prevRec !== state.system.recording ||
-      prevDiscord !== state.system.discordConnected ||
+      (activeTab === "system" && (prevJamGuests !== (state.webJam.onlineGuests || 0) || prevJamStream !== (state.webJam.streamClients || 0))) ||
       (activeTab === "lossless" && (prevJobState !== state.slsk.job?.state || prevJobProg !== Math.round((state.slsk.job?.progress || 0) * 100)));
 
     if (structuralChange) safeRenderPanel();

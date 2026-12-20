@@ -264,16 +264,16 @@
       balance: 0, outputGainDb: 0,
       webJamEnabled: false, lanStreamEnabled: false, hotkeysEnabled: true,
       duckEnabled: false, duckAmountDb: -12, miniHudEnabled: false, osdToastEnabled: false,
-      discordRpcEnabled: false, discordShowLyrics: false, discordClientId: "1458014647193047042", ramTrimmerEnabled: true,
+      ramTrimmerEnabled: true,
       gamingModeEnabled: false, wallpaperSyncEnabled: false, windowBackdropMode: 0,
       windowAccentBorder: false, taskbarProgressEnabled: true,
     },
     telemetry: { hookInstalled: false, exclusiveActive: false, activeStreams: 0, sampleRate: 0, channels: 0, bitsPerSample: 0, isFloat: false, framesProcessed: 0, callbackCount: 0, lastProcessUs: 0 },
-    system: { audioDeviceName: "", audioDeviceId: "", recording: false, recordPostDsp: true, recordFile: "", recordSec: 0, duckingActive: false, discordConnected: false, gamingFullscreenActive: false, safeModeActive: false, cacheSizeMb: 0, lastTrimFreedMb: 0, lastSampleFile: "" },
+    system: { audioDeviceName: "", audioDeviceId: "", recording: false, recordPostDsp: true, recordFile: "", recordSec: 0, duckingActive: false, gamingFullscreenActive: false, safeModeActive: false, cacheSizeMb: 0, lastTrimFreedMb: 0, lastSampleFile: "" },
     presets: DEFAULT_PRESETS,
     irFiles: [],
     audioDevices: [],
-    webJam: { running: false, streamClients: 0, urls: [] },
+    webJam: { running: false, streamClients: 0, onlineGuests: 0, urls: [] },
     lossless: { active: false, state: "idle", file: "", fileSampleRate: 0, fileBitDepth: 0, fileChannels: 0, matchScore: 0, gain: 1, replacedSec: 0, filePosSec: 0, abxMode: 0, error: "" },
     losslessFiles: [],
     extraLosslessDirs: [],
@@ -776,6 +776,7 @@
       setT("#ts-m-chord", studioPro.detectLiveChord(m.chroma));
     }
     setT("#ts-am-status", djTools.getAutoMixStatus());
+    setT("#ts-jam-clients", `Room: ${state.webJam.onlineGuests || 0} online · ${state.webJam.streamClients || 0} listening`);
     if (typeof coverEngine?.getMotionStatusText === "function") setT("#ts-motion-status", coverEngine.getMotionStatusText());
     const lyPrev = panelEl.querySelector("#ts-lyrics-preview");
     if (lyPrev && typeof lyricsEngine?.renderPreviewHtml === "function") lyPrev.innerHTML = lyricsEngine.renderPreviewHtml();
@@ -787,7 +788,8 @@
     const prevLlState = state.lossless.state;
     const prevLlActive = state.lossless.active;
     const prevRec = state.system.recording;
-    const prevDiscord = state.system.discordConnected;
+    const prevJamGuests = state.webJam.onlineGuests || 0;
+    const prevJamStream = state.webJam.streamClients || 0;
     const prevGame = state.system.gamingFullscreenActive;
     const prevJobState = state.slsk.job?.state;
     const prevJobProg = Math.round((state.slsk.job?.progress || 0) * 100);
@@ -843,7 +845,7 @@
       prevLlState !== state.lossless.state ||
       prevLlActive !== state.lossless.active ||
       prevRec !== state.system.recording ||
-      prevDiscord !== state.system.discordConnected ||
+      (activeTab === "system" && (prevJamGuests !== (state.webJam.onlineGuests || 0) || prevJamStream !== (state.webJam.streamClients || 0))) ||
       (activeTab === "lossless" && (prevJobState !== state.slsk.job?.state || prevJobProg !== Math.round((state.slsk.job?.progress || 0) * 100)));
 
     if (structuralChange) safeRenderPanel();
@@ -1927,7 +1929,7 @@
       if (!state.connected || !window.Spicetify?.Player) return;
       const c = state.config;
       const needPush = c.webJamEnabled || c.lanStreamEnabled || c.miniHudEnabled || c.osdToastEnabled ||
-        c.discordRpcEnabled || c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder;
+        c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder;
       if (!needPush) return;
       try {
         const tr = getCurrentTrack();
@@ -1935,17 +1937,18 @@
         const ll = state.lossless;
         const qBadge = ll.active ? `LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k` : "";
         const dspBadge = activeFeatureNames().filter((x) => x !== "Lossless").slice(0, 3).join(" · ");
-        const rpcCover = (state.motion.hdCover && state.motion.hdCover.startsWith("https://") && state.motion.hdCover.length <= 240)
+        const safeCover = (state.motion.hdCover && state.motion.hdCover.startsWith("https://") && state.motion.hdCover.length <= 240)
           ? state.motion.hdCover
           : tr.cover;
         const payload = {
           title: tr.title || "Spotify", artist: tr.artist, album: tr.album,
           trackUrl: tr.trackUrl || "",
-          cover: rpcCover || "",
+          cover: safeCover || "",
           motionStripUrl: local.animatedArtwork ? (state.motion.hudStripUrl || "") : "",
           isPlaying: tr.isPlaying, positionMs: tr.positionMs, durationMs: tr.durationMs,
           volume: typeof Spicetify.Player.getVolume === "function" ? Spicetify.Player.getVolume() : 1,
           lyric: lyricsEngine.currentLine() || "",
+          nextLyric: lyricsEngine.nextLine?.() || "",
           qualityBadge: qBadge, dspBadge,
         };
         await fetch(`${API}/api/track`, {
@@ -1990,9 +1993,9 @@
     function sync() {
       const c = state.config;
       const needState = state.connected && (c.webJamEnabled || c.lanStreamEnabled || c.miniHudEnabled ||
-        c.osdToastEnabled || c.discordRpcEnabled || c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder);
+        c.osdToastEnabled || c.wallpaperSyncEnabled || c.taskbarProgressEnabled || c.windowAccentBorder);
       const needCmd = state.connected && (c.webJamEnabled || c.miniHudEnabled || c.hotkeysEnabled);
-      if (needState && !stateTimer) { pushTrackState(); stateTimer = setInterval(pushTrackState, 900); }
+      if (needState && !stateTimer) { pushTrackState(); stateTimer = setInterval(pushTrackState, 500); }
       else if (!needState && stateTimer) { clearInterval(stateTimer); stateTimer = null; }
       if (needCmd && !cmdTimer) { cmdTimer = setInterval(pollCommands, 350); }
       else if (!needCmd && cmdTimer) { clearInterval(cmdTimer); cmdTimer = null; }
@@ -2830,6 +2833,7 @@
       statusText = lines.length ? `${lines.length} lines loaded` : "No lyrics found on LRCLIB";
       syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
       renderOverlay(); fullscreenView.updateLyric();
+      if (state.config.webJamEnabled) webJamBridge.pushTrackState();
       await processAnnotations(true);
       updateLivePanelIndicators();
     }
@@ -2901,6 +2905,7 @@
         fullscreenView.updateLyric();
         floatingPipBar.updateLyric();
         updateLivePanelIndicators();
+        if (state.config.webJamEnabled) webJamBridge.pushTrackState();
       } else if (fullscreenView.isOpen() && activeIdx >= 0) {
         fullscreenView.updateWordHighlight(posMs);
       }
@@ -2947,6 +2952,11 @@
         if (activeIdx < 0 || !lines[activeIdx]) return "";
         const cur = lines[activeIdx];
         return (local.lyricsRomanize && cur.rom) ? cur.rom : cur.text;
+      },
+      nextLine: () => {
+        if (activeIdx < 0 || !lines[activeIdx + 1]) return "";
+        const nxt = lines[activeIdx + 1];
+        return (local.lyricsRomanize && nxt.rom) ? nxt.rom : nxt.text;
       },
       getLines: () => lines,
       getActiveIdx: () => activeIdx,
@@ -6479,54 +6489,9 @@
       bdSel.onchange = () => pushConfig({ windowBackdropMode: Number(bdSel.value) });
       cSys.appendChild(bdSel); body.appendChild(cSys);
 
-      // Discord Rich Presence Pro + Multi-Platform Scrobbler
+      // Multi-Platform Scrobbler
       const cSoc = document.createElement("div"); cSoc.className = "ts-card";
       const sc = state.slsk.scrobble || {};
-      cSoc.append(
-        makeOptRow(
-          "Discord Rich Presence Pro",
-          sys.discordConnected ? "Connected to Discord (Album Cover + Listen Button + Badge)" : (c.discordRpcEnabled ? "Connecting to local Discord Desktop IPC..." : "Shows Listening status with album art & Lossless/DSP badge"),
-          c.discordRpcEnabled,
-          (v) => { pushConfig({ discordRpcEnabled: v }); if (v) setTimeout(() => webJamBridge.pushTrackState(), 180); }
-        ),
-        makeOptRow(
-          "Discord Pro: Show Live Synced Lyric Line",
-          "Replaces artist line in Discord with the current synced lyric",
-          c.discordShowLyrics,
-          (v) => {
-            pushConfig({ discordShowLyrics: v });
-            if (v) { lyricsEngine.loadForTrack(getCurrentTrack(), true); setTimeout(() => webJamBridge.pushTrackState(), 300); }
-          }
-        )
-      );
-      const rpcRow = document.createElement("div"); rpcRow.className = "ts-wrap";
-      const rpcPresets = [
-        ["Spotify", "1458014647193047042"],
-        ["Apple Music", "842112189618978897"],
-        ["Qobuz", "921861694190407730"],
-      ];
-      for (const [nm, cid] of rpcPresets) {
-        const b = document.createElement("button");
-        b.className = "ts-btn" + ((c.discordClientId || "1458014647193047042") === cid ? " ts-btn-pri" : "");
-        b.textContent = `RPC: ${nm}`;
-        b.onclick = () => { pushConfig({ discordClientId: cid, discordRpcEnabled: true }); setTimeout(() => webJamBridge.pushTrackState(), 180); };
-        rpcRow.appendChild(b);
-      }
-      const bRpcCid = document.createElement("button"); bRpcCid.className = "ts-btn"; bRpcCid.textContent = "Custom App ID";
-      bRpcCid.onclick = () => studioPro.openInputModal({
-        title: "Custom Discord Application Client ID",
-        hint: "Optional: paste a numeric Application ID from discord.com/developers/applications (16-22 digits):",
-        initialValue: c.discordClientId || "1458014647193047042",
-        okLabel: "Save & Reconnect",
-        onConfirm: (val) => {
-          const clean = val.replace(/\D/g, "");
-          if (clean.length < 16 || clean.length > 22) { Spicetify.showNotification?.("Discord Application ID must be 16–22 digits", true); return; }
-          pushConfig({ discordClientId: clean, discordRpcEnabled: true });
-          setTimeout(() => webJamBridge.pushTrackState(), 200);
-        },
-      });
-      rpcRow.appendChild(bRpcCid);
-      cSoc.appendChild(rpcRow);
       cSoc.appendChild(
         makeOptRow("Multi-Platform Scrobbling", `Last.fm: ${sc.lastfmConfigured ? "ON" : "Off"} · ListenBrainz: ${sc.lbConfigured ? "ON" : "Off"} · Queued: ${sc.queuedCount || 0}`, Boolean(sc.enabled), async (v) => {
           await fetch(`${SLSK_API}/scrobble/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: v }) }).catch(() => {});
@@ -6550,23 +6515,49 @@
       });
       cSoc.appendChild(bScrCfg); body.appendChild(cSoc);
 
-      // Listen Together (LAN + Cloudflare Quick Tunnel + Live Chat) + OBS
+      // Listen Together (LAN + Cloudflare Quick Tunnel + Live PCM Stream + Chat) + OBS
       const cNet = document.createElement("div"); cNet.className = "ts-card";
       const tun = state.slsk.tunnel || {};
+      const jamRow = makeOptRow("Web Jam Listen Together + Live Room Chat", "", c.webJamEnabled, (v) => {
+        pushConfig({ webJamEnabled: v });
+        if (v) { lyricsEngine.loadForTrack(getCurrentTrack(), true); setTimeout(() => webJamBridge.pushTrackState(), 250); }
+      });
+      const jamSub = document.createElement("div"); jamSub.className = "ts-hint"; jamSub.id = "ts-jam-clients";
+      jamSub.style.color = "#86efac";
+      jamSub.textContent = `Room: ${state.webJam.onlineGuests || 0} online · ${state.webJam.streamClients || 0} listening`;
       cNet.append(
-        makeOptRow("Web Jam Listen Together + Live Room Chat", `Streaming clients: ${state.webJam.streamClients || 0}`, c.webJamEnabled, (v) => pushConfig({ webJamEnabled: v })),
-        makeOptRow("Party Audio Stream (/stream.wav)", "", c.lanStreamEnabled, (v) => pushConfig({ lanStreamEnabled: v }))
+        jamRow, jamSub,
+        makeOptRow("Live Party Audio Stream (LAN / Tunnel PCM)", "Streams real-time stereo audio to guests via WebAudio", c.lanStreamEnabled, (v) => pushConfig({ lanStreamEnabled: v }))
       );
       const tRow = document.createElement("div"); tRow.className = "ts-wrap";
       const bTun = document.createElement("button"); bTun.className = "ts-btn ts-btn-pri";
       bTun.textContent = tun.running ? "Stop Cloudflare Tunnel" : "Share Outside LAN (Cloudflare Tunnel)";
       bTun.onclick = async () => {
-        if (!c.webJamEnabled) pushConfig({ webJamEnabled: true, lanStreamEnabled: true });
-        const ep = tun.running ? "/jam/tunnel/stop" : "/jam/tunnel/start";
-        Spicetify.showNotification?.(tun.running ? "Stopping tunnel..." : "Opening Cloudflare Quick Tunnel...");
-        const r = await (await fetch(`${SLSK_API}${ep}`, { method: "POST" })).json();
-        Spicetify.showNotification?.(r.url ? `Public room live: ${r.url}` : (r.error || "Tunnel updated"), !r.ok);
-        losslessMgr.fetchSlsk().then(renderPanel);
+        bTun.disabled = true;
+        try {
+          if (!tun.running) {
+            // Ensure Web Jam & Party Audio Stream are bound on 49732 BEFORE launching cloudflared!
+            await fetch(`${API}/api/config`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ webJamEnabled: true, lanStreamEnabled: true }),
+            }).catch(() => {});
+            state.config.webJamEnabled = true; state.config.lanStreamEnabled = true;
+            lyricsEngine.loadForTrack(getCurrentTrack(), true);
+            webJamBridge.sync();
+            await new Promise((res) => setTimeout(res, 350));
+          }
+          const ep = tun.running ? "/jam/tunnel/stop" : "/jam/tunnel/start";
+          Spicetify.showNotification?.(tun.running ? "Stopping Cloudflare Tunnel..." : "Starting Cloudflare Tunnel (auto-downloads cloudflared on first use)...");
+          const r = await (await fetch(`${SLSK_API}${ep}`, { method: "POST" })).json();
+          Spicetify.showNotification?.(r.url ? `Public room live: ${r.url}` : (r.error || "Tunnel stopped"), !r.ok);
+          await fetchState(false);
+          await losslessMgr.fetchSlsk();
+          renderPanel();
+        } catch {
+          Spicetify.showNotification?.("Helper daemon offline — restart Spotify to start tunnel", true);
+        } finally {
+          bTun.disabled = false;
+        }
       };
       tRow.appendChild(bTun); cNet.appendChild(tRow);
       if (tun.url) {
@@ -6750,7 +6741,7 @@
       playStats.onSongChange();
       studioPro.applyPerTrackDspIfMatched(tr);
       coverEngine.loadMotionForTrack(tr);
-      if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.discordShowLyrics || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
+      if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.webJamEnabled || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
         lyricsEngine.loadForTrack(tr);
       }
       if (tr?.cover) coverEngine.extractColorAndPushRgb(tr.cover);
@@ -6767,7 +6758,7 @@
         sponsorBlock.onProgress(pos);
         losslessMgr.onProgress(pos);
         djTools.onProgress(pos);
-        if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.discordShowLyrics || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
+        if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.webJamEnabled || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
           lyricsEngine.onProgress(pos);
         }
       });

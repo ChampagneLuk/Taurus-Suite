@@ -187,7 +187,7 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
       renderAllTabs(connected) {
         state.connected = connected;
         state.telemetry = connected ? { sampleRate: 48000, channels: 2, bitsPerSample: 32, callbackCount: 12, lastProcessUs: 90, hookInstalled: true, exclusiveActive: false } : {};
-        state.system = { audioDeviceName: "Test DAC", audioDeviceId: "dev1", safeModeActive: false, discordConnected: false, duckingActive: false, lastTrimFreedMb: 0, cacheSizeMb: 0 };
+        state.system = { audioDeviceName: "Test DAC", audioDeviceId: "dev1", safeModeActive: false, duckingActive: false, lastTrimFreedMb: 0, cacheSizeMb: 0 };
         state.presets = [{ index: 0, name: "Ambient", mix: 12, decay: 0.4 }];
         state.irFiles = ["Studio.wav"];
         state.audioDevices = [{ id: "dev1", name: "Test DAC", isDefault: true }];
@@ -195,7 +195,7 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
         state.losslessFiles = [{ name: "Track.flac", bitDepth: 16, sampleRate: 44100, sizeBytes: 24000000, deletable: true }];
         state.extraLosslessDirs = [];
         state.slsk = { available: connected, configured: false, queue: {}, job: {}, scrobble: {}, tunnel: {} };
-        state.webJam = { running: connected, streamClients: 0, urls: ["http://127.0.0.1:49732"] };
+        state.webJam = { running: connected, streamClients: 0, onlineGuests: 0, urls: ["http://127.0.0.1:49732"] };
         buildPanel();
         for (const t of ["reverb", "spatial", "lossless", "ambient", "dj", "lyrics", "stats", "system"]) {
           activeTab = t;

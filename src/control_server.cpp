@@ -359,9 +359,6 @@ std::string SerializeConfigJson(const TaurusAudioConfig& c) {
        << "  \"duckAmountDb\": " << SafeNum(c.duckAmountDb) << ",\n"
        << "  \"miniHudEnabled\": " << B(c.miniHudEnabled) << ",\n"
        << "  \"osdToastEnabled\": " << B(c.osdToastEnabled) << ",\n"
-       << "  \"discordRpcEnabled\": " << B(c.discordRpcEnabled) << ",\n"
-       << "  \"discordShowLyrics\": " << B(c.discordShowLyrics) << ",\n"
-       << "  \"discordClientId\": \"" << JsonEscape(c.discordClientId) << "\",\n"
        << "  \"ramTrimmerEnabled\": " << B(c.ramTrimmerEnabled) << ",\n"
        << "  \"gamingModeEnabled\": " << B(c.gamingModeEnabled) << ",\n"
        << "  \"wallpaperSyncEnabled\": " << B(c.wallpaperSyncEnabled) << ",\n"
@@ -455,7 +452,6 @@ std::string SerializeStateJson(const TaurusAudioConfig& c) {
        << "\"recordFile\":\"" << JsonEscape(st.recordFile) << "\","
        << "\"recordSec\":" << SafeNum(st.recordSec) << ","
        << "\"duckingActive\":" << (st.duckingActive ? "true" : "false") << ","
-       << "\"discordConnected\":" << (st.discordConnected ? "true" : "false") << ","
        << "\"gamingFullscreenActive\":" << (st.gamingFullscreenActive ? "true" : "false") << ","
        << "\"safeModeActive\":" << (st.safeModeActive ? "true" : "false") << ","
        << "\"cacheSizeMb\":" << SafeNum(st.cacheSizeMb) << ","
@@ -479,7 +475,8 @@ std::string SerializeStateJson(const TaurusAudioConfig& c) {
     os << "],";
     os << "\"lossless\":" << SerializeLosslessStatusJson(false) << ",";
     os << "\"webJam\":{\"running\":" << (IsWebJamRunning() ? "true" : "false")
-       << ",\"streamClients\":" << GetWebJamStreamClients() << ",\"urls\":[";
+       << ",\"streamClients\":" << GetWebJamStreamClients()
+       << ",\"onlineGuests\":" << GetWebJamOnlineGuests() << ",\"urls\":[";
     for (size_t i = 0; i < jamUrls.size(); ++i) { if (i > 0) os << ","; os << "\"" << JsonEscape(jamUrls[i]) << "\""; }
     os << "]}}";
     return os.str();
@@ -738,12 +735,6 @@ void ApplyJsonPatch(const std::string& body, AtomicAudioConfig* cfg, bool persis
     if (GetNum(root, "duckAmountDb", d)) c.duckAmountDb = static_cast<float>(d);
     if (GetBool(root, "miniHudEnabled", b)) c.miniHudEnabled = b;
     if (GetBool(root, "osdToastEnabled", b)) c.osdToastEnabled = b;
-    if (GetBool(root, "discordRpcEnabled", b)) c.discordRpcEnabled = b;
-    if (GetBool(root, "discordShowLyrics", b)) c.discordShowLyrics = b;
-    if (GetStr(root, "discordClientId", s)) {
-        std::memset(c.discordClientId, 0, sizeof(c.discordClientId));
-        std::memcpy(c.discordClientId, s.data(), std::min(s.size(), sizeof(c.discordClientId) - 1));
-    }
     if (GetBool(root, "ramTrimmerEnabled", b)) c.ramTrimmerEnabled = b;
     if (GetBool(root, "gamingModeEnabled", b)) c.gamingModeEnabled = b;
     if (GetBool(root, "wallpaperSyncEnabled", b)) c.wallpaperSyncEnabled = b;

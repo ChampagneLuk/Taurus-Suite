@@ -81,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 - **Harmonic Camelot AutoMix w/ 220 Hz EQ Bass-Swap**, **DJ-Set Harmonic Queue Sorter**, **CDJ Hot-Cues 1–4 (`Alt+1..4`)**, **Smart Sleep Timer w/ PC Sleep**, **Leading/Trailing Silence Trimmer**, and **Smart Radio Filter Rules**.
 - **Musician Toolkit**: WSOLA Musical Transposer (±12 st + 432/444 Hz), Pitch-Preserved Time-Stretch, Real-Time 4096-pt Chromagram Live Chord & Camelot Key Tracker, Sample-Accurate Metronome & Tap Tempo, Progressive Speed-Ramp A-B Loop Trainer, and 4/8/16-Bar 24-bit WAV Loop Micro-Sampler.
 - **Lyrics Pro**: Word-by-Word ELRC Karaoke Sync, Language Learning clickable word lookup + CSV glossary export, LRC Sync Offset + Tap-to-Sync Editor, Track Dossier (MusicBrainz + Wikipedia), and HD 1:1 / 9:16 PNG Lyric Card Generator.
-- **Social, Library & Ops**: Discord Rich Presence Pro (album art, Listen button, Lossless/DSP badge, optional live synced lyrics & App ID presets), Multi-Platform Scrobbling (Last.fm, ListenBrainz, Libre.fm w/ offline queue), Listen Together Outside LAN via Cloudflare Quick Tunnel + Live Room Chat, Smart Playlists, Ghost Track Fixer, Playlist Set Ops (Merge/Intersect/Diff), Fatigue Auto-Skip, Universal Playlist Importer, Clean New Releases Radar, 52-Week Listening Heatmap SVG, Star Ratings & Notes, Modular Bloat Cleaner, Full Account Backup, Live Audio Pipeline Inspector, Safe Boot (`Shift`) & 1-Click Auto-Repair, Gaming Low-RAM Mode, and 1-Click GitHub Auto-Updater.
+- **Social, Library & Ops**: Multi-Platform Scrobbling (Last.fm, ListenBrainz, Libre.fm w/ offline queue), Listen Together Outside LAN via Cloudflare Quick Tunnel (auto-installs `cloudflared`) + Live WebAudio Party Stream & Room Chat, Smart Playlists, Ghost Track Fixer, Playlist Set Ops (Merge/Intersect/Diff), Fatigue Auto-Skip, Universal Playlist Importer, Clean New Releases Radar, 52-Week Listening Heatmap SVG, Star Ratings & Notes, Modular Bloat Cleaner, Full Account Backup, Live Audio Pipeline Inspector, Safe Boot (`Shift`) & 1-Click Auto-Repair, Gaming Low-RAM Mode, and 1-Click GitHub Auto-Updater.
 
 ## Feature Availability
 
@@ -94,4 +94,4 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 | 1080p Apple Music Animated Artwork & Wallpaper + Custom Local Artwork | Spotify Canvas | Full 1080p VP8 WebM + Queue Prefetch |
 | Auto-Lossless FLAC/WAV, Anti-Fake-FLAC FFT, Blind ABX, Multi-Folder NAS, Soulseek | — | Yes |
 | Real-Time Studio DSP (10-Band AutoEQ/REW PEQ, 4-Stem STFT, WSOLA, HRIR, HeadTrack, Reverb) | — | Yes |
-| 60 FPS PCM Visualizer/Vectorscope/LUFS, Device Switcher, Discord Pro, Scrobble, Cloudflare Jam | — | Yes |
+| 60 FPS PCM Visualizer/Vectorscope/LUFS, Device Switcher, Scrobble, Cloudflare Web Jam & Live Party Audio | — | Yes |

@@ -172,9 +172,6 @@ struct TaurusAudioConfig {
     float duckAmountDb = -12.0f; // -24..-3 dB
     bool miniHudEnabled = false;
     bool osdToastEnabled = false;
-    bool discordRpcEnabled = false;
-    bool discordShowLyrics = false;
-    char discordClientId[32] = "1458014647193047042";
     bool ramTrimmerEnabled = true;
     bool gamingModeEnabled = false;
     bool wallpaperSyncEnabled = false;

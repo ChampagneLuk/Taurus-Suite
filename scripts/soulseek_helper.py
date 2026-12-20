@@ -22,6 +22,7 @@ import ipaddress
 import json
 import math
 import os
+import platform
 import random
 import re
 import select
@@ -2889,9 +2890,16 @@ class CloudflareTunnelManager:
         self._proc = None
         self._url = ""
         self._error = ""
+        self._bin_dir = os.path.join(get_config_dir(), "bin")
+        os.makedirs(self._bin_dir, exist_ok=True)
 
-    @staticmethod
-    def _find_cloudflared() -> str:
+    def _local_bin_path(self) -> str:
+        return os.path.join(self._bin_dir, "cloudflared.exe" if os.name == "nt" else "cloudflared")
+
+    def _find_cloudflared(self) -> str:
+        local_exe = self._local_bin_path()
+        if os.path.isfile(local_exe) and os.path.getsize(local_exe) > 1_000_000:
+            return local_exe
         p = shutil.which("cloudflared")
         if p:
             return p
@@ -2906,6 +2914,53 @@ class CloudflareTunnelManager:
                 return c
         return ""
 
+    def _ensure_cloudflared(self):
+        exe = self._find_cloudflared()
+        if exe:
+            return exe, ""
+        dst = self._local_bin_path()
+        try:
+            if os.name == "nt":
+                url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+                req = urllib.request.Request(url, headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"})
+                tmp = dst + ".tmp"
+                with urllib.request.urlopen(req, timeout=45) as resp, open(tmp, "wb") as out:
+                    shutil.copyfileobj(resp, out, length=131072)
+                if os.path.getsize(tmp) < 1_000_000:
+                    os.remove(tmp)
+                    return "", "Downloaded cloudflared binary was incomplete."
+                os.replace(tmp, dst)
+                return dst, ""
+            elif sys.platform == "darwin":
+                import tarfile
+                arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
+                url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{arch}.tgz"
+                tgz = dst + ".tgz"
+                req = urllib.request.Request(url, headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"})
+                with urllib.request.urlopen(req, timeout=45) as resp, open(tgz, "wb") as out:
+                    shutil.copyfileobj(resp, out, length=131072)
+                with tarfile.open(tgz, "r:gz") as tf:
+                    for m in tf.getmembers():
+                        if os.path.basename(m.name) == "cloudflared":
+                            fsrc = tf.extractfile(m)
+                            if fsrc:
+                                tmp = dst + ".tmp"
+                                with open(tmp, "wb") as out:
+                                    shutil.copyfileobj(fsrc, out)
+                                os.chmod(tmp, 0o755)
+                                os.replace(tmp, dst)
+                                break
+                try:
+                    os.remove(tgz)
+                except OSError:
+                    pass
+                if os.path.isfile(dst):
+                    return dst, ""
+                return "", "Failed to extract cloudflared for macOS."
+        except Exception as e:
+            return "", f"Could not auto-download cloudflared: {str(e)[:120]}"
+        return "", "Install cloudflared to share outside LAN."
+
     def status(self) -> dict:
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
@@ -2914,14 +2969,17 @@ class CloudflareTunnelManager:
             return {"running": running, "url": self._url, "error": self._error, "available": bool(self._find_cloudflared())}
 
     def start(self) -> dict:
-        exe = self._find_cloudflared()
+        exe, dl_err = self._ensure_cloudflared()
         if not exe:
-            return {"ok": False, "error": "cloudflared not found (install via: winget install Cloudflare.cloudflared)", **self.status()}
+            with self._lock:
+                self._error = dl_err
+            return {"ok": False, "error": dl_err, **self.status()}
         self.stop()
-        cmd = [exe, "tunnel", "--url", "http://127.0.0.1:49732", "--no-autoupdate"]
+        # Use --protocol http2 so ISP/router UDP/QUIC blocks never break Quick Tunnels or drop live PCM streams.
+        cmd = [exe, "tunnel", "--url", "http://127.0.0.1:49732", "--protocol", "http2", "--no-autoupdate"]
         creationflags = 0x08000000 if os.name == "nt" else 0
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=creationflags)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=creationflags)
             _track_proc(proc)
             with self._lock:
                 self._proc = proc
@@ -2929,10 +2987,16 @@ class CloudflareTunnelManager:
                 self._error = ""
 
             found_ev = threading.Event()
+            last_err_lines = []
 
             def reader():
                 try:
                     for ln in proc.stdout:
+                        s = ln.strip()
+                        if s:
+                            last_err_lines.append(s)
+                            if len(last_err_lines) > 8:
+                                last_err_lines.pop(0)
                         m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", ln)
                         if m:
                             with self._lock:
@@ -2942,11 +3006,16 @@ class CloudflareTunnelManager:
                     pass
 
             threading.Thread(target=reader, daemon=True).start()
-            found_ev.wait(timeout=12.0)
+            found_ev.wait(timeout=22.0)
             st = self.status()
             if st["url"]:
                 return {"ok": True, **st}
-            return {"ok": False, "error": "Timed out waiting for Cloudflare Quick Tunnel URL", **st}
+            tail = " | ".join(last_err_lines[-2:])[:160]
+            err_msg = f"Cloudflare Quick Tunnel failed: {tail}" if tail else "Timed out waiting for Cloudflare Quick Tunnel URL"
+            self.stop()
+            with self._lock:
+                self._error = err_msg
+            return {"ok": False, "error": err_msg, **self.status()}
         except Exception as e:
             return {"ok": False, "error": str(e)[:140], **self.status()}
 

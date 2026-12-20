@@ -1208,54 +1208,9 @@
       bdSel.onchange = () => pushConfig({ windowBackdropMode: Number(bdSel.value) });
       cSys.appendChild(bdSel); body.appendChild(cSys);
 
-      // Discord Rich Presence Pro + Multi-Platform Scrobbler
+      // Multi-Platform Scrobbler
       const cSoc = document.createElement("div"); cSoc.className = "ts-card";
       const sc = state.slsk.scrobble || {};
-      cSoc.append(
-        makeOptRow(
-          "Discord Rich Presence Pro",
-          sys.discordConnected ? "Connected to Discord (Album Cover + Listen Button + Badge)" : (c.discordRpcEnabled ? "Connecting to local Discord Desktop IPC..." : "Shows Listening status with album art & Lossless/DSP badge"),
-          c.discordRpcEnabled,
-          (v) => { pushConfig({ discordRpcEnabled: v }); if (v) setTimeout(() => webJamBridge.pushTrackState(), 180); }
-        ),
-        makeOptRow(
-          "Discord Pro: Show Live Synced Lyric Line",
-          "Replaces artist line in Discord with the current synced lyric",
-          c.discordShowLyrics,
-          (v) => {
-            pushConfig({ discordShowLyrics: v });
-            if (v) { lyricsEngine.loadForTrack(getCurrentTrack(), true); setTimeout(() => webJamBridge.pushTrackState(), 300); }
-          }
-        )
-      );
-      const rpcRow = document.createElement("div"); rpcRow.className = "ts-wrap";
-      const rpcPresets = [
-        ["Spotify", "1458014647193047042"],
-        ["Apple Music", "842112189618978897"],
-        ["Qobuz", "921861694190407730"],
-      ];
-      for (const [nm, cid] of rpcPresets) {
-        const b = document.createElement("button");
-        b.className = "ts-btn" + ((c.discordClientId || "1458014647193047042") === cid ? " ts-btn-pri" : "");
-        b.textContent = `RPC: ${nm}`;
-        b.onclick = () => { pushConfig({ discordClientId: cid, discordRpcEnabled: true }); setTimeout(() => webJamBridge.pushTrackState(), 180); };
-        rpcRow.appendChild(b);
-      }
-      const bRpcCid = document.createElement("button"); bRpcCid.className = "ts-btn"; bRpcCid.textContent = "Custom App ID";
-      bRpcCid.onclick = () => studioPro.openInputModal({
-        title: "Custom Discord Application Client ID",
-        hint: "Optional: paste a numeric Application ID from discord.com/developers/applications (16-22 digits):",
-        initialValue: c.discordClientId || "1458014647193047042",
-        okLabel: "Save & Reconnect",
-        onConfirm: (val) => {
-          const clean = val.replace(/\D/g, "");
-          if (clean.length < 16 || clean.length > 22) { Spicetify.showNotification?.("Discord Application ID must be 16–22 digits", true); return; }
-          pushConfig({ discordClientId: clean, discordRpcEnabled: true });
-          setTimeout(() => webJamBridge.pushTrackState(), 200);
-        },
-      });
-      rpcRow.appendChild(bRpcCid);
-      cSoc.appendChild(rpcRow);
       cSoc.appendChild(
         makeOptRow("Multi-Platform Scrobbling", `Last.fm: ${sc.lastfmConfigured ? "ON" : "Off"} · ListenBrainz: ${sc.lbConfigured ? "ON" : "Off"} · Queued: ${sc.queuedCount || 0}`, Boolean(sc.enabled), async (v) => {
           await fetch(`${SLSK_API}/scrobble/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: v }) }).catch(() => {});
@@ -1279,23 +1234,49 @@
       });
       cSoc.appendChild(bScrCfg); body.appendChild(cSoc);
 
-      // Listen Together (LAN + Cloudflare Quick Tunnel + Live Chat) + OBS
+      // Listen Together (LAN + Cloudflare Quick Tunnel + Live PCM Stream + Chat) + OBS
       const cNet = document.createElement("div"); cNet.className = "ts-card";
       const tun = state.slsk.tunnel || {};
+      const jamRow = makeOptRow("Web Jam Listen Together + Live Room Chat", "", c.webJamEnabled, (v) => {
+        pushConfig({ webJamEnabled: v });
+        if (v) { lyricsEngine.loadForTrack(getCurrentTrack(), true); setTimeout(() => webJamBridge.pushTrackState(), 250); }
+      });
+      const jamSub = document.createElement("div"); jamSub.className = "ts-hint"; jamSub.id = "ts-jam-clients";
+      jamSub.style.color = "#86efac";
+      jamSub.textContent = `Room: ${state.webJam.onlineGuests || 0} online · ${state.webJam.streamClients || 0} listening`;
       cNet.append(
-        makeOptRow("Web Jam Listen Together + Live Room Chat", `Streaming clients: ${state.webJam.streamClients || 0}`, c.webJamEnabled, (v) => pushConfig({ webJamEnabled: v })),
-        makeOptRow("Party Audio Stream (/stream.wav)", "", c.lanStreamEnabled, (v) => pushConfig({ lanStreamEnabled: v }))
+        jamRow, jamSub,
+        makeOptRow("Live Party Audio Stream (LAN / Tunnel PCM)", "Streams real-time stereo audio to guests via WebAudio", c.lanStreamEnabled, (v) => pushConfig({ lanStreamEnabled: v }))
       );
       const tRow = document.createElement("div"); tRow.className = "ts-wrap";
       const bTun = document.createElement("button"); bTun.className = "ts-btn ts-btn-pri";
       bTun.textContent = tun.running ? "Stop Cloudflare Tunnel" : "Share Outside LAN (Cloudflare Tunnel)";
       bTun.onclick = async () => {
-        if (!c.webJamEnabled) pushConfig({ webJamEnabled: true, lanStreamEnabled: true });
-        const ep = tun.running ? "/jam/tunnel/stop" : "/jam/tunnel/start";
-        Spicetify.showNotification?.(tun.running ? "Stopping tunnel..." : "Opening Cloudflare Quick Tunnel...");
-        const r = await (await fetch(`${SLSK_API}${ep}`, { method: "POST" })).json();
-        Spicetify.showNotification?.(r.url ? `Public room live: ${r.url}` : (r.error || "Tunnel updated"), !r.ok);
-        losslessMgr.fetchSlsk().then(renderPanel);
+        bTun.disabled = true;
+        try {
+          if (!tun.running) {
+            // Ensure Web Jam & Party Audio Stream are bound on 49732 BEFORE launching cloudflared!
+            await fetch(`${API}/api/config`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ webJamEnabled: true, lanStreamEnabled: true }),
+            }).catch(() => {});
+            state.config.webJamEnabled = true; state.config.lanStreamEnabled = true;
+            lyricsEngine.loadForTrack(getCurrentTrack(), true);
+            webJamBridge.sync();
+            await new Promise((res) => setTimeout(res, 350));
+          }
+          const ep = tun.running ? "/jam/tunnel/stop" : "/jam/tunnel/start";
+          Spicetify.showNotification?.(tun.running ? "Stopping Cloudflare Tunnel..." : "Starting Cloudflare Tunnel (auto-downloads cloudflared on first use)...");
+          const r = await (await fetch(`${SLSK_API}${ep}`, { method: "POST" })).json();
+          Spicetify.showNotification?.(r.url ? `Public room live: ${r.url}` : (r.error || "Tunnel stopped"), !r.ok);
+          await fetchState(false);
+          await losslessMgr.fetchSlsk();
+          renderPanel();
+        } catch {
+          Spicetify.showNotification?.("Helper daemon offline — restart Spotify to start tunnel", true);
+        } finally {
+          bTun.disabled = false;
+        }
       };
       tRow.appendChild(bTun); cNet.appendChild(tRow);
       if (tun.url) {
@@ -1479,7 +1460,7 @@
       playStats.onSongChange();
       studioPro.applyPerTrackDspIfMatched(tr);
       coverEngine.loadMotionForTrack(tr);
-      if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.discordShowLyrics || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
+      if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.webJamEnabled || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
         lyricsEngine.loadForTrack(tr);
       }
       if (tr?.cover) coverEngine.extractColorAndPushRgb(tr.cover);
@@ -1496,7 +1477,7 @@
         sponsorBlock.onProgress(pos);
         losslessMgr.onProgress(pos);
         djTools.onProgress(pos);
-        if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.discordShowLyrics || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
+        if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.webJamEnabled || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
           lyricsEngine.onProgress(pos);
         }
       });
