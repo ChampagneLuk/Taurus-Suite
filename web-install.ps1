@@ -1,6 +1,7 @@
 ﻿# Taurus Suite — 1-Line Full Windows Suite Installer (Auto-installs Spicetify + Marketplace if missing)
 # Usage: irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $Repo = "ChampagneLuk/Taurus-Suite"
 $ZipUrl = "https://github.com/$Repo/releases/latest/download/taurus-suite-win64.zip"
@@ -34,7 +35,20 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 
 function Invoke-SpicetifySafe {
     param([string[]]$SpArgs)
-    if ($IsAdmin) { & spicetify @SpArgs --bypass-admin } else { & spicetify @SpArgs }
+    $allArgs = @()
+    if ($IsAdmin) { $allArgs += "--bypass-admin" }
+    $allArgs += $SpArgs
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & spicetify @allArgs
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        throw "spicetify $($SpArgs -join ' ') failed with exit code $code"
+    }
 }
 
 # 1. Check / auto-install Spicetify CLI (non-interactive, works elevated or standard)
@@ -47,7 +61,7 @@ if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/spicetify/cli/releases/latest" -Headers @{ "User-Agent" = "TaurusSuite-Installer" }
     $tag = $rel.tag_name
     $ver = $tag.TrimStart("v")
-    $arch = if ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x32" }
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } elseif ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x32" }
     $spZipUrl = "https://github.com/spicetify/cli/releases/download/$tag/spicetify-$ver-windows-$arch.zip"
     $spZip = Join-Path $env:TEMP "spicetify-$ver.zip"
 
@@ -70,7 +84,7 @@ if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
 $SpicetifyCfg = Join-Path $env:APPDATA "spicetify\config-xpui.ini"
 if (-not (Test-Path $SpicetifyCfg)) {
     Write-Host "==> Initializing Spicetify configuration..."
-    Invoke-SpicetifySafe @("config") | Out-Null
+    Invoke-SpicetifySafe @("path", "userdata") | Out-Null
 }
 
 # 2. Auto-install Spicetify Marketplace if not already present (non-interactive)
@@ -99,10 +113,12 @@ if (-not (Test-Path (Join-Path $MarketDir "index.js"))) {
 }
 
 # 3. Ensure Python 3 and FFmpeg are available (for Apple Music 1080p Animated Artworks + Soulseek FLAC)
+$PathNeedsRefresh = $false
 if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Command pythonw -ErrorAction SilentlyContinue)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "==> Installing Python 3 via winget (for Animated Artwork & Soulseek helper)..."
         winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements --silent
+        $PathNeedsRefresh = $true
     } else {
         Write-Host "[!] Python 3 not found. Install Python 3 to enable Apple Music Animated Artwork & Soulseek FLAC." -ForegroundColor Yellow
     }
@@ -111,9 +127,15 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "==> Installing FFmpeg via winget (for 1080p VP8 WebM Animated Artworks)..."
         winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements --silent
+        $PathNeedsRefresh = $true
     } else {
         Write-Host "[!] FFmpeg not found. Install FFmpeg to enable 1080p Animated Artworks in Spotify Desktop." -ForegroundColor Yellow
     }
+}
+if ($PathNeedsRefresh) {
+    $mPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $uPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $env:PATH = "$SpicetifyLocalDir;$uPath;$mPath"
 }
 
 # 4. Download & install latest pre-built Taurus Suite Windows package
