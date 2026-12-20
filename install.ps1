@@ -3,8 +3,10 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DllSrc = Join-Path $Root "build\version.dll"
 $ExtSrc = Join-Path $Root "spicetify\taurus-suite.js"
+if (-not (Test-Path $ExtSrc)) { $ExtSrc = Join-Path $Root "dist\taurus-suite.js" }
 $ThemeSrc = Join-Path $Root "theme\TaurusGlass"
 $SlskSrc = Join-Path $Root "scripts\soulseek_helper.py"
+$IrSrc = Join-Path $Root "ir"
 
 $SpotifyDir = Join-Path $env:APPDATA "Spotify"
 $DllDst = Join-Path $SpotifyDir "version.dll"
@@ -15,9 +17,10 @@ $SlskDst = Join-Path $TaurusDataDir "soulseek_helper.py"
 
 $BundleScript = Join-Path $Root "scripts\bundle_ext.py"
 if (Test-Path $BundleScript) {
-    Write-Host "==> Bundling Spicetify v3.1 extension..."
+    Write-Host "==> Bundling Spicetify v3.2 extension..."
     python $BundleScript
     if ($LASTEXITCODE -ne 0) { throw "bundle_ext.py failed" }
+    $ExtSrc = Join-Path $Root "spicetify\taurus-suite.js"
 }
 
 if (-not (Test-Path $DllSrc)) {
@@ -39,8 +42,12 @@ Copy-Item -Force $DllSrc $DllDst
 Write-Host "==> Installing Soulseek Lossless helper to $SlskDst"
 New-Item -ItemType Directory -Force -Path $TaurusDataDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TaurusDataDir "lossless") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TaurusDataDir "ir") | Out-Null
 if (Test-Path $SlskSrc) {
     Copy-Item -Force $SlskSrc $SlskDst
+}
+if (Test-Path $IrSrc) {
+    Copy-Item -Force (Join-Path $IrSrc "*.wav") (Join-Path $TaurusDataDir "ir") -ErrorAction SilentlyContinue
 }
 
 Write-Host "==> Installing Taurus PC Suite Spicetify extension..."

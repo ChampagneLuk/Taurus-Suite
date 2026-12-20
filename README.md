@@ -18,14 +18,20 @@ Works immediately with Animated Artwork (Spotify Canvas), Animated Wallpaper Bac
      spicetify apply
      ```
 
-### Option B: Full Windows Suite (+ `version.dll` WASAPI Engine & Apple Music Motion Helper)
-Unlocks **true Auto-Lossless FLAC/WAV replacement**, **Apple Music `editorialVideo` H.264 Animated Artworks**, **Soulseek FLAC Downloader**, **STFT Spectral Karaoke / Acapella**, **60 FPS PCM Visualizer**, **Native GDI+ Glass Mini-HUD with Cover Art**, **AutoMix DJ Filter**, **Native WASAPI Ambient Mixer**, **Discord RPC**, **OBS Widget**, and **Web Jam LAN Audio Stream** strictly inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, zero virtual audio cables):
+### Option B: Full Windows Suite — 1-Line Installer (Pre-Built, Zero Compilation!)
+Unlocks **true Auto-Lossless FLAC/WAV replacement**, **1080p Apple Music Animated Artworks (live VP8 WebM streaming + queue prefetch)**, **Soulseek FLAC Downloader**, **STFT Spectral Karaoke / Acapella**, **60 FPS PCM Visualizer**, **Native GDI+ Glass Mini-HUD with Animated Cover Art**, **AutoMix DJ Filter**, **Native WASAPI Ambient Mixer**, **Discord RPC**, **OBS Widget**, and **Web Jam LAN Audio Stream** strictly inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, zero virtual audio cables):
+
+Run this single line in **Windows PowerShell** (automatically downloads the pre-built `version.dll` from [GitHub Releases](https://github.com/ChampagneLuk/Taurus-Suite/releases/latest), sets up the Python/FFmpeg helper, installs the 7 HRIR rooms + `TaurusGlass` theme, and applies Spicetify):
 
 ```powershell
-# 1. Build native version.dll (MSVC x64) + run DSP & Lossless unit tests
-.\build.bat
+irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex
+```
 
-# 2. Bundle extension & install DLL, Python helper, TaurusGlass theme, and Spicetify config
+### Option C: Build From Source (Windows x64 MSVC)
+```powershell
+git clone https://github.com/ChampagneLuk/Taurus-Suite.git
+cd Taurus-Suite
+.\build.bat
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 

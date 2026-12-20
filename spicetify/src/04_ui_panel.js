@@ -237,9 +237,20 @@
     panelEl.appendChild(tabs);
 
     const body = document.createElement("div"); body.className = "ts-body";
-    if (!state.connected && ["reverb", "spatial", "lossless"].includes(activeTab)) {
+    if (!state.connected && ["reverb", "spatial", "lossless", "system"].includes(activeTab)) {
+      const WIN_INSTALL_CMD = "irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex";
       const bn = document.createElement("div"); bn.className = "ts-banner";
-      bn.textContent = "Native WASAPI engine (version.dll) not detected. Lyrics, Animated Artwork, Themes, Stats, DJ Queue tools, Playlists, and WebAudio Ambient work in Standalone Mode. Run install.ps1 on Windows to unlock real-time WASAPI DSP and Lossless FLAC replacement.";
+      bn.innerHTML = `<div style="margin-bottom:6px"><b>Standalone Spicetify Mode:</b> Native Windows WASAPI engine (<code>version.dll</code>) is not installed yet. Unlock Lossless FLAC, STFT Karaoke, 1080p Apple Music Animated Artworks, 60 FPS Visualizer, and GDI+ Mini-HUD in one PowerShell line (no Visual Studio required):</div>`;
+      const bRow = document.createElement("div"); bRow.className = "ts-wrap";
+      const bCopy = document.createElement("button"); bCopy.className = "ts-btn ts-btn-pri"; bCopy.textContent = "Copy 1-Line Windows Installer";
+      bCopy.addEventListener("click", () => {
+        navigator.clipboard?.writeText?.(WIN_INSTALL_CMD);
+        Spicetify.showNotification?.("Copied PowerShell installer! Paste in Windows PowerShell to unlock Full Suite.");
+      });
+      const bRel = document.createElement("button"); bRel.className = "ts-btn"; bRel.textContent = "GitHub Releases";
+      bRel.addEventListener("click", () => window.open("https://github.com/ChampagneLuk/Taurus-Suite/releases/latest", "_blank"));
+      bRow.append(bCopy, bRel);
+      bn.appendChild(bRow);
       body.appendChild(bn);
     }
 
