@@ -1,27 +1,31 @@
-# Taurus Suite v3.0 — All-in-One Spicetify Extension + Native Windows WASAPI Audio Suite
+# Taurus Suite v3.1 — All-in-One Spicetify Extension + Native Windows WASAPI Audio Engine
 
-Complete 50-tweak suite for Spotify Desktop, designed to run both as a **standalone Spicetify extension** (Windows/macOS/Linux) and paired with the **native in-process Windows x64 WASAPI audio engine (`version.dll`)** for true Lossless FLAC/WAV replacement and zero-latency studio DSP.
+A complete, lightweight, 100% English suite for Spotify Desktop built to work both as a **Spicetify Marketplace extension** (Windows / macOS / Linux) and paired with the optional **native Windows x64 in-process WASAPI audio engine (`version.dll`)** for true Auto-Lossless FLAC/WAV replacement and studio-grade real-time DSP.
+
+![Taurus Suite v3.1 Preview](assets/preview.png)
 
 ## Installation
 
-### Option A: Spicetify Extension Only (Windows / macOS / Linux)
-Works out-of-the-box with LRCLIB Synced Lyrics (+ translation/romanization), Cinematic Fullscreen, HD Covers (iTunes/Apple), Themes (TaurusGlass / AMOLED Black / Apple Dark & Light), Local Wrapped & 10,000-track Play Log, Custom Tags, True Shuffle (Fisher-Yates), Smart Radio, Artist/Word Blocklist Auto-Skip, A-B Loop, Track Timestamps, Stop After Track, Playlist Deduplicator & JSON/CSV/M3U Backup, Clean Links, SponsorBlock, Mouse Wheel Control, WebAudio Ambient Sounds, and Config Backup:
+### Option A: Spicetify Marketplace (Windows / macOS / Linux — Standalone Mode)
+Works immediately with Animated Artwork (Spotify Canvas + HD Ken Burns), Animated Wallpaper Backdrop, Animated Floating PiP Bar, Synced Lyrics (LRCLIB + Japanese/Korean/Cyrillic/Greek Romanization & Translation), Cinematic Fullscreen (`Shift+F`), 5 Visual Themes (`TaurusGlass`, `AMOLED #000`, `Apple Dark`, `Apple Light`, `Spotify Clean`), Local Wrapped & 10,000-track History Search, Custom Mood Tags, True Shuffle (Fisher-Yates), Smart Radio, Artist/Keyword Blocklist Auto-Skip, A-B Loop, Track Bookmarks, Stop After Track, Playlist Deduplicator & JSON/CSV/M3U Export, Clean Links (`?si=`), SponsorBlock, Mouse Wheel Fine Control, WebAudio Ambient Sounds, and Config Backup/Restore:
 
-1. Copy [`dist/taurus-suite.js`](dist/taurus-suite.js) to your Spicetify `Extensions` folder (or add this repository URL as a custom Spicetify Marketplace extension via `manifest.json`).
-2. Run:
-```bash
-spicetify config extensions taurus-suite.js
-spicetify apply
-```
+1. Search **Taurus Suite** in **Spicetify Marketplace** (or add this repository URL as a custom extension).
+2. Or install manually:
+   - Copy [`dist/taurus-suite.js`](dist/taurus-suite.js) into your Spicetify `Extensions` folder.
+   - Run:
+     ```bash
+     spicetify config extensions taurus-suite.js
+     spicetify apply
+     ```
 
-### Option B: Full Windows Suite (Extension + Native WASAPI DSP + Lossless FLAC + Soulseek + HUD/OBS/RPC)
-Unlocks all 50 features exclusively inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, zero virtual audio cables):
+### Option B: Full Windows Suite (+ `version.dll` WASAPI Engine & Apple Music Motion Helper)
+Unlocks **true Auto-Lossless FLAC/WAV replacement**, **Apple Music `editorialVideo` H.264 Animated Artworks**, **Soulseek FLAC Downloader**, **STFT Spectral Karaoke / Acapella**, **60 FPS PCM Visualizer**, **Native GDI+ Glass Mini-HUD with Cover Art**, **AutoMix DJ Filter**, **Native WASAPI Ambient Mixer**, **Discord RPC**, **OBS Widget**, and **Web Jam LAN Audio Stream** strictly inside classic Spotify Desktop (`%APPDATA%\Spotify\Spotify.exe`, zero virtual audio cables):
 
 ```powershell
-# 1. Build native version.dll (MSVC x64) + run DSP & Lossless tests
+# 1. Build native version.dll (MSVC x64) + run DSP & Lossless unit tests
 .\build.bat
 
-# 2. Install DLL, Soulseek helper, TaurusGlass theme, and Spicetify extension
+# 2. Bundle extension & install DLL, Python helper, TaurusGlass theme, and Spicetify config
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
@@ -30,16 +34,17 @@ To uninstall cleanly:
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-## Full 50-Feature Summary
-- **Native WASAPI DSP (`version.dll`, `/O2 /MT /guard:cf`)**:
-  - Lossless FLAC/WAV PCM replacement (`dr_flac`, 16-tap Blackman-sinc resampler, 3s normalized cross-correlation anchor, gain matching, 40 ms crossfade) + Analog Varispeed (`0.5x–2.0x`)
-  - 8-Channel Hadamard FDN Reverb (all 9 Taurus presets) + 7-Room HRIR Convolver (`Spatial Stage`, `Nearfield Monitors`, `Concert Hall`, `Mastering Room`, `Car Cabin`, `Night Club`, `Arena Stadium`)
-  - Karaoke / Vocal Remover & Isolator (Sing), Real-Time Pitch Shift (`432 Hz`, `±12 st`), Analog Vinyl / Tape Lo-Fi, AutoMix DJ Filter
-  - Spatial Audio, Stereo Widener, `libbs2b` Crossfeed, Dynamic Bass Boost, Sub-Bass Synthesizer, Aural Exciter, De-Esser, Subsonic HPF, 15-Band Parametric EQ + AutoEq import, Tube Warmth, 8D Audio, 3-Band Multiband Broadcast Compressor, Late-Night Dynamics, Smart ReplayGain (LUFS), Channel Tools (Mono / Swap / Phase), Smooth Play/Pause Fade, Trim Silence Detector, Experimental WASAPI Exclusive mode
-  - **Native WASAPI Ambient Sounds Mixer** (Rain, Fire, Ocean, Brown Noise, Cafe — mixed in C++ right on WASAPI so it plays reliably even when paused)
-  - Real-Time FFT + Oscilloscope + Dual VU + LUFS + True Peak + Live BPM Detector
-- **Windows Desktop & Network Integrations**:
-  - Integrated Pure-Python Soulseek FLAC Downloader + Playlist Batch Queue + Windows DPAPI credential encryption (`scripts/soulseek_helper.py`)
-  - Global Windows Hotkeys (`Ctrl+Alt+R/K/L/S/M/B/H`), Auto-Device DSP Profiles, Smart Auto-Ducking (`IAudioSessionManager2`), 24-bit WAV Stream Recorder (Pre/Post-DSP), Always-on-Top Mini-HUD & Track Change OSD Toast, Native Discord Rich Presence (`discord-ipc-0`), OBS Transparent Browser Source (`http://127.0.0.1:49731/obs`), Web Jam LAN + Live LAN Audio Stream (`/stream.wav`), RGB / Ambilight Bridge (WLED / OpenRGB / Philips Hue), Smart RAM Trimmer (`EmptyWorkingSet`), Spotify Storage Cache Cleaner.
-- **Spicetify Client Suite**:
-  - 8-tab Liquid Glass UI (`Reverb/FX`, `Spatial/EQ`, `Lossless`, `Ambient`, `DJ/Play`, `Lyrics/UI`, `Stats/Lib`, `System`), DSP Snapshots A/B, LRCLIB Synced Lyrics + Translation & Romanization, Cinematic Fullscreen (`Shift+F`), HD Covers, 4-Mode Visualizer, 5 Themes + Fonts + Zen Mode + Title Cleaner, MusicBrainz Credits, Local Wrapped & 10,000-track History Search, Custom Tags, Playlist Dedup + JSON/CSV/M3U Export, True Shuffle, Smart Radio, Blocklist Auto-Skip, A-B Loop, Bookmarks, Stop After Track, Clean Links, SponsorBlock, Wheel Fine Control, Full Config Backup/Restore.
+## Key Highlights in v3.1
+- **Animated Artworks & Animated Wallpapers**: Fetches official Apple Music `editorialVideo` H.264 loops (with Spotify Canvas and HD Ken Burns fallbacks) across **Spotify app covers**, **blurred animated wallpaper backdrop**, **Cinematic Fullscreen (`Shift+F`)**, and the **Always-on-Top Animated Floating Bar (Document Picture-in-Picture)**.
+- **Upgraded Floating Bars**: Both an **Always-on-Top Animated Floating Bar (PiP)** with live looping video artwork/lyrics and a redesigned **32-bit GDI+ Glass Native Mini-HUD** featuring downloaded HD cover art, ambient glow, LOSSLESS pill badge, and crisp transport controls.
+- **STFT Spectral Karaoke & Vocal Isolation**: 512-point Sqrt-Hann 50%-OLA frequency-domain Center/Side masking engine (>40 dB vocal suppression at `0%`, >26 dB backing music suppression at `200%`) with 1-click `Karaoke 0%`, `Normal 100%`, and `Acapella 200%` presets.
+- **Auto-Lossless FLAC/WAV & Soulseek**: Automatic track-switch detection with post-reset recovery, 3s cross-correlation sample-accurate sync, real drive free-space reporting, and Windows DPAPI-encrypted Soulseek login + batch playlist queue.
+- **60 FPS Live Visualizer**: Decoupled `requestAnimationFrame` renderer with peak-hold caps across 4 modes (`FFT Bars`, `Mirrored`, `Oscilloscope`, `VU Meter`).
+- **AutoMix DJ + Live Test Button**: Dedicated 100 ms lock-free WASAPI transition engine (HPF outro sweep -> track switch -> LPF intro drop-in) with an instant **"Test AutoMix Now"** 5-second live demo button.
+- **Fixed Romanization & Translation**: Batch Kanji/Hiragana/Katakana/Hangul/Cyrillic/Greek romanization and multi-language translation on LRCLIB synced lyrics with an inline live preview.
+- **Full Audio & Desktop Suite**: 9-Preset Hadamard FDN Reverb, 7-Room HRIR Convolver, 15-Band EQ + AutoEq, 432 Hz Pitch Shift & FLAC Varispeed, Spatial Audio, BS2B Crossfeed, Sub-Bass Synth, Aural Exciter, De-Esser, Vinyl Lo-Fi, Multiband & Late-Night Compressors, Smart ReplayGain (LUFS), Native WASAPI 5-Channel Ambient Mixer, Auto-Ducking, Global Hotkeys, 24-bit WAV Recorder, Discord RPC, OBS Browser Source, Web Jam LAN (`/stream.wav`), RGB/Ambilight Bridge, RAM Trimmer, and Cache Cleaner.
+
+## Publishing to Spicetify Marketplace
+This repository follows the [Spicetify Marketplace Publishing Guide](https://github.com/spicetify/marketplace/wiki/Publishing-to-Marketplace):
+- Root `manifest.json` with relative paths to `assets/preview.png`, `dist/taurus-suite.js`, and `README.md`.
+- Public GitHub repository tagged with the topic **`spicetify-extensions`**.

@@ -7,7 +7,7 @@ $ThemeDst = Join-Path $env:APPDATA "spicetify\Themes\TaurusGlass"
 
 Write-Host "==> Closing running Spotify & Soulseek helper instances..."
 Get-Process Spotify -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%soulseek_helper.py%'" -ErrorAction SilentlyContinue |
+Get-CimInstance Win32_Process -Filter "Name LIKE 'python%' AND CommandLine LIKE '%soulseek_helper.py%'" -ErrorAction SilentlyContinue |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 800
 

@@ -18,12 +18,15 @@ import os
 import random
 import re
 import select
+import shutil
 import socket
 import struct
 import sys
 import threading
 import time
 import unicodedata
+import urllib.parse
+import urllib.request
 import zlib
 
 SLSK_HOST = "server.slsknet.org"
@@ -608,7 +611,7 @@ class SoulseekSession:
             self.sock = socket.create_connection((SLSK_HOST, SLSK_PORT), timeout=12.0)
             self.sock.settimeout(None)
         except OSError:
-            return "No se pudo conectar con server.slsknet.org:2242."
+            return "Could not reach server.slsknet.org:2242."
 
         md5_hex = hashlib.md5((username + password).encode("utf-8")).hexdigest()
         payload = (
@@ -619,22 +622,22 @@ class SoulseekSession:
             + sl_put_u32(1)
         )
         if not self._send_server(sl_msg(1, payload)):
-            return "No se pudo enviar el login a Soulseek."
+            return "Could not send Soulseek login."
 
         deadline = time.monotonic() + 20.0
         answer = sl_read_frame(self.sock, lambda: self.stopped() or time.monotonic() > deadline)
         if not answer:
-            return "Soulseek no respondió al login."
+            return "Soulseek server did not answer login."
         r = SLReader(answer)
         if r.u32() != 1:
-            return "Respuesta inesperada del servidor Soulseek."
+            return "Unexpected Soulseek login response."
         if r.u8() == 0:
             reason = r.text()
             if reason == "INVALIDPASS":
-                return "Contraseña de Soulseek incorrecta."
+                return "Invalid Soulseek password."
             if reason == "INVALIDUSERNAME":
-                return "Nombre de usuario de Soulseek inválido."
-            return f"Soulseek rechazó el login ({reason})."
+                return "Invalid Soulseek username."
+            return f"Soulseek rejected login ({reason})."
 
         self._send_server(sl_msg(28, sl_put_u32(2)))  # SetStatus online
         self._send_server(sl_msg(35, sl_put_u32(0) + sl_put_u32(0)))  # SharedFoldersFiles
@@ -758,13 +761,13 @@ class SoulseekSession:
                 r.text()
                 place = r.u32()
                 if not r.bad and self.progress_cb:
-                    self.progress_cb("queued", 0.0, f"En cola con {user} (#{place})", 0, 0)
+                    self.progress_cb("queued", 0.0, f"Queued at {user} (#{place})", 0, 0)
             elif code == 46:  # UploadFailed
-                self._finish_pending(user, 3, "El peer no pudo enviar el archivo.")
+                self._finish_pending(user, 3, "Peer failed to upload the file.")
             elif code == 50:  # UploadDenied
                 r.text()
                 reason = r.text()
-                self._finish_pending(user, 3, f"Rechazado por peer: {reason}" if reason else "Rechazado por peer.")
+                self._finish_pending(user, 3, f"Peer denied upload: {reason}" if reason else "Peer denied upload.")
 
     def _handle_transfer_request(self, sock, user, direction, token, filename, size):
         with self._lock:
@@ -902,12 +905,12 @@ class SoulseekSession:
         try:
             sock.sendall(sl_put_u64(0))
         except OSError:
-            self._finish_pending(user, 3, "Se cortó la conexión de transferencia.")
+            self._finish_pending(user, 3, "Transfer connection dropped.")
             return
 
         expected = p.size
         if expected == 0 or expected > MAX_FILE_BYTES:
-            self._finish_pending(user, 3, "Tamaño de archivo inválido.")
+            self._finish_pending(user, 3, "Invalid file size.")
             return
 
         part_path = p.dest + ".part"
@@ -919,18 +922,18 @@ class SoulseekSession:
             with open(part_path, "wb") as fh:
                 while received < expected:
                     if self.stopped():
-                        failure = "Cancelado."
+                        failure = "Cancelled."
                         break
                     r, _, _ = select.select([sock], [], [], 0.5)
                     if not r:
                         if time.monotonic() - last_byte > STALL_SECONDS:
-                            failure = "Transferencia detenida (timeout)."
+                            failure = "Transfer stalled (timeout)."
                             break
                         continue
                     want = min(65536, expected - received)
                     chunk = sock.recv(want)
                     if not chunk:
-                        failure = "El peer cerró la transferencia antes de terminar."
+                        failure = "Peer closed the transfer early."
                         break
                     fh.write(chunk)
                     received += len(chunk)
@@ -941,29 +944,29 @@ class SoulseekSession:
                         self.progress_cb(
                             "downloading",
                             received / float(expected),
-                            f"Descargando de {user} ({received / 1048576:.1f}/{expected / 1048576:.1f} MB)",
+                            f"Downloading from {user} ({received / 1048576:.1f}/{expected / 1048576:.1f} MB)",
                             received,
                             expected,
                         )
         except OSError:
-            failure = "Error escribiendo el archivo en disco."
+            failure = "Disk write error."
 
         if not failure:
             if p.dest.lower().endswith(".flac"):
                 off = find_flac_offset(part_path)
                 if off < 0:
-                    failure = "El archivo descargado no es un FLAC válido."
+                    failure = "Downloaded file is not a valid FLAC."
                 elif off > 0 and not strip_file_head(part_path, off):
-                    failure = "No se pudo limpiar la cabecera ID3 del FLAC."
+                    failure = "Failed to strip ID3 header from FLAC."
             elif p.dest.lower().endswith(".wav"):
                 if not is_valid_wav(part_path):
-                    failure = "El archivo descargado no es un WAV válido."
+                    failure = "Downloaded file is not a valid WAV."
 
         if not failure:
             try:
                 os.replace(part_path, p.dest)
             except OSError:
-                failure = "No se pudo guardar el archivo final."
+                failure = "Could not save final file."
 
         if failure:
             try:
@@ -976,7 +979,7 @@ class SoulseekSession:
 
     def download(self, cand: SLResult, dest_path: str) -> str:
         if self.lost:
-            return "Tu cuenta de Soulseek inició sesión en otro dispositivo/app."
+            return "Your Soulseek account logged in on another device/app."
         p = PendingTransfer(
             cand.username, cand.path, cand.raw_path, dest_path, cand.file_size,
             time.monotonic() + (WAIT_SLOT_FREE if cand.slot_free else WAIT_QUEUED),
@@ -987,7 +990,7 @@ class SoulseekSession:
         failure = ""
         addr = self._address_of(cand.username)
         if not addr or addr[0] == "0.0.0.0" or not addr[1]:
-            failure = f"{cand.username} está desconectado."
+            failure = f"{cand.username} is offline."
         else:
             ip, port = addr
             try:
@@ -998,7 +1001,7 @@ class SoulseekSession:
                     qmsg = sl_msg(43, sl_put_bytes(cand.raw_path))
                     ps.sendall(init + qmsg)
                     if self.progress_cb:
-                        self.progress_cb("queued", 0.0, f"Solicitando a {cand.username}...", 0, cand.file_size)
+                        self.progress_cb("queued", 0.0, f"Requesting from {cand.username}...", 0, cand.file_size)
                     self._peer_loop(ps, cand.username, search_only=False)
                 finally:
                     try:
@@ -1006,7 +1009,7 @@ class SoulseekSession:
                     except OSError:
                         pass
             except OSError:
-                failure = f"No se pudo conectar con {cand.username} (firewall)."
+                failure = f"Could not reach {cand.username} (firewalled)."
 
         with self._lock:
             state = p.state
@@ -1024,21 +1027,373 @@ class SoulseekSession:
         if reason:
             return reason
         if self.stopped():
-            return "Cancelado."
-        return "El peer no abrió la transferencia a tiempo."
+            return "Cancelled."
+        return "Peer did not open the transfer in time."
 
 
-def lossless_disk_mb() -> float:
-    total = 0
+def disk_space_stats() -> dict:
     d = get_lossless_dir()
+    used_bytes = 0
     try:
         for fn in os.listdir(d):
             p = os.path.join(d, fn)
             if os.path.isfile(p):
-                total += os.path.getsize(p)
+                used_bytes += os.path.getsize(p)
     except OSError:
         pass
-    return round(total / 1048576.0, 1)
+    try:
+        du = shutil.disk_usage(d)
+        free_gb = round(du.free / (1024.0 ** 3), 1)
+        total_gb = round(du.total / (1024.0 ** 3), 1)
+    except OSError:
+        free_gb, total_gb = 0.0, 0.0
+    return {
+        "diskUsedMb": round(used_bytes / 1048576.0, 1),
+        "diskFreeGb": free_gb,
+        "diskTotalGb": total_gb,
+    }
+
+
+def lossless_disk_mb() -> float:
+    return disk_space_stats()["diskUsedMb"]
+
+
+# ---- Animated Artwork Resolver (Apple Music editorialVideo + iTunes + Deezer HD fallback) ----
+
+SAFARI_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+)
+
+
+class AppleMotionResolver:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._token = ""
+        self._token_exp = 0.0
+        self._cache = {}
+        self._load_disk_cache()
+
+    def _cache_path(self):
+        return os.path.join(get_config_dir(), "motion_cache.json")
+
+    def _token_path(self):
+        return os.path.join(get_config_dir(), "apple_token.json")
+
+    def _load_disk_cache(self):
+        try:
+            if os.path.isfile(self._token_path()):
+                with open(self._token_path(), "r", encoding="utf-8") as f:
+                    td = json.load(f)
+                self._token = td.get("token") or ""
+                self._token_exp = float(td.get("exp") or 0.0)
+        except Exception:
+            pass
+        try:
+            if os.path.isfile(self._cache_path()):
+                with open(self._cache_path(), "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                now = time.time()
+                for k, v in raw.items():
+                    if isinstance(v, dict) and now - float(v.get("at") or 0) < 7 * 86400:
+                        self._cache[k] = v
+        except Exception:
+            pass
+
+    def _save_cache(self):
+        try:
+            with open(self._cache_path(), "w", encoding="utf-8") as f:
+                json.dump(self._cache, f)
+        except Exception:
+            pass
+
+    def _get_token(self, force_refresh: bool = False) -> str:
+        with self._lock:
+            if not force_refresh and self._token and (self._token_exp - time.time()) > 3600:
+                return self._token
+        try:
+            req = urllib.request.Request("https://music.apple.com/us/browse", headers={"User-Agent": SAFARI_UA})
+            html = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", "ignore")
+            m = re.search(r'/assets/index[^"\'<>\s]+\.js', html)
+            if not m:
+                return ""
+            js_url = urllib.parse.urljoin("https://music.apple.com", m.group(0))
+            js = urllib.request.urlopen(
+                urllib.request.Request(js_url, headers={"User-Agent": SAFARI_UA}), timeout=10
+            ).read().decode("utf-8", "ignore")
+            for t in re.findall(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", js):
+                p = t.split(".")[1]
+                p += "=" * (-len(p) % 4)
+                try:
+                    claims = json.loads(base64.urlsafe_b64decode(p))
+                    if claims.get("iss") == "AMPWebPlay":
+                        exp = float(claims.get("exp") or (time.time() + 86400 * 30))
+                        with self._lock:
+                            self._token = t
+                            self._token_exp = exp
+                        with open(self._token_path(), "w", encoding="utf-8") as f:
+                            json.dump({"token": t, "exp": exp}, f)
+                        return t
+                except Exception:
+                    continue
+        except Exception:
+            return ""
+        return ""
+
+    @staticmethod
+    def _pick_mp4_from_m3u8(m3u8_url: str, max_width: int = 1100) -> str:
+        if not m3u8_url:
+            return ""
+        try:
+            master = urllib.request.urlopen(
+                urllib.request.Request(m3u8_url, headers={"User-Agent": SAFARI_UA}), timeout=7
+            ).read().decode("utf-8", "ignore")
+            lines = [ln.strip() for ln in master.splitlines() if ln.strip()]
+            best_rel, best_area, best_avc = "", 0, False
+            for i in range(len(lines) - 1):
+                if not lines[i].startswith("#EXT-X-STREAM-INF:") or lines[i + 1].startswith("#"):
+                    continue
+                res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", lines[i])
+                if not res_m:
+                    continue
+                w, h = int(res_m.group(1)), int(res_m.group(2))
+                if w > max_width:
+                    continue
+                is_avc = ("avc1" in lines[i].lower())
+                area = w * h
+                # Prefer H.264 (avc1) for universal Chromium <video> playback!
+                if (not best_rel) or (is_avc and not best_avc) or (is_avc == best_avc and area > best_area):
+                    best_rel, best_area, best_avc = lines[i + 1], area, is_avc
+            if not best_rel:
+                return ""
+            sub_url = urllib.parse.urljoin(m3u8_url, best_rel)
+            media = urllib.request.urlopen(
+                urllib.request.Request(sub_url, headers={"User-Agent": SAFARI_UA}), timeout=7
+            ).read().decode("utf-8", "ignore")
+            uris = re.findall(r'URI="([^"]+)"', media) + [
+                ln.strip() for ln in media.splitlines() if ln.strip() and not ln.startswith("#")
+            ]
+            uniq = list(dict.fromkeys(uris))
+            if uniq:
+                return urllib.parse.urljoin(sub_url, uniq[0])
+        except Exception:
+            return ""
+        return ""
+
+    @staticmethod
+    def _plain(s: str) -> str:
+        s = _fold_diacritics(s or "")
+        s = re.sub(r"\([^)]*\)|\[[^\]]*\]|\s+-\s+.*$", " ", s)
+        return " ".join(re.findall(r"[a-z0-9]+", s))
+
+    def resolve(self, artist: str, album: str, title: str) -> dict:
+        key = f"{self._plain(artist)}||{self._plain(album or title)}"
+        with self._lock:
+            hit = self._cache.get(key)
+        if hit:
+            return hit
+
+        res = {"squareMp4": "", "tallMp4": "", "hdCover": "", "source": "", "at": time.time()}
+        tok = self._get_token()
+        if tok and (artist or album or title):
+            lead_artist = (artist or "").split(",")[0].strip()
+            wanted_a = self._plain(lead_artist)
+            wanted_alb = self._plain(album or title)
+            queries = [f"{lead_artist} {re.sub(r'[(\\[][^)\\]]*[)\\]]', '', album or '').strip()}".strip()]
+            if title and self._plain(title) != wanted_alb:
+                queries.append(f"{lead_artist} {title}".strip())
+
+            for q in queries:
+                if not q:
+                    continue
+                try:
+                    qs = urllib.parse.urlencode({"term": q, "types": "albums", "limit": "10", "extend": "editorialVideo"})
+                    u = f"https://amp-api.music.apple.com/v1/catalog/us/search?{qs}"
+                    req = urllib.request.Request(
+                        u, headers={"Authorization": "Bearer " + tok, "Origin": "https://music.apple.com", "User-Agent": SAFARI_UA}
+                    )
+                    data = json.loads(urllib.request.urlopen(req, timeout=7).read().decode("utf-8"))
+                    albs = data.get("results", {}).get("albums", {}).get("data", [])
+                    chosen = None
+                    for entry in albs:
+                        attr = entry.get("attributes") or {}
+                        ea = self._plain(attr.get("artistName") or "")
+                        en = self._plain(attr.get("name") or "")
+                        if wanted_a and ea and (wanted_a not in ea and ea not in wanted_a):
+                            continue
+                        if not res["hdCover"] and attr.get("artwork", {}).get("url"):
+                            res["hdCover"] = attr["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
+                        ev = attr.get("editorialVideo") or {}
+                        if ev:
+                            if en == wanted_alb or not chosen:
+                                chosen = attr
+                            if en == wanted_alb:
+                                break
+                    if chosen:
+                        ev = chosen.get("editorialVideo") or {}
+                        sq_m3u8 = (ev.get("motionSquareVideo1x1") or ev.get("motionDetailSquare") or {}).get("video") or ""
+                        tl_m3u8 = (ev.get("motionTallVideo3x4") or ev.get("motionDetailTall") or {}).get("video") or ""
+                        if sq_m3u8:
+                            res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 1080)
+                        if tl_m3u8:
+                            res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 1080)
+                        if not res["tallMp4"]:
+                            res["tallMp4"] = res["squareMp4"]
+                        if not res["squareMp4"]:
+                            res["squareMp4"] = res["tallMp4"]
+                        if chosen.get("artwork", {}).get("url"):
+                            res["hdCover"] = chosen["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
+                        if res["squareMp4"] or res["tallMp4"]:
+                            res["source"] = "Apple Music"
+                            break
+                except Exception:
+                    continue
+
+        # Fallback HD Cover via Deezer public API if Apple Music missed
+        if not res["hdCover"] and (artist or title):
+            try:
+                qs = urllib.parse.urlencode({"q": f"{artist} {title}".strip(), "limit": "3"})
+                d = json.loads(urllib.request.urlopen(
+                    urllib.request.Request(f"https://api.deezer.com/search?{qs}", headers={"User-Agent": SAFARI_UA}), timeout=5
+                ).read().decode("utf-8"))
+                cov = (d.get("data") or [{}])[0].get("album", {}).get("cover_xl") or ""
+                if cov:
+                    res["hdCover"] = cov
+            except Exception:
+                pass
+
+        with self._lock:
+            self._cache[key] = res
+            if len(self._cache) > 500:
+                oldest = sorted(self._cache.items(), key=lambda kv: kv[1].get("at", 0))[:100]
+                for ok_k, _ in oldest:
+                    self._cache.pop(ok_k, None)
+        self._save_cache()
+        return res
+
+
+MOTION_RESOLVER = AppleMotionResolver()
+
+
+# ---- Reliable Lyrics Romanization & Translation (Offline Hangul/Kana/Cyrillic/Greek + Google Safari UA) ----
+
+_HANGUL_LEAD = ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"]
+_HANGUL_VOWEL = ["a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"]
+_HANGUL_TAIL = ["", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "p", "l", "l", "p", "l", "m", "p", "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t"]
+
+_CYR_MAP = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo", "ж": "zh", "з": "z", "и": "i", "й": "y",
+    "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f",
+    "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+_GRK_MAP = {
+    "α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e", "ζ": "z", "η": "i", "θ": "th", "ι": "i", "κ": "k", "λ": "l",
+    "μ": "m", "ν": "n", "ξ": "x", "ο": "o", "π": "p", "ρ": "r", "σ": "s", "ς": "s", "τ": "t", "υ": "y", "φ": "f",
+    "χ": "ch", "ψ": "ps", "ω": "o", "ά": "a", "έ": "e", "ή": "i", "ί": "i", "ό": "o", "ύ": "y", "ώ": "o",
+}
+_KANA_MAP = {
+    "あ": "a", "い": "i", "う": "u", "え": "e", "お": "o", "か": "ka", "き": "ki", "く": "ku", "け": "ke", "こ": "ko",
+    "さ": "sa", "し": "shi", "す": "su", "せ": "se", "そ": "so", "た": "ta", "ち": "chi", "つ": "tsu", "て": "te", "と": "to",
+    "な": "na", "に": "ni", "ぬ": "nu", "ね": "ne", "の": "no", "は": "ha", "ひ": "hi", "ふ": "fu", "へ": "he", "ほ": "ho",
+    "ま": "ma", "み": "mi", "む": "mu", "め": "me", "も": "mo", "や": "ya", "ゆ": "yu", "よ": "yo",
+    "ら": "ra", "り": "ri", "る": "ru", "れ": "re", "ろ": "ro", "わ": "wa", "を": "o", "ん": "n",
+    "が": "ga", "ぎ": "gi", "ぐ": "gu", "げ": "ge", "ご": "go", "ざ": "za", "じ": "ji", "ず": "zu", "ぜ": "ze", "ぞ": "zo",
+    "だ": "da", "ぢ": "ji", "づ": "zu", "で": "de", "ど": "do", "ば": "ba", "び": "bi", "ぶ": "bu", "べ": "be", "ぼ": "bo",
+    "ぱ": "pa", "ぴ": "pi", "ぷ": "pu", "ぺ": "pe", "ぽ": "po", "っ": "",
+    "ア": "a", "イ": "i", "ウ": "u", "エ": "e", "オ": "o", "カ": "ka", "キ": "ki", "ク": "ku", "ケ": "ke", "コ": "ko",
+    "サ": "sa", "シ": "shi", "ス": "su", "セ": "se", "ソ": "so", "タ": "ta", "チ": "chi", "ツ": "tsu", "テ": "te", "ト": "to",
+    "ナ": "na", "ニ": "ni", "ヌ": "nu", "ネ": "ne", "ノ": "no", "ハ": "ha", "ヒ": "hi", "フ": "fu", "ヘ": "he", "ホ": "ho",
+    "マ": "ma", "ミ": "mi", "ム": "mu", "メ": "me", "モ": "mo", "ヤ": "ya", "ユ": "yu", "ヨ": "yo",
+    "ラ": "ra", "リ": "ri", "ル": "ru", "レ": "re", "ロ": "ro", "ワ": "wa", "ヲ": "o", "ン": "n",
+    "ガ": "ga", "ギ": "gi", "グ": "gu", "ゲ": "ge", "ゴ": "go", "ザ": "za", "ジ": "ji", "ズ": "zu", "ゼ": "ze", "ゾ": "zo",
+    "ダ": "da", "デ": "de", "ド": "do", "バ": "ba", "ビ": "bi", "ブ": "bu", "ベ": "be", "ボ": "bo",
+    "パ": "pa", "ピ": "pi", "プ": "pu", "ペ": "pe", "ポ": "po", "ー": "-",
+}
+
+
+def has_non_latin(text: str) -> bool:
+    for ch in text or "":
+        if ord(ch) > 0x024F and ch.isalpha():
+            return True
+    return False
+
+
+def offline_romanize(text: str) -> str:
+    if not text or not has_non_latin(text):
+        return ""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            s = code - 0xAC00
+            l = s // 588
+            v = (s % 588) // 28
+            t = s % 28
+            out.append(_HANGUL_LEAD[l] + _HANGUL_VOWEL[v] + _HANGUL_TAIL[t])
+        elif ch.lower() in _CYR_MAP:
+            out.append(_CYR_MAP[ch.lower()])
+        elif ch.lower() in _GRK_MAP:
+            out.append(_GRK_MAP[ch.lower()])
+        elif ch in _KANA_MAP:
+            out.append(_KANA_MAP[ch])
+        else:
+            out.append(ch)
+    res = "".join(out)
+    return res if res != text else ""
+
+
+def google_batch_lyrics(lines: list, want_rom: bool, want_tr: bool, target_lang: str = "en"):
+    n = len(lines)
+    rom_out = [""] * n
+    tr_out = [""] * n
+    # Fill fast offline romanization first (for Korean/Cyrillic/Greek/pure-Kana)
+    has_cjk_or_other = False
+    for i, ln in enumerate(lines):
+        if want_rom and has_non_latin(ln):
+            rom_out[i] = offline_romanize(ln)
+            if any((0x4E00 <= ord(c) <= 0x9FFF) or (0x0600 <= ord(c) <= 0x0E7F) for c in ln):
+                has_cjk_or_other = True
+
+    if not want_tr and not has_cjk_or_other:
+        return rom_out, tr_out
+
+    # Process in clean batches of 16 lines with Safari User-Agent and a preserved delimiter ('§')
+    for start in range(0, n, 16):
+        chunk = lines[start:start + 16]
+        joined = "\n§\n".join(ln.replace("\n", " ").replace("§", " ") for ln in chunk)
+        if not joined.strip():
+            continue
+        try:
+            params = [
+                ("client", "gtx"),
+                ("sl", "auto"),
+                ("tl", target_lang or "en"),
+                ("dt", "t"),
+                ("dt", "rm"),
+                ("q", joined),
+            ]
+            u = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(params)
+            raw = urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": SAFARI_UA}), timeout=8).read().decode("utf-8", "ignore")
+            data = json.loads(raw)
+            blocks = data[0] if isinstance(data, list) and data else []
+            tr_full = "".join(b[0] for b in blocks if isinstance(b, list) and len(b) > 0 and isinstance(b[0], str))
+            rm_full = ""
+            for b in blocks:
+                if isinstance(b, list) and len(b) >= 4 and isinstance(b[3], str) and b[3].strip():
+                    rm_full += b[3]
+            if want_tr and tr_full:
+                tr_lines = [p.strip() for p in tr_full.split("§")]
+                for j, val in enumerate(tr_lines[:len(chunk)]):
+                    if val and val.lower() != chunk[j].strip().lower():
+                        tr_out[start + j] = val
+            if want_rom and rm_full:
+                rm_lines = [p.strip() for p in rm_full.split("§")]
+                for j, val in enumerate(rm_lines[:len(chunk)]):
+                    if val and has_non_latin(chunk[j]):
+                        rom_out[start + j] = val
+        except Exception:
+            continue
+    return rom_out, tr_out
 
 
 # ---- #43 RGB / Ambilight Bridge (WLED, OpenRGB, Philips Hue) ----
@@ -1152,7 +1507,7 @@ class DownloadManager:
         self._queue_total = 0
         self._queue_done = 0
         self._queue_failed = 0
-        self._queue_max_gb = 10.0
+        self._queue_max_gb = 0.0  # 0 = use actual free disk space (leaving 1 GB headroom)
         self.job = {
             "state": "idle",  # idle | searching | queued | downloading | done | error | cancelled
             "track": "",
@@ -1166,6 +1521,7 @@ class DownloadManager:
 
     def snapshot(self):
         user, _ = load_credentials()
+        ds = disk_space_stats()
         with self._lock:
             return {
                 "configured": bool(user),
@@ -1178,7 +1534,9 @@ class DownloadManager:
                     "completed": self._queue_done,
                     "failed": self._queue_failed,
                     "maxGb": self._queue_max_gb,
-                    "diskUsedMb": lossless_disk_mb(),
+                    "diskUsedMb": ds["diskUsedMb"],
+                    "diskFreeGb": ds["diskFreeGb"],
+                    "diskTotalGb": ds["diskTotalGb"],
                     "next": [f"{x.get('artist','')} - {x.get('title','')}" for x in self._queue_items[:5]],
                 },
                 "rgb": RGB_BRIDGE.snapshot(),
@@ -1193,7 +1551,7 @@ class DownloadManager:
         with self._lock:
             if self.job["state"] in ("searching", "queued", "downloading"):
                 self.job["state"] = "cancelled"
-                self.job["detail"] = "Cancelado por el usuario"
+                self.job["detail"] = "Cancelled by user"
 
     def pause_queue(self):
         with self._lock:
@@ -1212,13 +1570,13 @@ class DownloadManager:
             self._queue_paused = False
         self.cancel()
 
-    def enqueue_tracks(self, tracks: list, max_gb: float = 10.0):
+    def enqueue_tracks(self, tracks: list, max_gb: float = 0.0):
         user, pw = load_credentials()
         if not user or not pw:
-            return False, "Configura tu cuenta de Soulseek primero."
+            return False, "Configure your Soulseek account first."
         added = 0
         with self._lock:
-            self._queue_max_gb = max(0.5, min(500.0, float(max_gb)))
+            self._queue_max_gb = max(0.0, float(max_gb))
             self._queue_paused = False
             for tr in tracks[:250]:
                 t = str(tr.get("title") or "").strip()
@@ -1236,37 +1594,37 @@ class DownloadManager:
         if need_start and added > 0:
             self._queue_thread = threading.Thread(target=self._run_queue_worker, daemon=True)
             self._queue_thread.start()
-        return True, f"{added} pistas añadidas a la cola Soulseek"
+        return True, f"{added} tracks added to Soulseek queue"
 
     def _download_one_with_session(self, sess: SoulseekSession, title: str, artist: str,
                                    duration_sec: float, hint_sec: float, auto_attach: bool) -> bool:
         track_label = f"{artist} - {title}" if artist else title
         self._set_job(
             state="searching", track=track_label, file="", progress=0.0,
-            detail="Buscando en Soulseek...", error="", bytesDone=0, bytesTotal=0,
+            detail="Searching on Soulseek...", error="", bytesDone=0, bytesTotal=0,
         )
         q1 = build_search_query(artist, title, include_artist=True)
-        self._set_job(state="searching", detail=f"Buscando FLAC: {q1}")
+        self._set_job(state="searching", detail=f"Searching FLAC: {q1}")
         offered = sess.search(q1, SEARCH_SECONDS, 12)
         cands = rank_candidates(offered, title, artist, duration_sec)
         if not cands and artist and not self._cancel.is_set():
             q2 = build_search_query(artist, title, include_artist=False)
             if q2 and q2 != q1:
-                self._set_job(state="searching", detail=f"Ampliando búsqueda: {q2}")
+                self._set_job(state="searching", detail=f"Broadening search: {q2}")
                 offered2 = sess.search(q2, SEARCH_EXTRA_SECONDS, 8)
                 cands = rank_candidates(offered2, title, artist, duration_sec)
 
         if self._cancel.is_set():
-            self._set_job(state="cancelled", detail="Cancelado")
+            self._set_job(state="cancelled", detail="Cancelled")
             return False
         if not cands:
-            self._set_job(state="error", error="No se encontró ningún FLAC coincidente en Soulseek.", detail="")
+            self._set_job(state="error", error="No matching FLAC found on Soulseek.", detail="")
             return False
 
         last_err = ""
         for idx, cand in enumerate(cands):
             if self._cancel.is_set():
-                self._set_job(state="cancelled", detail="Cancelado")
+                self._set_job(state="cancelled", detail="Cancelled")
                 return False
             fname = safe_filename(artist, title, cand.ext)
             dest = os.path.join(get_lossless_dir(), fname)
@@ -1280,7 +1638,7 @@ class DownloadManager:
             if not err:
                 self._set_job(
                     state="done", file=fname, progress=1.0,
-                    detail=f"FLAC listo ({rate_lbl})", error="",
+                    detail=f"FLAC ready ({rate_lbl})", error="",
                     bytesDone=cand.file_size, bytesTotal=cand.file_size,
                 )
                 if auto_attach:
@@ -1291,7 +1649,7 @@ class DownloadManager:
                 break
 
         if not self._cancel.is_set():
-            self._set_job(state="error", error=last_err or "Ningún peer completó la transferencia.", detail="")
+            self._set_job(state="error", error=last_err or "No peer completed the transfer.", detail="")
         return False
 
     def _run_queue_worker(self):
@@ -1315,12 +1673,13 @@ class DownloadManager:
                     if not self._queue_items:
                         break
                     paused = self._queue_paused
-                    max_mb = self._queue_max_gb * 1024.0
+                    max_gb = self._queue_max_gb
                 if paused:
                     time.sleep(0.5)
                     continue
-                if lossless_disk_mb() >= max_mb:
-                    self._set_job(state="error", error=f"Límite de disco alcanzado ({max_mb/1024:.1f} GB). Cola pausada.")
+                ds = disk_space_stats()
+                if ds["diskFreeGb"] < 1.0 or (max_gb > 0 and ds["diskUsedMb"] >= max_gb * 1024.0):
+                    self._set_job(state="error", error=f"Low disk space ({ds['diskFreeGb']} GB free). Queue paused.")
                     with self._lock:
                         self._queue_paused = True
                     continue
@@ -1345,8 +1704,8 @@ class DownloadManager:
     def start_download(self, title: str, artist: str, duration_sec: float, hint_sec: float, auto_attach: bool):
         user, pw = load_credentials()
         if not user or not pw:
-            self._set_job(state="error", error="Configura tu cuenta gratuita de Soulseek primero.", detail="")
-            return False, "No hay cuenta de Soulseek configurada."
+            self._set_job(state="error", error="Configure your free Soulseek account first.", detail="")
+            return False, "No Soulseek account configured."
 
         self.cancel()
         prev = self._thread
@@ -1357,7 +1716,7 @@ class DownloadManager:
         track_label = f"{artist} - {title}" if artist else title
         self._set_job(
             state="searching", track=track_label, file="", progress=0.0,
-            detail="Conectando a Soulseek...", error="", bytesDone=0, bytesTotal=0,
+            detail="Connecting to Soulseek...", error="", bytesDone=0, bytesTotal=0,
         )
 
         def run():
@@ -1434,8 +1793,15 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        if self.path in ("/slsk/status", "/"):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/slsk/status", "/"):
             self._send_json(200, MANAGER.snapshot())
+        elif parsed.path == "/artwork/motion":
+            qs = urllib.parse.parse_qs(parsed.query)
+            artist = (qs.get("artist") or [""])[0]
+            album = (qs.get("album") or [""])[0]
+            title = (qs.get("title") or [""])[0]
+            self._send_json(200, MOTION_RESOLVER.resolve(artist, album, title))
         else:
             self._send_json(404, {"error": "not_found"})
 
@@ -1445,7 +1811,7 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             user = str(data.get("username") or "").strip()
             pw = str(data.get("password") or "")
             if not user or not pw:
-                self._send_json(400, {"ok": False, "error": "Usuario y contraseña requeridos."})
+                self._send_json(400, {"ok": False, "error": "Username and password required."})
                 return
             if not data.get("skipVerify"):
                 sess = SoulseekSession()
@@ -1459,7 +1825,7 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             try:
                 save_credentials(user, pw)
             except Exception as e:
-                self._send_json(500, {"ok": False, "error": f"Error DPAPI: {e}"})
+                self._send_json(500, {"ok": False, "error": f"DPAPI error: {e}"})
                 return
             snap = MANAGER.snapshot()
             snap["ok"] = True
@@ -1477,7 +1843,7 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             hint = float(data.get("hintSec") if data.get("hintSec") is not None else -1.0)
             auto_attach = bool(data.get("autoAttach", True))
             if not title:
-                self._send_json(400, {"ok": False, "error": "Falta el título de la canción."})
+                self._send_json(400, {"ok": False, "error": "Track title is required."})
                 return
             ok, err = MANAGER.start_download(title, artist, dur, hint, auto_attach)
             snap = MANAGER.snapshot()
@@ -1492,7 +1858,7 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             self._send_json(200, snap)
         elif self.path == "/slsk/queue":
             tracks = data.get("tracks") or []
-            max_gb = float(data.get("maxGb") or 10.0)
+            max_gb = float(data.get("maxGb") or 0.0)
             ok, msg = MANAGER.enqueue_tracks(tracks, max_gb)
             snap = MANAGER.snapshot()
             snap["ok"] = ok
@@ -1507,6 +1873,13 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
         elif self.path == "/slsk/queue/clear":
             MANAGER.clear_queue()
             self._send_json(200, MANAGER.snapshot())
+        elif self.path == "/lyrics/process":
+            lines = [str(x) for x in (data.get("lines") or [])][:300]
+            want_rom = bool(data.get("romanize", True))
+            want_tr = bool(data.get("translate", False))
+            lang = str(data.get("targetLang") or "en")
+            rom, tr = google_batch_lyrics(lines, want_rom, want_tr, lang)
+            self._send_json(200, {"ok": True, "romanized": rom, "translated": tr})
         elif self.path == "/rgb/config":
             cfg = RGB_BRIDGE.configure(data)
             self._send_json(200, {"ok": True, "rgb": cfg})
@@ -1583,12 +1956,16 @@ def run_self_test():
         if os.path.exists(tmp_flac):
             os.remove(tmp_flac)
 
-    # 4. RGB XY conversion + disk cap helper check
+    # 4. RGB XY conversion + real disk space + Hangul/Kana/Cyrillic offline romanization
     xy = rgb_to_hue_xy(30, 215, 96)
     assert 0.1 < xy[0] < 0.4 and 0.4 < xy[1] < 0.8, f"Invalid Hue XY: {xy}"
-    assert lossless_disk_mb() >= 0.0
+    ds = disk_space_stats()
+    assert ds["diskTotalGb"] > 0 and ds["diskFreeGb"] >= 0, f"Invalid disk stats: {ds}"
+    assert offline_romanize("안녕하세요") == "annyeonghaseyo", f"Hangul fail: {offline_romanize('안녕하세요')}"
+    assert offline_romanize("ありがとう") == "arigatou", f"Kana fail: {offline_romanize('ありがとう')}"
+    assert offline_romanize("Привет") == "privet", f"Cyrillic fail: {offline_romanize('Привет')}"
 
-    print("ALL SOULSEEK + RGB HELPER UNIT TESTS PASSED")
+    print("ALL SOULSEEK + MOTION + ROMANIZE + RGB HELPER UNIT TESTS PASSED")
 
 
 def main():

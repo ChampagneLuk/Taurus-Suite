@@ -23,7 +23,7 @@ cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /WX- /guard:cf /DNOMINMAX /DUNICODE /D_U
     src\dllmain.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp src\lossless_engine.cpp src\system_features.cpp src\wasapi_hook.cpp src\web_jam.cpp src\control_server.cpp ^
     build\version_proxy.obj build\bs2b.obj ^
     /link /DLL /DEF:src\version.def /GUARD:CF /OPT:REF /OPT:ICF ^
-    ole32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib psapi.lib
+    ole32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib gdiplus.lib winhttp.lib psapi.lib
 if errorlevel 1 exit /b 1
 
 echo [4/5] Building and running full Taurus Suite DSP tests...

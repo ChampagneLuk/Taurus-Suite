@@ -60,6 +60,8 @@ std::atomic<uint32_t> g_specWrite{0};
 std::atomic<uint32_t> g_specRate{48000};
 std::atomic<uint64_t> g_specLastTick{0};
 std::atomic<uint32_t> g_duckGainBits{0x3F800000u}; // 1.0f
+std::atomic<uint32_t> g_automixFilterBits{0u};     // 0.0f
+std::atomic<uint32_t> g_automixGainBits{0x3F800000u}; // 1.0f
 
 // BPM onset energy ring (100 Hz hop = 10 ms per bin, 256 bins = 2.56 s)
 constexpr uint32_t kBpmRingSize = 256;
@@ -246,6 +248,20 @@ void SetExternalDuckGain(float linearGain) {
 
 float GetExternalDuckGain() {
     return BitsToFloat(g_duckGainBits.load(std::memory_order_acquire));
+}
+
+void SetAutoMixTransient(float filter, float gain) {
+    if (!std::isfinite(filter)) filter = 0.0f;
+    if (!std::isfinite(gain)) gain = 1.0f;
+    filter = std::max(-1.0f, std::min(1.0f, filter));
+    gain = std::max(0.05f, std::min(1.0f, gain));
+    g_automixFilterBits.store(FloatToBits(filter), std::memory_order_release);
+    g_automixGainBits.store(FloatToBits(gain), std::memory_order_release);
+}
+
+void GetAutoMixTransient(float& outFilter, float& outGain) {
+    outFilter = BitsToFloat(g_automixFilterBits.load(std::memory_order_acquire));
+    outGain = BitsToFloat(g_automixGainBits.load(std::memory_order_acquire));
 }
 
 // --- Live Spectrum / Oscilloscope / VU / LUFS / BPM Capture ---
@@ -546,8 +562,10 @@ void TaurusDspChain::Configure(double sampleRate) {
     sampleRate_ = sampleRate;
     appliedGen_ = 0;
 
-    vocalLow_  = Biquad::LowPass(sampleRate_, 260.0, kSqrt1_2F);
-    vocalHigh_ = Biquad::HighPass(sampleRate_, 4200.0, kSqrt1_2F);
+    for (uint32_t i = 0; i < kVocFft; ++i) {
+        // Sqrt-Hann window for perfect 50%-overlap COLA reconstruction
+        vocWin_[i] = std::sin(kPiF * (static_cast<float>(i) + 0.5f) / static_cast<float>(kVocFft));
+    }
 
     deessDetL_ = Biquad::BandPass(sampleRate_, 6500.0, 1.6);
     deessDetR_ = Biquad::BandPass(sampleRate_, 6500.0, 1.6);
@@ -599,7 +617,10 @@ void TaurusDspChain::Configure(double sampleRate) {
 
 void TaurusDspChain::Reset() {
     subsonicL_.Reset(); subsonicR_.Reset();
-    vocalLow_.Reset(); vocalHigh_.Reset();
+    vocInL_.fill(0.0f); vocInR_.fill(0.0f);
+    vocOlaL_.fill(0.0f); vocOlaR_.fill(0.0f);
+    vocOutL_.fill(0.0f); vocOutR_.fill(0.0f);
+    vocFill_ = 0;
     pitchBufL_.fill(0.0f); pitchBufR_.fill(0.0f); pitchWrite_ = 0; pitchPhase_ = 0.0;
     deessDetL_.Reset(); deessDetR_.Reset(); deessHpL_.Reset(); deessHpR_.Reset();
     deessEnvL_ = deessEnvR_ = 0.0f;
@@ -687,6 +708,93 @@ void TaurusDspChain::ApplyConfig(const TaurusAudioConfig& cfg) {
         }
     }
     appliedGen_ = cfg.generation;
+}
+
+void TaurusDspChain::ProcessVocalStft(float* left, float* right, uint32_t frames, float vocalLevelPct) {
+    const bool karaoke = (vocalLevelPct < 100.0f);
+    const float cut = karaoke ? std::max(0.0f, std::min(1.0f, (100.0f - vocalLevelPct) / 100.0f)) : 0.0f;
+    const float iso = !karaoke ? std::max(0.0f, std::min(1.0f, (vocalLevelPct - 100.0f) / 100.0f)) : 0.0f;
+    const double binHz = sampleRate_ / static_cast<double>(kVocFft);
+
+    auto runHop = [&]() {
+        std::array<std::complex<float>, kVocFft> fL{}, fR{};
+        for (uint32_t i = 0; i < kVocFft; ++i) {
+            fL[i] = {vocInL_[i] * vocWin_[i], 0.0f};
+            fR[i] = {vocInR_[i] * vocWin_[i], 0.0f};
+        }
+        FftInPlace(fL.data(), kVocFft, false);
+        FftInPlace(fR.data(), kVocFft, false);
+
+        for (uint32_t k = 0; k <= kVocFft / 2; ++k) {
+            double hz = static_cast<double>(k) * binHz;
+            // Smooth vocal frequency band weight (140..7800 Hz)
+            float bandW = 0.0f;
+            if (hz >= 130.0 && hz <= 8500.0) {
+                float lo = static_cast<float>(std::min(1.0, (hz - 130.0) / 120.0));
+                float hi = static_cast<float>(std::min(1.0, (8500.0 - hz) / 2200.0));
+                bandW = std::max(0.0f, std::min(lo, hi));
+            }
+            auto L = fL[k];
+            auto R = fR[k];
+            auto M = (L + R) * 0.5f;
+            auto S = (L - R) * 0.5f;
+            float eM = std::norm(M);
+            float eS = std::norm(S);
+            float panCenter = eM / (eM + eS + 1e-12f);
+
+            float gM = 1.0f;
+            float gS = 1.0f;
+            if (karaoke) {
+                // Deep spectral center vocal cancellation (up to -38 dB on centered vocals 130..8500 Hz)
+                float cMask = std::max(0.0f, std::min(1.0f, (panCenter - 0.42f) / 0.48f));
+                cMask = std::pow(cMask, 1.25f);
+                float suppress = cut * bandW * (0.988f * cMask + 0.12f * cMask);
+                gM = std::max(0.012f, 1.0f - suppress);
+                // Also gently trim tight center reverb tails when cut is near 100%
+                if (panCenter > 0.80f && bandW > 0.3f) {
+                    gS = 1.0f - 0.35f * cut * bandW;
+                }
+            } else {
+                // Strong vocal isolation (Acapella): keep ONLY dead-center vocal bins, suppress backing music (-30 dB)
+                float vMask = bandW * std::pow(std::max(0.0f, std::min(1.0f, (panCenter - 0.56f) / 0.34f)), 2.2f);
+                gM = (1.0f - iso) + iso * (0.015f + 1.25f * vMask);
+                gS = (1.0f - iso) + iso * 0.025f;
+            }
+
+            auto outL = M * gM + S * gS;
+            auto outR = M * gM - S * gS;
+            fL[k] = outL;
+            fR[k] = outR;
+            if (k > 0 && k < kVocFft / 2) {
+                fL[kVocFft - k] = std::conj(outL);
+                fR[kVocFft - k] = std::conj(outR);
+            }
+        }
+
+        FftInPlace(fL.data(), kVocFft, true);
+        FftInPlace(fR.data(), kVocFft, true);
+
+        for (uint32_t i = 0; i < kVocHop; ++i) {
+            vocOutL_[i] = vocOlaL_[i] + fL[i].real() * vocWin_[i];
+            vocOutR_[i] = vocOlaR_[i] + fR[i].real() * vocWin_[i];
+            vocOlaL_[i] = fL[i + kVocHop].real() * vocWin_[i + kVocHop];
+            vocOlaR_[i] = fR[i + kVocHop].real() * vocWin_[i + kVocHop];
+        }
+        // Shift input buffer left by kVocHop
+        std::memmove(vocInL_.data(), vocInL_.data() + kVocHop, kVocHop * sizeof(float));
+        std::memmove(vocInR_.data(), vocInR_.data() + kVocHop, kVocHop * sizeof(float));
+    };
+
+    for (uint32_t i = 0; i < frames; ++i) {
+        vocInL_[kVocHop + vocFill_] = left[i];
+        vocInR_[kVocHop + vocFill_] = right[i];
+        left[i] = vocOutL_[vocFill_];
+        right[i] = vocOutR_[vocFill_];
+        if (++vocFill_ == kVocHop) {
+            runHop();
+            vocFill_ = 0;
+        }
+    }
 }
 
 void TaurusDspChain::MixNativeAmbient(float* left, float* right, uint32_t frames, const TaurusAudioConfig& cfg) {
@@ -855,22 +963,9 @@ bool TaurusDspChain::ProcessInterleaved(float* interleaved, uint32_t frames, uin
         }
     }
 
-    // C. Karaoke / Vocal Control (#1)
+    // C. Karaoke / Vocal Control (#1: STFT Spectral Center-Side Masking)
     if (!inputIsSilent && cfg.vocalEnabled && std::fabs(cfg.vocalLevel - 100.0f) > 0.5f) {
-        const float lvl = cfg.vocalLevel * 0.01f; // 0..2
-        const float sideScale = (lvl > 1.0f) ? std::max(0.18f, 1.0f - (lvl - 1.0f) * 0.78f) : 1.0f;
-        const float vocScale  = (lvl <= 1.0f) ? lvl : (1.0f + (lvl - 1.0f) * 1.15f);
-        for (uint32_t i = 0; i < frames; ++i) {
-            double mid = 0.5 * (tmpL_[i] + tmpR_[i]);
-            double side = 0.5 * (tmpL_[i] - tmpR_[i]);
-            double low = vocalLow_.Tick(mid);
-            double high = vocalHigh_.Tick(mid);
-            double voc = mid - low - high;
-            double newMid = low + high + voc * vocScale;
-            double newSide = side * sideScale;
-            tmpL_[i] = static_cast<float>(newMid + newSide);
-            tmpR_[i] = static_cast<float>(newMid - newSide);
-        }
+        ProcessVocalStft(tmpL_.data(), tmpR_.data(), frames, cfg.vocalLevel);
     }
 
     // D. Real-Time Pitch Shifter (#2: 432 Hz & ±12 semitones without speed drift)
@@ -1091,8 +1186,25 @@ bool TaurusDspChain::ProcessInterleaved(float* interleaved, uint32_t frames, uin
         for (uint32_t i = 0; i < frames; ++i) { tmpL_[i] = tmpInterleaved_[2 * i]; tmpR_[i] = tmpInterleaved_[2 * i + 1]; }
     }
 
-    // I. AutoMix DJ Filter (#4)
-    if (!inputIsSilent && std::fabs(cfg.djFilter) > 0.02f) {
+    // I. AutoMix DJ Filter (#4: combines manual djFilter + lock-free transient AutoMix sweep!)
+    float amFilter = 0.0f, amGain = 1.0f;
+    GetAutoMixTransient(amFilter, amGain);
+    float effDjFilter = std::max(-1.0f, std::min(1.0f, cfg.djFilter + amFilter));
+    if (std::fabs(effDjFilter - appliedDjFilter_) > 0.008f) {
+        appliedDjFilter_ = effDjFilter;
+        if (effDjFilter < -0.02f) {
+            double fc = 18000.0 * std::pow(220.0 / 18000.0, static_cast<double>(-effDjFilter));
+            Biquad f = Biquad::LowPass(sampleRate_, fc, 0.95);
+            f.z1 = djFiltL_.z1; f.z2 = djFiltL_.z2; djFiltL_ = f;
+            f.z1 = djFiltR_.z1; f.z2 = djFiltR_.z2; djFiltR_ = f;
+        } else if (effDjFilter > 0.02f) {
+            double fc = 25.0 * std::pow(3400.0 / 25.0, static_cast<double>(effDjFilter));
+            Biquad f = Biquad::HighPass(sampleRate_, fc, 0.95);
+            f.z1 = djFiltL_.z1; f.z2 = djFiltL_.z2; djFiltL_ = f;
+            f.z1 = djFiltR_.z1; f.z2 = djFiltR_.z2; djFiltR_ = f;
+        }
+    }
+    if (!inputIsSilent && std::fabs(effDjFilter) > 0.02f) {
         for (uint32_t i = 0; i < frames; ++i) {
             tmpL_[i] = static_cast<float>(djFiltL_.Tick(tmpL_[i]));
             tmpR_[i] = static_cast<float>(djFiltR_.Tick(tmpR_[i]));
@@ -1196,6 +1308,7 @@ bool TaurusDspChain::ProcessInterleaved(float* interleaved, uint32_t frames, uin
         }
 
         duckGainCur_ += (extDuck - duckGainCur_) * 0.0012f;
+        automixGainCur_ += (amGain - automixGainCur_) * 0.0018f;
         if (cfg.smoothFadeEnabled && !inputIsSilent) {
             fadeRampCur_ = std::min(1.0f, fadeRampCur_ + fadeStep);
         } else if (!cfg.smoothFadeEnabled) {
@@ -1207,7 +1320,7 @@ bool TaurusDspChain::ProcessInterleaved(float* interleaved, uint32_t frames, uin
 
         float lBal = (balanceCurrent_ > 0.0f) ? (1.0f - balanceCurrent_) : 1.0f;
         float rBal = (balanceCurrent_ < 0.0f) ? (1.0f + balanceCurrent_) : 1.0f;
-        float totalG = gainCurrent_ * smartGainCur_ * duckGainCur_ * fadeRampCur_;
+        float totalG = gainCurrent_ * smartGainCur_ * duckGainCur_ * automixGainCur_ * fadeRampCur_;
         tmpL_[i] = l * lBal * totalG;
         tmpR_[i] = r * rBal * totalG;
     }

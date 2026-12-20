@@ -1,8 +1,8 @@
 [
   {
-    "name": "Taurus Suite v3",
-    "description": "All-in-one Spotify Desktop suite: Lossless FLAC/WAV replacement + Soulseek, full WASAPI DSP (9-preset Reverb, Karaoke, 432Hz Pitch/Slowed, Spatial, BS2B, 15-band EQ/AutoEq, 7-room HRIR, Lo-Fi, Exciter, Multiband, Native Ambient), lightweight LRCLIB Lyrics, Cinematic Fullscreen, Local Wrapped & 10k PlayLog, True Shuffle, AutoMix DJ, A-B Loop, Themes (TaurusGlass/AMOLED), OBS Widget, Discord RPC, Mini-HUD & Web Jam LAN.",
-    "preview": "assets/preview.svg",
+    "name": "Taurus Suite",
+    "description": "All-in-one Spotify Desktop suite: Animated Artwork & Wallpapers (Apple Music + Spotify Canvas), Animated Floating PiP Bar & GDI+ Mini-HUD, Synced LRCLIB Lyrics with Kanji/Hangul/Cyrillic Romanization & Translation, 60 FPS Live Visualizer, 5 Themes (TaurusGlass, AMOLED, Apple Dark/Light, Clean), Local Wrapped & 10k History, AutoMix DJ, True Shuffle, A-B Loop, Playlist Dedup/Export, plus optional Windows WASAPI DSP (STFT Karaoke/Acapella, 9-preset Reverb, 15-band EQ/AutoEq, 7-room HRIR, Spatial, BS2B, Native Ambient) and Auto-Lossless FLAC + Soulseek.",
+    "preview": "assets/preview.png",
     "main": "dist/taurus-suite.js",
     "readme": "README.md",
     "branch": "main",
@@ -16,15 +16,15 @@
       "audio",
       "dsp",
       "lossless",
+      "animated-artwork",
+      "lyrics",
+      "romanization",
+      "visualizer",
       "reverb",
       "equalizer",
-      "lyrics",
       "fullscreen",
-      "stats",
-      "ambient",
       "theme",
-      "obs",
-      "discord"
+      "automix"
     ]
   }
 ]

@@ -42,6 +42,10 @@ SpectrumSnapshot ComputeLiveSpectrum();
 void SetExternalDuckGain(float linearGain);
 float GetExternalDuckGain();
 
+// Transient AutoMix DJ state (lock-free, no disk write): filter in [-1..+1], gain in [0.05..1.0].
+void SetAutoMixTransient(float filter, float gain);
+void GetAutoMixTransient(float& outFilter, float& outGain);
+
 // Stereo partitioned overlap-add FFT convolver for HRIR / room .wav files.
 class StereoConvolver {
 public:
@@ -113,8 +117,18 @@ private:
     Biquad subsonicL_, subsonicR_;
     float appliedSubsonicHz_ = 0.0f;
 
-    // Vocal Remover / Isolator (#1): 260 Hz LP + 4200 Hz HP on Mid
-    Biquad vocalLow_, vocalHigh_;
+    // Vocal Remover / Isolator (#1): 512-pt 50% OLA STFT Spectral Center-Side Masker
+    static constexpr uint32_t kVocFft = 512;
+    static constexpr uint32_t kVocHop = 256;
+    std::array<float, kVocFft> vocInL_{};
+    std::array<float, kVocFft> vocInR_{};
+    std::array<float, kVocFft> vocOlaL_{};
+    std::array<float, kVocFft> vocOlaR_{};
+    std::array<float, kVocHop> vocOutL_{};
+    std::array<float, kVocHop> vocOutR_{};
+    std::array<float, kVocFft> vocWin_{};
+    uint32_t vocFill_ = 0;
+    void ProcessVocalStft(float* left, float* right, uint32_t frames, float vocalLevelPct);
 
     // Real-Time Dual-Head Hann Pitch Shifter (#2)
     static constexpr uint32_t kPitchBufSize = 4096;
@@ -200,6 +214,7 @@ private:
     float smartLufsSq_ = 0.02f;
     float smartGainCur_ = 1.0f;
     float duckGainCur_ = 1.0f;
+    float automixGainCur_ = 1.0f;
     float fadeRampCur_ = 1.0f;
     bool prevSilent_ = true;
 

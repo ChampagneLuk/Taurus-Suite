@@ -106,7 +106,7 @@ DWORD WINAPI LanStreamClientProc(LPVOID param) {
 
 // Sleek embedded dark Liquid Glass mobile Web Jam page
 const char* kWebJamHtml = R"HTML(<!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
@@ -146,10 +146,10 @@ const char* kWebJamHtml = R"HTML(<!doctype html>
 <div class="card">
   <div class="badge"><span class="dot"></span> Taurus Web Jam · LAN</div>
   <img class="cover" id="cover" alt=""/>
-  <div class="title" id="title">Conectando...</div>
+  <div class="title" id="title">Connecting...</div>
   <div class="artist" id="artist"></div>
   <canvas id="spec" width="320" height="32"></canvas>
-  <div class="lyric" id="lyric">Sin letra sincronizada</div>
+  <div class="lyric" id="lyric">No synced lyrics</div>
   <div class="prog-wrap">
     <input type="range" class="range" id="seek" min="0" max="1000" value="0"/>
     <div class="times"><span id="pos">0:00</span><span id="dur">0:00</span></div>
@@ -165,11 +165,11 @@ const char* kWebJamHtml = R"HTML(<!doctype html>
     <span id="volTxt">100%</span>
   </div>
   <div class="queue-row">
-    <input class="queue-in" id="qInput" placeholder="Pega enlace o spotify:track:..."/>
-    <button class="queue-btn" onclick="addQueue()">+ Cola</button>
+    <input class="queue-in" id="qInput" placeholder="Paste Spotify track URL or URI..."/>
+    <button class="queue-btn" onclick="addQueue()">+ Queue</button>
   </div>
   <div style="margin-top:12px">
-    <div style="font-size:11px;color:rgba(255,255,255,0.62);margin-bottom:4px">Audio en vivo por LAN (Party Sync)</div>
+    <div style="font-size:11px;color:rgba(255,255,255,0.62);margin-bottom:4px">Live LAN Audio Stream (Party Sync)</div>
     <audio id="lanAudio" controls preload="none" src="/stream.wav" style="width:100%;height:34px"></audio>
   </div>
   <div class="msg" id="msg"></div>
@@ -185,7 +185,7 @@ async function addQueue(){
   const v=inp.value.trim(); if(!v) return;
   await sendCmd({action:'queue',uri:v});
   inp.value='';
-  const m=document.getElementById('msg'); m.textContent='Enviado a la cola de Spotify';
+  const m=document.getElementById('msg'); m.textContent='Added to Spotify queue';
   setTimeout(()=>m.textContent='',2500);
 }
 const seekEl=document.getElementById('seek');
@@ -201,14 +201,14 @@ async function pollState(){
     const r=await fetch('/jam/state',{cache:'no-store'});
     if(!r.ok) return;
     const d=await r.json();
-    document.getElementById('title').textContent=d.title||'Spotify en pausa';
+    document.getElementById('title').textContent=d.title||'Spotify paused';
     document.getElementById('artist').textContent=d.artist||'';
     if(d.cover){
       document.getElementById('cover').src=d.cover;
       document.getElementById('bg').style.backgroundImage='url("'+d.cover+'")';
     }
     document.getElementById('playBtn').innerHTML=d.isPlaying?'&#10074;&#10074;':'&#9654;';
-    document.getElementById('lyric').textContent=d.lyric||'En reproducción en PC';
+    document.getElementById('lyric').textContent=d.lyric||'Playing on PC';
     curDur=d.durationMs||0;
     document.getElementById('pos').textContent=fmt(d.positionMs||0);
     document.getElementById('dur').textContent=fmt(curDur);

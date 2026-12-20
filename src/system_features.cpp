@@ -15,10 +15,15 @@
 #include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
+#include <ole2.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#include <winhttp.h>
 
 #include <algorithm>
+namespace Gdiplus { using std::min; using std::max; }
+#include <gdiplus.h>
+
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -53,6 +58,10 @@ double g_lastTrimFreedMb = 0.0;
 std::atomic<uint64_t> g_trackRev{0};
 std::atomic<uint64_t> g_osdExpireTick{0};
 std::string g_osdFlashText;
+std::vector<uint8_t> g_coverBytes;
+std::string g_coverUrlLoaded;
+std::atomic<uint64_t> g_coverRev{0};
+uint8_t g_coverAccent[3] = {30, 215, 96};
 
 // --- #13 Lock-Free 24-bit WAV Recorder ---
 constexpr uint32_t kRecRingFrames = 1u << 18; // 262,144 stereo frames (~5.4s @ 48kHz)
@@ -366,7 +375,7 @@ void PollDeviceAndDucking(IMMDeviceEnumerator* enumerator, const TaurusAudioConf
     ReleaseSRWLockExclusive(&g_sysLock);
 }
 
-// --- #15 Native Always-on-Top Mini-HUD & #44 OSD Toast + #8 Global Hotkeys ---
+// --- #15 Native Always-on-Top GDI+ Glass Mini-HUD (Cover Art + Animated Accent + Controls) ---
 constexpr int kHkReverb   = 9001;
 constexpr int kHkKaraoke  = 9002;
 constexpr int kHkLossless = 9003;
@@ -374,6 +383,11 @@ constexpr int kHkSpatial  = 9004;
 constexpr int kHkMaster   = 9005;
 constexpr int kHkAmbient  = 9006;
 constexpr int kHkMiniHud  = 9007;
+constexpr int kHudW = 420;
+constexpr int kHudH = 76;
+
+Gdiplus::Bitmap* g_hudCoverBmp = nullptr;
+uint64_t g_hudCoverBmpRev = 0;
 
 void FlashOsd(const std::string& msg) {
     AcquireSRWLockExclusive(&g_sysLock);
@@ -383,95 +397,272 @@ void FlashOsd(const std::string& msg) {
     if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
 }
 
-void PaintHudWindow(HWND hwnd) {
-    PAINTSTRUCT ps{};
-    HDC hdc = BeginPaint(hwnd, &ps);
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
+bool DownloadUrlBytes(const std::string& url, std::vector<uint8_t>& out) {
+    out.clear();
+    std::wstring wurl = Utf8ToWide(url);
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{}, path[1024]{};
+    uc.lpszHostName = host; uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = path;  uc.dwUrlPathLength = 1023;
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return false;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    HINTERNET hSess = WinHttpOpen(L"TaurusSuite/3.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (!hSess) return false;
+    WinHttpSetTimeouts(hSess, 3000, 3000, 3000, 4000);
+    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+    HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
+                                                WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0) : nullptr;
+    bool ok = false;
+    if (hReq && WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
+        WinHttpReceiveResponse(hReq, nullptr)) {
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && out.size() < 768 * 1024) {
+            size_t oldSz = out.size();
+            size_t take = std::min<size_t>(avail, 32768);
+            out.resize(oldSz + take);
+            DWORD rd = 0;
+            if (!WinHttpReadData(hReq, out.data() + oldSz, static_cast<DWORD>(take), &rd) || rd == 0) {
+                out.resize(oldSz);
+                break;
+            }
+            out.resize(oldSz + rd);
+        }
+        ok = !out.empty();
+    }
+    if (hReq) WinHttpCloseHandle(hReq);
+    if (hConn) WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSess);
+    return ok;
+}
 
-    // Clear with transparency color key RGB(1,2,3)
-    HBRUSH keyBrush = CreateSolidBrush(RGB(1, 2, 3));
-    FillRect(mem, &rc, keyBrush);
-    DeleteObject(keyBrush);
+void AddRoundedRectPath(Gdiplus::GraphicsPath& p, float x, float y, float w, float h, float r) {
+    float d = r * 2.0f;
+    p.AddArc(x, y, d, d, 180.0f, 90.0f);
+    p.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    p.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    p.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    p.CloseFigure();
+}
 
-    // Pill background
-    HBRUSH bgBrush = CreateSolidBrush(RGB(18, 20, 26));
-    HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(58, 66, 82));
-    HGDIOBJ oldBrush = SelectObject(mem, bgBrush);
-    HGDIOBJ oldPen = SelectObject(mem, borderPen);
-    RoundRect(mem, 1, 1, rc.right - 1, rc.bottom - 1, 18, 18);
+void RefreshHudCoverBitmap() {
+    uint64_t rev = g_coverRev.load(std::memory_order_acquire);
+    if (rev == g_hudCoverBmpRev) return;
+    g_hudCoverBmpRev = rev;
+    if (g_hudCoverBmp) { delete g_hudCoverBmp; g_hudCoverBmp = nullptr; }
 
+    std::vector<uint8_t> bytes;
     AcquireSRWLockShared(&g_sysLock);
-    TrackMetadata m = g_trackMeta;
-    std::string flash = g_osdFlashText;
+    bytes = g_coverBytes;
     ReleaseSRWLockShared(&g_sysLock);
-    bool showFlash = (GetTickCount64() < g_osdExpireTick.load(std::memory_order_acquire)) && !flash.empty();
+    if (bytes.empty()) return;
 
-    SetBkMode(mem, TRANSPARENT);
-    HFONT fTitle = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    HFONT fSub   = CreateFontW(12, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    HFONT fBadge = CreateFontW(11, 0, 0, 0, FW_BOLD,     FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+    if (!hg) return;
+    void* ptr = GlobalLock(hg);
+    if (ptr) { std::memcpy(ptr, bytes.data(), bytes.size()); GlobalUnlock(hg); }
+    IStream* stm = nullptr;
+    if (SUCCEEDED(CreateStreamOnHGlobal(hg, TRUE, &stm)) && stm) {
+        auto* bmp = Gdiplus::Bitmap::FromStream(stm);
+        if (bmp && bmp->GetLastStatus() == Gdiplus::Ok && bmp->GetWidth() > 0) {
+            // Sample cover dominant color for HUD ambient glow
+            uint64_t rs = 0, gs = 0, bs = 0, cnt = 0;
+            UINT bw = bmp->GetWidth(), bh = bmp->GetHeight();
+            for (UINT y = bh / 8; y < bh * 7 / 8; y += std::max<UINT>(1, bh / 8)) {
+                for (UINT x = bw / 8; x < bw * 7 / 8; x += std::max<UINT>(1, bw / 8)) {
+                    Gdiplus::Color col;
+                    if (bmp->GetPixel(x, y, &col) == Gdiplus::Ok) {
+                        int lum = col.GetR() + col.GetG() + col.GetB();
+                        if (lum > 70 && lum < 680) { rs += col.GetR(); gs += col.GetG(); bs += col.GetB(); ++cnt; }
+                    }
+                }
+            }
+            if (cnt > 0) {
+                g_coverAccent[0] = static_cast<uint8_t>(rs / cnt);
+                g_coverAccent[1] = static_cast<uint8_t>(gs / cnt);
+                g_coverAccent[2] = static_cast<uint8_t>(bs / cnt);
+            }
+            g_hudCoverBmp = bmp;
+        } else {
+            delete bmp;
+        }
+        stm->Release();
+    } else {
+        GlobalFree(hg);
+    }
+}
 
-    HGDIOBJ oldFont = SelectObject(mem, fTitle);
-    SetTextColor(mem, RGB(245, 247, 250));
-    std::wstring wTitle = Utf8ToWide(showFlash ? flash : (m.title.empty() ? "Taurus Audio Suite" : m.title));
-    RECT rTitle = { 14, 8, rc.right - 96, 28 };
-    DrawTextW(mem, wTitle.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+void RenderLayeredHud(HWND hwnd) {
+    RefreshHudCoverBitmap();
 
-    SelectObject(mem, fSub);
-    SetTextColor(mem, RGB(170, 178, 195));
-    std::string subStr = m.artist.empty() ? "Spotify Desktop" : m.artist;
-    if (!m.qualityBadge.empty()) subStr += "  |  " + m.qualityBadge;
-    std::wstring wSub = Utf8ToWide(subStr);
-    RECT rSub = { 14, 28, rc.right - 96, 46 };
-    DrawTextW(mem, wSub.c_str(), -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kHudW;
+    bmi.bmiHeader.biHeight = -kHudH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
 
-    // Transport buttons on right: |<  Play/Pause  >|
-    SelectObject(mem, fBadge);
-    SetTextColor(mem, RGB(230, 236, 245));
-    RECT bPrev = { rc.right - 88, 14, rc.right - 64, 38 };
-    RECT bPlay = { rc.right - 60, 14, rc.right - 36, 38 };
-    RECT bNext = { rc.right - 32, 14, rc.right - 8,  38 };
-    DrawTextW(mem, L"|<", -1, &bPrev, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    DrawTextW(mem, m.isPlaying ? L"||" : L">", -1, &bPlay, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    DrawTextW(mem, L">|", -1, &bNext, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    HDC scrDc = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(scrDc);
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(scrDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(memDc, dib);
 
-    // Bottom progress bar
-    RECT barBg = { 14, rc.bottom - 9, rc.right - 14, rc.bottom - 5 };
-    HBRUSH barBgBr = CreateSolidBrush(RGB(44, 50, 62));
-    FillRect(mem, &barBg, barBgBr);
-    DeleteObject(barBgBr);
-    if (m.durationSec > 1.0) {
-        double frac = std::max(0.0, std::min(1.0, m.positionSec / m.durationSec));
-        int fillW = static_cast<int>((barBg.right - barBg.left) * frac);
-        RECT barFg = { barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
-        HBRUSH barFgBr = CreateSolidBrush(!m.qualityBadge.empty() ? RGB(56, 189, 248) : RGB(30, 215, 96));
-        FillRect(mem, &barFg, barFgBr);
-        DeleteObject(barFgBr);
+    {
+        Gdiplus::Graphics g(memDc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+
+        AcquireSRWLockShared(&g_sysLock);
+        TrackMetadata m = g_trackMeta;
+        std::string flash = g_osdFlashText;
+        ReleaseSRWLockShared(&g_sysLock);
+        bool showFlash = (GetTickCount64() < g_osdExpireTick.load(std::memory_order_acquire)) && !flash.empty();
+
+        // Breathing pulse phase for animated glow while playing
+        double tSec = static_cast<double>(GetTickCount64()) * 0.001;
+        float pulse = m.isPlaying ? (0.55f + 0.45f * static_cast<float>(std::sin(tSec * 2.1))) : 0.25f;
+        uint8_t ar = g_coverAccent[0], ag = g_coverAccent[1], ab = g_coverAccent[2];
+
+        // Outer soft drop shadow
+        Gdiplus::GraphicsPath shPath;
+        AddRoundedRectPath(shPath, 3.0f, 3.0f, kHudW - 6.0f, kHudH - 6.0f, 20.0f);
+        Gdiplus::SolidBrush shBr(Gdiplus::Color(95, 0, 0, 0));
+        g.FillPath(&shBr, &shPath);
+
+        // Main glass pill with subtle cover-tinted ambient gradient
+        Gdiplus::GraphicsPath cardPath;
+        AddRoundedRectPath(cardPath, 2.0f, 2.0f, kHudW - 4.0f, kHudH - 6.0f, 19.0f);
+        Gdiplus::LinearGradientBrush bgBr(
+            Gdiplus::PointF(0, 0), Gdiplus::PointF(static_cast<float>(kHudW), static_cast<float>(kHudH)),
+            Gdiplus::Color(238, static_cast<BYTE>(18 + ar / 7), static_cast<BYTE>(20 + ag / 7), static_cast<BYTE>(26 + ab / 7)),
+            Gdiplus::Color(242, 13, 15, 20));
+        g.FillPath(&bgBr, &cardPath);
+
+        // Animated rim highlight
+        Gdiplus::Pen rimPen(Gdiplus::Color(static_cast<BYTE>(70 + 85 * pulse),
+                            static_cast<BYTE>(std::min(255, 110 + ar / 2)),
+                            static_cast<BYTE>(std::min(255, 110 + ag / 2)),
+                            static_cast<BYTE>(std::min(255, 120 + ab / 2))), 1.25f);
+        g.DrawPath(&rimPen, &cardPath);
+
+        // Rounded 54x54 Cover Art Thumbnail on left (with subtle breathing Ken Burns zoom when playing!)
+        float cx = 12.0f, cy = 10.0f, cs = 52.0f;
+        Gdiplus::GraphicsPath covPath;
+        AddRoundedRectPath(covPath, cx, cy, cs, cs, 11.0f);
+        g.SetClip(&covPath);
+        if (g_hudCoverBmp) {
+            float zoom = m.isPlaying ? (1.0f + 0.045f * pulse) : 1.0f;
+            float dw = cs * zoom, dh = cs * zoom;
+            float dx = cx - (dw - cs) * 0.5f, dy = cy - (dh - cs) * 0.5f;
+            g.DrawImage(g_hudCoverBmp, dx, dy, dw, dh);
+        } else {
+            Gdiplus::LinearGradientBrush phBr(Gdiplus::PointF(cx, cy), Gdiplus::PointF(cx + cs, cy + cs),
+                Gdiplus::Color(255, 34, 42, 56), Gdiplus::Color(255, 20, 24, 34));
+            g.FillRectangle(&phBr, cx, cy, cs, cs);
+        }
+        g.ResetClip();
+        Gdiplus::Pen covRim(Gdiplus::Color(60, 255, 255, 255), 1.0f);
+        g.DrawPath(&covRim, &covPath);
+
+        // Text region
+        Gdiplus::FontFamily fam(L"Segoe UI");
+        Gdiplus::Font fTitle(&fam, 13.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fSub(&fam, 11.2f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fBadge(&fam, 9.2f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::StringFormat sf;
+        sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        Gdiplus::SolidBrush wBr(Gdiplus::Color(252, 248, 250, 255));
+        Gdiplus::SolidBrush subBr(Gdiplus::Color(210, 185, 194, 210));
+        std::wstring wTitle = Utf8ToWide(showFlash ? flash : (m.title.empty() ? "Taurus Audio Suite" : m.title));
+        g.DrawString(wTitle.c_str(), -1, &fTitle, Gdiplus::RectF(74.0f, 11.0f, 224.0f, 20.0f), &sf, &wBr);
+
+        std::wstring wArtist = Utf8ToWide(m.artist.empty() ? "Spotify Desktop" : m.artist);
+        float artistW = m.qualityBadge.empty() ? 224.0f : 142.0f;
+        g.DrawString(wArtist.c_str(), -1, &fSub, Gdiplus::RectF(74.0f, 30.0f, artistW, 17.0f), &sf, &subBr);
+
+        if (!m.qualityBadge.empty()) {
+            Gdiplus::GraphicsPath bp;
+            AddRoundedRectPath(bp, 218.0f, 30.0f, 80.0f, 16.0f, 5.0f);
+            Gdiplus::LinearGradientBrush bBr(Gdiplus::PointF(218, 30), Gdiplus::PointF(298, 46),
+                Gdiplus::Color(255, 30, 215, 96), Gdiplus::Color(255, 56, 189, 248));
+            g.FillPath(&bBr, &bp);
+            Gdiplus::SolidBrush dkBr(Gdiplus::Color(255, 4, 18, 12));
+            Gdiplus::StringFormat csf;
+            csf.SetAlignment(Gdiplus::StringAlignmentCenter);
+            csf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            std::wstring wb = Utf8ToWide(m.qualityBadge.substr(0, 12));
+            g.DrawString(wb.c_str(), -1, &fBadge, Gdiplus::RectF(218.0f, 30.0f, 80.0f, 16.0f), &csf, &dkBr);
+        }
+
+        // Smooth rounded progress bar under text
+        Gdiplus::GraphicsPath pbBg;
+        AddRoundedRectPath(pbBg, 74.0f, 54.0f, 224.0f, 4.5f, 2.2f);
+        Gdiplus::SolidBrush pbBgBr(Gdiplus::Color(80, 255, 255, 255));
+        g.FillPath(&pbBgBr, &pbBg);
+        if (m.durationSec > 1.0) {
+            float frac = static_cast<float>(std::max(0.0, std::min(1.0, m.positionSec / m.durationSec)));
+            float fw = std::max(5.0f, 224.0f * frac);
+            Gdiplus::GraphicsPath pbFg;
+            AddRoundedRectPath(pbFg, 74.0f, 54.0f, fw, 4.5f, 2.2f);
+            Gdiplus::LinearGradientBrush pbFgBr(Gdiplus::PointF(74, 54), Gdiplus::PointF(298, 54),
+                Gdiplus::Color(255, 30, 215, 96),
+                Gdiplus::Color(255, !m.qualityBadge.empty() ? 56 : std::max<BYTE>(80, ar),
+                                    !m.qualityBadge.empty() ? 189 : std::max<BYTE>(160, ag),
+                                    !m.qualityBadge.empty() ? 248 : std::max<BYTE>(120, ab)));
+            g.FillPath(&pbFgBr, &pbFg);
+        }
+
+        // Right circular glass transport buttons: Prev (312), Play/Pause (346), Next (380)
+        Gdiplus::SolidBrush btnBg(Gdiplus::Color(36, 255, 255, 255));
+        Gdiplus::SolidBrush playBg(Gdiplus::Color(240, 255, 255, 255));
+        Gdiplus::SolidBrush icoW(Gdiplus::Color(240, 255, 255, 255));
+        Gdiplus::SolidBrush icoD(Gdiplus::Color(255, 14, 16, 22));
+
+        // Prev circle
+        g.FillEllipse(&btnBg, 308.0f, 22.0f, 28.0f, 28.0f);
+        Gdiplus::PointF prevTri[3] = {{326, 30}, {326, 42}, {317, 36}};
+        g.FillPolygon(&icoW, prevTri, 3);
+        g.FillRectangle(&icoW, 315.0f, 30.0f, 2.2f, 12.0f);
+
+        // Play / Pause circle (highlighted white)
+        g.FillEllipse(&playBg, 342.0f, 18.0f, 34.0f, 34.0f);
+        if (m.isPlaying) {
+            g.FillRectangle(&icoD, 353.5f, 28.5f, 3.6f, 13.0f);
+            g.FillRectangle(&icoD, 360.5f, 28.5f, 3.6f, 13.0f);
+        } else {
+            Gdiplus::PointF pTri[3] = {{355, 28}, {355, 42}, {366, 35}};
+            g.FillPolygon(&icoD, pTri, 3);
+        }
+
+        // Next circle
+        g.FillEllipse(&btnBg, 382.0f, 22.0f, 28.0f, 28.0f);
+        Gdiplus::PointF nextTri[3] = {{391, 30}, {391, 42}, {400, 36}};
+        g.FillPolygon(&icoW, nextTri, 3);
+        g.FillRectangle(&icoW, 400.0f, 30.0f, 2.2f, 12.0f);
     }
 
-    SelectObject(mem, oldFont);
-    SelectObject(mem, oldBrush);
-    SelectObject(mem, oldPen);
-    DeleteObject(fTitle); DeleteObject(fSub); DeleteObject(fBadge);
-    DeleteObject(bgBrush); DeleteObject(borderPen);
+    POINT ptSrc{0, 0};
+    SIZE sz{kHudW, kHudH};
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(hwnd, scrDc, nullptr, &sz, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
 
-    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(hwnd, &ps);
+    SelectObject(memDc, oldBmp);
+    DeleteObject(dib);
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, scrDc);
 }
 
 LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_PAINT) {
-        PaintHudWindow(hwnd);
-        return 0;
-    }
     if (msg == WM_HOTKEY && g_sysCfg) {
         TaurusAudioConfig c = g_sysCfg->Load();
         bool changed = true;
@@ -487,7 +678,7 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == kHkLossless) {
             changed = false;
             StopLossless();
-            FlashOsd("Lossless detenido");
+            FlashOsd("Lossless stopped");
         }
         if (changed) {
             g_sysCfg->Store(c);
@@ -498,12 +689,9 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_LBUTTONDOWN) {
         int x = static_cast<int>(static_cast<short>(LOWORD(lp)));
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        if (x >= rc.right - 88 && x < rc.right - 64) { PushNativeHudCommand("prev"); return 0; }
-        if (x >= rc.right - 60 && x < rc.right - 36) { PushNativeHudCommand("toggle"); return 0; }
-        if (x >= rc.right - 32 && x < rc.right - 8)  { PushNativeHudCommand("next"); return 0; }
-        // Drag window smoothly
+        if (x >= 306 && x < 338) { PushNativeHudCommand("prev"); return 0; }
+        if (x >= 340 && x < 378) { PushNativeHudCommand("toggle"); return 0; }
+        if (x >= 380 && x < 414) { PushNativeHudCommand("next"); return 0; }
         ReleaseCapture();
         SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         return 0;
@@ -514,8 +702,8 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool wantToast = (GetTickCount64() < g_osdExpireTick.load(std::memory_order_acquire));
         bool shouldShow = c.miniHudEnabled || wantToast;
         if (shouldShow) {
+            RenderLayeredHud(hwnd);
             if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            InvalidateRect(hwnd, nullptr, FALSE);
         } else {
             if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
         }
@@ -525,6 +713,10 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartupInput gsi;
+    Gdiplus::GdiplusStartup(&gdiplusToken, &gsi, nullptr);
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = HudWndProc;
@@ -534,17 +726,17 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
     RegisterClassExW(&wc);
 
     int scrW = GetSystemMetrics(SM_CXSCREEN);
-    int hudW = 340, hudH = 58;
-    int x = (scrW - hudW) / 2;
-    int y = 18;
+    int x = (scrW - kHudW) / 2;
+    int y = 20;
 
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
         wc.lpszClassName, L"Taurus HUD", WS_POPUP,
-        x, y, hudW, hudH, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!hwnd) return 1;
-
-    SetLayeredWindowAttributes(hwnd, RGB(1, 2, 3), 232, LWA_COLORKEY | LWA_ALPHA);
+        x, y, kHudW, kHudH, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) {
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+        return 1;
+    }
     g_hudHwnd = hwnd;
 
     bool hkRegistered = false;
@@ -566,7 +758,7 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
         }
     };
 
-    SetTimer(hwnd, 1, 500, nullptr);
+    SetTimer(hwnd, 1, 120, nullptr);
     MSG msg{};
     while (!g_sysStop.load(std::memory_order_acquire)) {
         if (g_sysCfg) syncHotkeys(g_sysCfg->Load().hotkeysEnabled);
@@ -575,14 +767,16 @@ DWORD WINAPI HudAndHotkeysThreadProc(LPVOID) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        Sleep(40);
+        Sleep(35);
     }
 
     syncHotkeys(false);
     KillTimer(hwnd, 1);
     DestroyWindow(hwnd);
     g_hudHwnd = nullptr;
+    if (g_hudCoverBmp) { delete g_hudCoverBmp; g_hudCoverBmp = nullptr; }
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    Gdiplus::GdiplusShutdown(gdiplusToken);
     return 0;
 }
 
@@ -612,6 +806,31 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
         if (now - lastDevTick >= devInterval) {
             PollDeviceAndDucking(enumerator, cfg);
             lastDevTick = now;
+        }
+
+        // Fetch song cover artwork asynchronously for Mini-HUD / OSD Toast
+        if (cfg.miniHudEnabled || cfg.osdToastEnabled) {
+            std::string wantCover;
+            AcquireSRWLockShared(&g_sysLock);
+            if (!g_trackMeta.cover.empty() && g_trackMeta.cover != g_coverUrlLoaded) {
+                wantCover = g_trackMeta.cover;
+            }
+            ReleaseSRWLockShared(&g_sysLock);
+            if (!wantCover.empty()) {
+                std::vector<uint8_t> imgData;
+                if (DownloadUrlBytes(wantCover, imgData)) {
+                    AcquireSRWLockExclusive(&g_sysLock);
+                    g_coverBytes = std::move(imgData);
+                    g_coverUrlLoaded = wantCover;
+                    ReleaseSRWLockExclusive(&g_sysLock);
+                    g_coverRev.fetch_add(1, std::memory_order_release);
+                    if (g_hudHwnd) PostMessageW(g_hudHwnd, WM_USER + 1, 0, 0);
+                } else {
+                    AcquireSRWLockExclusive(&g_sysLock);
+                    g_coverUrlLoaded = wantCover;
+                    ReleaseSRWLockExclusive(&g_sysLock);
+                }
+            }
         }
 
         // #17 Discord RPC updates

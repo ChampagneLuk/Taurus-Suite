@@ -253,7 +253,7 @@ std::string SerializeStateJson(const TaurusAudioConfig& c) {
 
     std::ostringstream os;
     os << "{";
-    os << "\"version\":\"3.0.0\",";
+    os << "\"version\":\"3.1.0\",";
     os << "\"config\":" << SerializeConfigJson(c) << ",";
     os << "\"telemetry\":{"
        << "\"hookInstalled\":" << (t.hookInstalled ? "true" : "false") << ","
@@ -533,6 +533,12 @@ bool ProcessClientBuffer(ClientSlot& slot) {
         } else if (method == "POST" && path == "/api/config") {
             ApplyJsonPatch(body, g_serverCfg, true);
             resp = BuildHttpResponse(200, "OK", "application/json", SerializeStateJson(g_serverCfg->Load()), wantKeepAlive);
+        } else if (method == "POST" && path == "/api/automix") {
+            double f = 0.0, g = 1.0;
+            ExtractJsonNumber(body, "filter", f);
+            ExtractJsonNumber(body, "gain", g);
+            SetAutoMixTransient(static_cast<float>(f), static_cast<float>(g));
+            resp = BuildHttpResponse(200, "OK", "application/json", "{\"ok\":true}", wantKeepAlive);
         } else if (method == "POST" && path == "/api/reset") {
             g_serverCfg->RequestReset();
             resp = BuildHttpResponse(200, "OK", "application/json", SerializeStateJson(g_serverCfg->Load()), wantKeepAlive);

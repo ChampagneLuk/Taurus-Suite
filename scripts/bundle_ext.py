@@ -17,17 +17,18 @@ PARTS = [
     "04_ui_panel.js",
 ]
 
-HEADER = """// Taurus PC Suite v3.0 — All-in-One Spicetify Extension + Native Windows WASAPI Audio Engine
-// Standalone Mode (Windows/macOS/Linux): Lyrics (LRCLIB + Translation/Romanization), Fullscreen,
-// HD Covers, Themes (TaurusGlass/AMOLED/Apple), Wrapped Stats + 10k PlayLog, Custom Tags,
-// True Shuffle, Smart Radio, Blocklist Auto-Skip, A-B Loop, Bookmarks, Playlist Dedup & Backup,
-// Clean Links, SponsorBlock, Mouse Wheel Control, Ambient Sounds (WebAudio fallback), Config Backup.
-// Full Windows Mode (+ version.dll): Lossless FLAC/WAV Replacement, Soulseek Downloader & Batch Queue,
-// Native WASAPI Ambient Mixer, 9-Preset FDN Reverb, Karaoke/Sing, Pitch 432Hz/Varispeed, Spatial,
-// BS2B Crossfeed, 15-Band EQ + AutoEq, 7-Room HRIR Convolver, Multiband/Night/Exciter/Lo-Fi/Sub-Bass,
-// Auto-Ducking, Global Hotkeys, Mini-HUD/OSD, 24-bit WAV Recorder, Discord RPC, OBS Widget,
-// Web Jam + LAN Audio Stream (/stream.wav), RGB/Ambilight Bridge, RAM Trimmer & Cache Cleaner.
-(function taurusPcSuiteV3() {
+HEADER = """// Taurus Suite v3.1 — All-in-One Spicetify Extension + Native Windows WASAPI Audio Engine
+// Standalone Mode (Windows/macOS/Linux): Animated Artwork & Wallpapers (Apple Music + Spotify Canvas + HD Ken Burns),
+// Animated Floating PiP Bar, Synced Lyrics (LRCLIB + Kanji/Hangul/Kana/Cyrillic Romanization + Translation),
+// Cinematic Fullscreen, HD Covers, 5 Themes (TaurusGlass/AMOLED/Apple Dark/Apple Light/Clean),
+// Local Wrapped & 10k PlayLog, Custom Tags, True Shuffle, Smart Radio, Blocklist Auto-Skip, A-B Loop,
+// Bookmarks, Playlist Dedup & Export, Clean Links, SponsorBlock, Wheel Fine Control, Ambient Sounds, Config Backup.
+// Full Windows Mode (+ version.dll): Auto-Lossless FLAC/WAV Replacement, Soulseek Downloader & Real-Disk Queue,
+// Native WASAPI Ambient Mixer, STFT Spectral Karaoke/Vocal Isolation, 9-Preset FDN Reverb, 432Hz Pitch/Varispeed,
+// Spatial, BS2B Crossfeed, 15-Band EQ + AutoEq, 7-Room HRIR Convolver, Multiband/Night/Exciter/Lo-Fi/Sub-Bass,
+// AutoMix DJ Filter, 60 FPS Visualizer, Auto-Ducking, Global Hotkeys, GDI+ Glass Mini-HUD w/ Cover Art,
+// 24-bit WAV Recorder, Discord RPC, OBS Widget, Web Jam + LAN Audio Stream (/stream.wav), RGB Bridge, RAM Trimmer.
+(function taurusPcSuiteV31() {
   "use strict";
 """
 

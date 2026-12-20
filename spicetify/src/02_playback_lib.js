@@ -23,10 +23,7 @@
           }
         } else if (type === "brown") {
           let last = 0;
-          for (let i = 0; i < len; i++) {
-            last = (last + 0.03 * (Math.random() * 2 - 1)) / 1.03;
-            d[i] = last * 3.5;
-          }
+          for (let i = 0; i < len; i++) { last = (last + 0.03 * (Math.random() * 2 - 1)) / 1.03; d[i] = last * 3.5; }
         } else {
           let last = 0;
           for (let i = 0; i < len; i++) {
@@ -44,9 +41,7 @@
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
       ctx = new AC();
-      masterGain = ctx.createGain();
-      masterGain.gain.value = 0;
-      masterGain.connect(ctx.destination);
+      masterGain = ctx.createGain(); masterGain.gain.value = 0; masterGain.connect(ctx.destination);
       const make = (key, bt, ft, freq, q) => {
         const s = ctx.createBufferSource(); s.buffer = createNoiseBuffer(ctx, bt); s.loop = true;
         const f = ctx.createBiquadFilter(); f.type = ft; f.frequency.value = freq; f.Q.value = q;
@@ -62,7 +57,6 @@
 
     function sync() {
       const active = Boolean(local.ambientEnabled && !podcastPaused);
-      // Primary path: Native C++ WASAPI Ambient Mixer inside version.dll (100% reliable!)
       if (state.connected) {
         if (ctx && masterGain) masterGain.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
         pushConfig({
@@ -73,10 +67,9 @@
           ambientOcean: local.ambientLevels.ocean || 0,
           ambientBrown: local.ambientLevels.brown || 0,
           ambientCafe: local.ambientLevels.cafe || 0,
-        });
+        }, false);
         return;
       }
-      // Standalone Spicetify fallback (calibrated louder WebAudio gain)
       if (active) ensureWebAudio();
       if (!ctx || !masterGain) return;
       if (active && ctx.state === "suspended") ctx.resume().catch(() => {});
@@ -113,10 +106,12 @@
   })();
 
   // =========================================================================
-  // LOSSLESS ENGINE + SOULSEEK DOWNLOADER + #16 PLAYLIST BATCH QUEUE
+  // FIXED LOSSLESS AUTO-DETECTION + SOULSEEK DOWNLOADER & BATCH QUEUE
   // =========================================================================
   const losslessMgr = (() => {
-    let lastUri = "", lastProgressMs = 0, matchedFile = "", seekTimer = null, lastSlskJobState = "idle";
+    let lastUri = "", lastProgressMs = 0, matchedFile = "";
+    let songChangeTimer = null, seekTimer = null, retryTimer = null;
+    let lastFilesRefresh = 0, lastSlskJobState = "idle";
 
     function normKey(s) {
       return String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
@@ -128,7 +123,7 @@
     function findLocalMatch(track) {
       if (!track || !track.rawTitle || track.isEpisode || !state.losslessFiles.length) return "";
       const tKey = normKey(track.rawTitle);
-      const aKey = normKey(track.artist.split(",")[0] || "");
+      const aKey = normKey((track.artist || "").split(",")[0] || "");
       if (!tKey) return "";
       let bestName = "", bestScore = -1;
       for (const f of state.losslessFiles) {
@@ -138,7 +133,7 @@
         if (aKey.length >= 2 && fKey.includes(aKey)) sc += 15;
         if (track.durationSec > 0 && f.durationSec > 0) {
           const diff = Math.abs(f.durationSec - track.durationSec);
-          if (diff <= 3) sc += 12; else if (diff <= 10) sc += 5; else if (diff > 22) continue;
+          if (diff <= 3) sc += 12; else if (diff <= 10) sc += 5; else if (diff > 25) continue;
         }
         if (f.name.toLowerCase().endsWith(".flac")) sc += 2;
         if (sc > bestScore) { bestScore = sc; bestName = f.name; }
@@ -155,6 +150,7 @@
         delete d.files;
         state.lossless = { ...state.lossless, ...d };
         state.losslessFiles = files;
+        lastFilesRefresh = Date.now();
       } catch {}
     }
 
@@ -171,8 +167,9 @@
         lastSlskJobState = state.slsk.job?.state || "idle";
         if (prev !== "done" && lastSlskJobState === "done") {
           await refreshFiles();
-          Spicetify.showNotification?.(`Taurus Lossless: ${state.slsk.job.file} listo`);
-          setTimeout(fetchState, 1800); setTimeout(fetchState, 4200);
+          Spicetify.showNotification?.(`Taurus Lossless: ${state.slsk.job.file} ready`);
+          setTimeout(() => fetchState(true), 1800);
+          setTimeout(() => fetchState(true), 4200);
         }
       } catch {
         state.slsk.available = false;
@@ -188,8 +185,9 @@
         });
         if (res.ok) {
           state.lossless = { ...state.lossless, ...(await res.json()) };
-          syncButton(); safeRenderPanel();
-          setTimeout(fetchState, 1600); setTimeout(fetchState, 3800);
+          syncButton(); updateLivePanelIndicators();
+          setTimeout(() => fetchState(true), 1800);
+          setTimeout(() => fetchState(true), 4000);
         }
       } catch {}
     }
@@ -198,7 +196,7 @@
       if (!state.connected) return;
       try {
         const res = await fetch(`${API}/api/lossless/stop`, { method: "POST" });
-        if (res.ok) { state.lossless = { ...state.lossless, ...(await res.json()) }; syncButton(); safeRenderPanel(); }
+        if (res.ok) { state.lossless = { ...state.lossless, ...(await res.json()) }; syncButton(); updateLivePanelIndicators(); }
       } catch {}
     }
 
@@ -218,7 +216,7 @@
     }
 
     async function saveAccount(username, password) {
-      slskBusy = true; slskFeedback = "Verificando con Soulseek..."; renderPanel();
+      slskBusy = true; slskFeedback = "Verifying Soulseek login..."; renderPanel();
       try {
         const res = await fetch(`${SLSK_API}/slsk/account`, {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }),
@@ -226,47 +224,43 @@
         const d = await res.json();
         if (res.ok && d.ok) {
           slskUserDraft = ""; slskPassDraft = "";
-          slskFeedback = `Conectado como ${d.username} (DPAPI)`;
+          slskFeedback = `Connected as ${d.username} (DPAPI encrypted)`;
           await fetchSlsk();
-        } else { slskFeedback = d.error || "No se pudo iniciar sesión."; }
-      } catch { slskFeedback = "Helper Soulseek (puerto 49733) no responde."; }
+        } else { slskFeedback = d.error || "Login failed."; }
+      } catch { slskFeedback = "Soulseek helper (127.0.0.1:49733) not responding."; }
       finally { slskBusy = false; renderPanel(); }
     }
 
     async function logoutAccount() {
-      try { await fetch(`${SLSK_API}/slsk/logout`, { method: "POST" }); slskFeedback = "Sesión cerrada."; await fetchSlsk(); renderPanel(); } catch {}
+      try { await fetch(`${SLSK_API}/slsk/logout`, { method: "POST" }); slskFeedback = "Signed out."; await fetchSlsk(); renderPanel(); } catch {}
     }
 
     async function downloadCurrentTrack() {
       const tr = getCurrentTrack();
-      if (!tr || !tr.rawTitle || tr.isEpisode) { Spicetify.showNotification?.("Reproduce una canción primero", true); return; }
+      if (!tr || !tr.rawTitle || tr.isEpisode) { Spicetify.showNotification?.("Play a song first to download FLAC", true); return; }
       try {
         const res = await fetch(`${SLSK_API}/slsk/download`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ title: tr.rawTitle, artist: tr.artist, durationSec: tr.durationSec, hintSec: tr.positionSec, autoAttach: true }),
         });
         const d = await res.json();
-        slskFeedback = res.ok ? "" : (d.error || "Error al iniciar descarga.");
+        slskFeedback = res.ok ? "" : (d.error || "Download failed to start.");
         await fetchSlsk(); renderPanel();
-      } catch { slskFeedback = "Helper Soulseek no disponible."; renderPanel(); }
+      } catch { slskFeedback = "Soulseek helper unavailable."; renderPanel(); }
     }
 
-    // #16 Enqueue current playlist or album to Soulseek batch queue
     async function enqueueCurrentContext() {
       const tracks = await playlistTools.getActivePlaylistTracks();
-      if (!tracks.length) {
-        Spicetify.showNotification?.("Abre una playlist o cola primero para encolar FLAC", true);
-        return;
-      }
+      if (!tracks.length) { Spicetify.showNotification?.("Open a playlist or queue first", true); return; }
       try {
         const res = await fetch(`${SLSK_API}/slsk/queue`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tracks, maxGb: local.slskMaxGb || 10 }),
+          body: JSON.stringify({ tracks, maxGb: local.slskMaxGb || 0 }),
         });
         const d = await res.json();
-        Spicetify.showNotification?.(d.message || d.error || "Cola actualizada");
+        Spicetify.showNotification?.(d.message || d.error || "Queue updated");
         await fetchSlsk(); renderPanel();
-      } catch { Spicetify.showNotification?.("Helper Soulseek no responde", true); }
+      } catch { Spicetify.showNotification?.("Soulseek helper unavailable", true); }
     }
 
     async function queueAction(act) {
@@ -277,21 +271,45 @@
       try { await fetch(`${SLSK_API}/slsk/cancel`, { method: "POST" }); await fetchSlsk(); renderPanel(); } catch {}
     }
 
-    async function onSongChange() {
-      const tr = getCurrentTrack();
-      lastUri = tr?.uri || "";
-      lastProgressMs = tr?.positionMs || 0;
+    // FIXED: debounced post-track-switch detection + automatic refresh + race-proof retry!
+    function onSongChange() {
+      if (songChangeTimer) { clearTimeout(songChangeTimer); songChangeTimer = null; }
       if (seekTimer) { clearTimeout(seekTimer); seekTimer = null; }
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
       matchedFile = "";
-      if (!tr || tr.isEpisode) {
-        if (state.lossless.active || state.lossless.state === "capturing" || state.lossless.state === "matching") stop();
-        return;
+
+      // Stop old track's active lossless stream immediately so audio never mismatches during switch
+      if (state.connected && (state.lossless.active || state.lossless.state === "playing")) {
+        stop();
       }
-      if (!state.losslessFiles.length && state.connected) await refreshFiles();
-      const hit = findLocalMatch(tr);
-      matchedFile = hit;
-      if (local.autoLossless && hit && state.connected) attachFile(hit, tr.positionSec);
-      else if (state.lossless.active || state.lossless.state === "capturing" || state.lossless.state === "matching") stop();
+
+      songChangeTimer = setTimeout(async () => {
+        songChangeTimer = null;
+        const tr = getCurrentTrack();
+        lastUri = tr?.uri || "";
+        lastProgressMs = tr?.positionMs || 0;
+        if (!tr || tr.isEpisode || !state.connected) return;
+
+        if (!state.losslessFiles.length || (Date.now() - lastFilesRefresh) > 8000) {
+          await refreshFiles();
+        }
+        const hit = findLocalMatch(tr);
+        matchedFile = hit;
+        if (local.autoLossless && hit) {
+          await attachFile(hit, tr.positionSec);
+          // Safety retry if Spotify's audio engine initialized slightly late
+          const targetUri = tr.uri;
+          retryTimer = setTimeout(async () => {
+            retryTimer = null;
+            const cur = getCurrentTrack();
+            if (!cur || cur.uri !== targetUri || !local.autoLossless) return;
+            await fetchState(false);
+            if (!state.lossless.active && state.lossless.state === "idle") {
+              attachFile(hit, cur.positionSec);
+            }
+          }, 2600);
+        }
+      }, 450);
     }
 
     function onProgress(posMs) {
@@ -315,13 +333,112 @@
   })();
 
   // =========================================================================
-  // PLAYBACK TOOLS: #4 AutoMix DJ, #7 Blocklist & True Shuffle, #14 Trim Silence,
-  // #27 A-B Loop, #28 Bookmarks, #30 Stop After Track, #32 Smart Radio
+  // FIXED AUTOMIX DJ (100ms timer + transient /api/automix + Test AutoMix button)
+  // + A-B Loop, Bookmarks, Stop After Track, Trim Silence, Blocklist, True Shuffle
   // =========================================================================
   const djTools = (() => {
     let loopA = null, loopB = null;
-    let automixTriggeredUri = "";
+    let automixTimer = null;
+    let amPhase = "idle"; // idle | outro | intro | test_outro | test_intro
+    let amStatus = "Idle";
+    let amTriggeredUri = "";
+    let amIntroStartMs = 0;
+    let amTestStartMs = 0;
     let lastSilenceSkipAt = 0;
+
+    function pushAutoMix(filter, gain) {
+      if (!state.connected) return;
+      fetch(`${API}/api/automix`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filter, gain }),
+      }).catch(() => {});
+    }
+
+    function resetAutoMixDsp() {
+      amPhase = "idle";
+      amStatus = local.autoMixEnabled ? "Armed (waiting for track end)" : "Off";
+      pushAutoMix(0.0, 1.0);
+    }
+
+    function automixTick() {
+      const tr = getCurrentTrack();
+      if (!tr || !tr.isPlaying) return;
+
+      // Test AutoMix Demo (runs a live 5-second transition immediately!)
+      if (amPhase === "test_outro") {
+        const el = (Date.now() - amTestStartMs) / 1000;
+        const frac = Math.min(1.0, el / 2.6);
+        const flt = Number((frac * 0.82).toFixed(2));
+        const g = Number((1.0 - frac * 0.52).toFixed(2));
+        pushAutoMix(flt, g);
+        amStatus = `Testing Outro HPF (${Math.round(frac * 100)}%)...`;
+        if (el >= 2.6) {
+          amPhase = "test_intro";
+          amIntroStartMs = Date.now();
+          amStatus = "Switching track -> Intro LPF sweep...";
+          try { Spicetify.Player.next(); } catch {}
+        }
+        return;
+      }
+
+      if (amPhase === "test_intro" || amPhase === "intro") {
+        const el = (Date.now() - amIntroStartMs) / 1000;
+        const frac = Math.min(1.0, el / 2.4);
+        const flt = Number((-0.52 * (1.0 - frac)).toFixed(2));
+        const g = Number((0.52 + 0.48 * frac).toFixed(2));
+        pushAutoMix(flt, g);
+        amStatus = `Intro LPF drop-in (${Math.round(frac * 100)}%)`;
+        if (frac >= 1.0) {
+          resetAutoMixDsp();
+          if (isOpen && activeTab === "dj") updateLivePanelIndicators();
+        }
+        return;
+      }
+
+      if (!local.autoMixEnabled || tr.isEpisode || tr.durationMs < 20000) return;
+      const posMs = Spicetify.Player?.getProgress?.() || 0;
+      const remSec = (tr.durationMs - posMs) / 1000;
+      const win = Math.max(3, Math.min(12, local.autoMixSec || 6));
+
+      if (remSec <= win && remSec > 0.2) {
+        amPhase = "outro";
+        const frac = Math.max(0, Math.min(1, 1 - remSec / win));
+        pushAutoMix(Number((frac * 0.82).toFixed(2)), Number((1.0 - frac * 0.50).toFixed(2)));
+        amStatus = `Outro HPF sweep (${remSec.toFixed(1)}s left)`;
+        if (remSec <= 1.0 && amTriggeredUri !== tr.uri) {
+          amTriggeredUri = tr.uri;
+          amPhase = "intro";
+          amIntroStartMs = Date.now();
+          try { Spicetify.Player.next(); } catch {}
+        }
+      } else if (amPhase === "outro") {
+        resetAutoMixDsp();
+      }
+    }
+
+    function ensureAutoMixLoop() {
+      const want = local.autoMixEnabled || amPhase !== "idle";
+      if (want && !automixTimer) automixTimer = setInterval(automixTick, 100);
+      else if (!want && automixTimer) { clearInterval(automixTimer); automixTimer = null; pushAutoMix(0, 1); }
+    }
+
+    function testAutoMixNow() {
+      if (!state.connected) {
+        Spicetify.showNotification?.("Install version.dll for real-time WASAPI AutoMix filter", true);
+        return;
+      }
+      const tr = getCurrentTrack();
+      if (!tr || !tr.isPlaying) {
+        Spicetify.showNotification?.("Play a song first to test AutoMix DJ", true);
+        return;
+      }
+      amPhase = "test_outro";
+      amTestStartMs = Date.now();
+      amStatus = "Testing AutoMix transition...";
+      ensureAutoMixLoop();
+      Spicetify.showNotification?.("AutoMix Test: HPF outro sweep -> next track -> LPF intro drop!");
+      updateLivePanelIndicators();
+    }
 
     function checkBlocklist(tr) {
       if (!tr || tr.isEpisode) return false;
@@ -329,16 +446,14 @@
       const tLow = (tr.rawTitle || "").toLowerCase();
       for (const ba of local.blockedArtists || []) {
         if (ba && aLow.includes(ba.toLowerCase())) {
-          Spicetify.showNotification?.(`Taurus Block: saltado artista "${ba}"`);
-          Spicetify.Player.next();
-          return true;
+          Spicetify.showNotification?.(`Taurus Block: skipped artist "${ba}"`);
+          Spicetify.Player.next(); return true;
         }
       }
       for (const kw of local.blockedKeywords || []) {
         if (kw && tLow.includes(kw.toLowerCase())) {
-          Spicetify.showNotification?.(`Taurus Block: saltada palabra "${kw}"`);
-          Spicetify.Player.next();
-          return true;
+          Spicetify.showNotification?.(`Taurus Block: skipped keyword "${kw}"`);
+          Spicetify.Player.next(); return true;
         }
       }
       return false;
@@ -346,15 +461,13 @@
 
     function onSongChange() {
       loopA = null; loopB = null;
-      automixTriggeredUri = "";
-      if (state.connected && Math.abs(state.config.djFilter) > 0.02) {
-        pushConfig({ djFilter: 0 });
-      }
+      amTriggeredUri = "";
+      if (amPhase !== "intro" && amPhase !== "test_intro") resetAutoMixDsp();
+      ensureAutoMixLoop();
       if (local.stopAfterTrack) {
-        local.stopAfterTrack = false;
-        saveLocalPrefs();
+        local.stopAfterTrack = false; saveLocalPrefs();
         setTimeout(() => { try { Spicetify.Player.pause(); } catch {} }, 120);
-        Spicetify.showNotification?.("Taurus: pausado tras la canción anterior");
+        Spicetify.showNotification?.("Taurus: paused after previous track");
         safeRenderPanel();
         return;
       }
@@ -365,71 +478,40 @@
     function onProgress(posMs) {
       const tr = getCurrentTrack();
       if (!tr || !tr.isPlaying) return;
-
-      // #27 A-B Loop
       if (loopA !== null && loopB !== null && loopB > loopA + 500 && posMs >= loopB) {
         try { Spicetify.Player.seek(loopA); } catch {}
         return;
       }
-
-      // #4 AutoMix DJ (EQ-Swap sweep in last N seconds)
-      if (local.autoMixEnabled && tr.durationMs > 25000 && !tr.isEpisode) {
-        const remSec = (tr.durationMs - posMs) / 1000;
-        const win = Math.max(3, Math.min(12, local.autoMixSec || 6));
-        if (remSec <= win && remSec > 0.3) {
-          const frac = 1 - remSec / win; // 0..1
-          if (state.connected) pushConfig({ djFilter: Number((frac * 0.78).toFixed(2)) });
-          if (remSec <= 1.2 && automixTriggeredUri !== tr.uri) {
-            automixTriggeredUri = tr.uri;
-            try { Spicetify.Player.next(); } catch {}
-          }
-        }
-      }
-
-      // #14 Trim Silence / Hidden Track Skip
       if (state.connected && state.config.trimSilenceEnabled && tr.durationMs > 20000) {
         const sil = state.meters.silenceSec || 0;
         const posSec = posMs / 1000;
         const remSec = (tr.durationMs - posMs) / 1000;
-        if (sil >= (state.config.trimSilenceSec || 3.0) && (Date.now() - lastSilenceSkipAt) > 6000) {
-          if (remSec < 45 && posSec > 15) {
-            lastSilenceSkipAt = Date.now();
-            Spicetify.showNotification?.(`Trim Silence: saltando silencio (${sil.toFixed(1)}s)`);
-            try { Spicetify.Player.next(); } catch {}
-          }
+        if (sil >= (state.config.trimSilenceSec || 3.0) && (Date.now() - lastSilenceSkipAt) > 6000 && remSec < 45 && posSec > 15) {
+          lastSilenceSkipAt = Date.now();
+          Spicetify.showNotification?.(`Trim Silence: skipping dead air (${sil.toFixed(1)}s)`);
+          try { Spicetify.Player.next(); } catch {}
         }
       }
     }
 
-    // #7 True Shuffle (Fisher-Yates over upcoming queue)
     async function trueShuffleQueue() {
       try {
         const q = Spicetify.Queue?.nextTracks || [];
         const uris = q.map((x) => x?.contextTrack?.uri).filter((u) => u && u.startsWith("spotify:track:"));
-        if (uris.length < 2) {
-          Spicetify.showNotification?.("Necesitas al menos 2 canciones en la cola", true);
-          return;
-        }
-        // Fisher-Yates shuffle
+        if (uris.length < 2) { Spicetify.showNotification?.("Need at least 2 tracks in queue", true); return; }
         for (let i = uris.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [uris[i], uris[j]] = [uris[j], uris[i]];
         }
         if (Spicetify.Platform?.PlayerAPI?.clearQueue) await Spicetify.Platform.PlayerAPI.clearQueue();
         await Spicetify.addToQueue(uris.slice(0, 60).map((uri) => ({ uri })));
-        Spicetify.showNotification?.(`True Shuffle: ${Math.min(60, uris.length)} pistas reordenadas (Fisher-Yates)`);
-      } catch {
-        Spicetify.showNotification?.("No se pudo reordenar la cola en esta vista", true);
-      }
+        Spicetify.showNotification?.(`True Shuffle: ${Math.min(60, uris.length)} tracks shuffled (Fisher-Yates)`);
+      } catch { Spicetify.showNotification?.("Could not reshuffle queue here", true); }
     }
 
-    // #32 Smart Radio Queue Generator (filters blocked artists & today's plays)
     async function startSmartRadio() {
       const tr = getCurrentTrack();
-      if (!tr || !tr.uri.startsWith("spotify:track:")) {
-        Spicetify.showNotification?.("Reproduce una canción para generar Smart Radio", true);
-        return;
-      }
+      if (!tr || !tr.uri.startsWith("spotify:track:")) { Spicetify.showNotification?.("Play a song to start Smart Radio", true); return; }
       const id = tr.uri.split(":")[2];
       try {
         const resp = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/recommendations?seed_tracks=${id}&limit=30`);
@@ -441,20 +523,18 @@
           if (!t?.uri || recentUris.has(t.uri)) return false;
           const a = (t.artists || []).map((x) => x.name).join(" ").toLowerCase();
           const nm = (t.name || "").toLowerCase();
-          if (blockedA.some((b) => b && a.includes(b))) return false;
-          if (blockedK.some((k) => k && nm.includes(k))) return false;
-          return true;
+          return !blockedA.some((b) => b && a.includes(b)) && !blockedK.some((k) => k && nm.includes(k));
         });
-        if (!picked.length) { Spicetify.showNotification?.("Sin recomendaciones nuevas disponibles", true); return; }
+        if (!picked.length) { Spicetify.showNotification?.("No fresh recommendations found", true); return; }
         await Spicetify.addToQueue(picked.slice(0, 20).map((t) => ({ uri: t.uri })));
-        Spicetify.showNotification?.(`Smart Radio: ${Math.min(20, picked.length)} pistas frescas añadidas a la cola`);
-      } catch {
-        Spicetify.showNotification?.("API de recomendaciones no disponible en esta sesión", true);
-      }
+        Spicetify.showNotification?.(`Smart Radio: added ${Math.min(20, picked.length)} fresh tracks`);
+      } catch { Spicetify.showNotification?.("Recommendations API unavailable in this session", true); }
     }
 
     return {
       onSongChange, onProgress, trueShuffleQueue, startSmartRadio,
+      ensureAutoMixLoop, testAutoMixNow, resetAutoMixDsp,
+      getAutoMixStatus: () => amStatus,
       setA: () => { loopA = Math.round(Spicetify.Player?.getProgress?.() || 0); safeRenderPanel(); },
       setB: () => { loopB = Math.round(Spicetify.Player?.getProgress?.() || 0); safeRenderPanel(); },
       clearLoop: () => { loopA = null; loopB = null; safeRenderPanel(); },
@@ -463,16 +543,14 @@
   })();
 
   // =========================================================================
-  // #6 LISTENING STATS + #39 EXTENDED 10,000-TRACK PLAY LOG
+  // LISTENING STATS & 10,000-TRACK LOCAL PLAY LOG
   // =========================================================================
   const playStats = (() => {
     let loggedUri = "", startMs = 0, playTimer = null;
 
     function loadLog() {
-      try {
-        const arr = JSON.parse(localStorage.getItem(PLAYLOG_KEY) || "[]");
-        return Array.isArray(arr) ? arr : [];
-      } catch { return []; }
+      try { const a = JSON.parse(localStorage.getItem(PLAYLOG_KEY) || "[]"); return Array.isArray(a) ? a : []; }
+      catch { return []; }
     }
 
     function saveEntry(entry) {
@@ -481,9 +559,7 @@
       if (arr.length > 10000) arr.splice(0, arr.length - 10000);
       try { localStorage.setItem(PLAYLOG_KEY, JSON.stringify(arr)); } catch {}
       if (state.connected) {
-        fetch(`${API}/api/playlog`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(entry),
-        }).catch(() => {});
+        fetch(`${API}/api/playlog`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(entry) }).catch(() => {});
       }
     }
 
@@ -498,10 +574,7 @@
         const cur = getCurrentTrack();
         if (!cur || cur.uri !== uri) return;
         loggedUri = uri;
-        saveEntry({
-          ts: Date.now(), uri: cur.uri, title: cur.rawTitle, artist: cur.artist,
-          durSec: cur.durationSec || 180, lossless: Boolean(state.lossless.active),
-        });
+        saveEntry({ ts: Date.now(), uri: cur.uri, title: cur.rawTitle, artist: cur.artist, durSec: cur.durationSec || 180, lossless: Boolean(state.lossless.active) });
       }, 25000);
     }
 
@@ -514,22 +587,25 @@
         totalSec += Number(e.durSec || 180);
         const tk = `${e.artist} — ${e.title}`;
         byTrack.set(tk, (byTrack.get(tk) || 0) + 1);
-        const ar = (e.artist || "Desconocido").split(",")[0].trim();
+        const ar = (e.artist || "Unknown").split(",")[0].trim();
         byArtist.set(ar, (byArtist.get(ar) || 0) + 1);
         if (e.ts) hours[new Date(e.ts).getHours()]++;
       }
-      const topTracks = [...byTrack.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
-      const topArtists = [...byArtist.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
       let peakHour = 0;
       for (let h = 1; h < 24; h++) if (hours[h] > hours[peakHour]) peakHour = h;
-      return { totalPlays: log.length, totalMins: Math.round(totalSec / 60), topTracks, topArtists, peakHour, recent: log.slice(-40).reverse() };
+      return {
+        totalPlays: log.length, totalMins: Math.round(totalSec / 60),
+        topTracks: [...byTrack.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+        topArtists: [...byArtist.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+        peakHour, recent: log.slice(-40).reverse(),
+      };
     }
 
     return { loadLog, onSongChange, computeSummary };
   })();
 
   // =========================================================================
-  // #18 PLAYLIST DEDUPLICATOR + JSON / CSV / M3U BACKUP
+  // PLAYLIST DEDUPLICATOR & JSON / CSV / M3U BACKUP
   // =========================================================================
   const playlistTools = (() => {
     function activePlaylistUri() {
@@ -543,15 +619,13 @@
       if (plUri && Spicetify.Platform?.PlaylistAPI?.getContents) {
         try {
           const res = await Spicetify.Platform.PlaylistAPI.getContents(plUri, { limit: 500, offset: 0 });
-          const items = res?.items || [];
-          return items.map((it) => ({
+          return (res?.items || []).map((it) => ({
             uri: it.uri, uid: it.uid, title: it.name || "",
             artist: (it.artists || []).map((a) => a.name).join(", "),
             durationSec: Math.round((it.duration?.milliseconds || 0) / 1000),
           })).filter((x) => x.uri && x.title);
         } catch {}
       }
-      // Fallback: current queue tracks
       const q = Spicetify.Queue?.nextTracks || [];
       return q.map((x) => ({
         uri: x?.contextTrack?.uri || "", uid: "",
@@ -563,31 +637,27 @@
 
     async function removeDuplicates() {
       const plUri = activePlaylistUri();
-      if (!plUri) { Spicetify.showNotification?.("Abre una playlist propia primero", true); return; }
+      if (!plUri) { Spicetify.showNotification?.("Open one of your playlists first", true); return; }
       const items = await getActivePlaylistTracks();
-      const seen = new Set();
-      const dups = [];
+      const seen = new Set(), dups = [];
       for (const it of items) {
         const key = `${it.artist.toLowerCase()}::${it.title.toLowerCase()}`;
         if (seen.has(it.uri) || seen.has(key)) dups.push({ uri: it.uri, uid: it.uid });
         else { seen.add(it.uri); seen.add(key); }
       }
-      if (!dups.length) { Spicetify.showNotification?.("Sin canciones duplicadas en esta playlist"); return; }
+      if (!dups.length) { Spicetify.showNotification?.("No duplicate tracks in this playlist"); return; }
       try {
         await Spicetify.Platform.PlaylistAPI.remove(plUri, dups);
-        Spicetify.showNotification?.(`Eliminados ${dups.length} duplicados de la playlist`);
-      } catch {
-        Spicetify.showNotification?.("No tienes permiso de edición en esta playlist", true);
-      }
+        Spicetify.showNotification?.(`Removed ${dups.length} duplicates`);
+      } catch { Spicetify.showNotification?.("No edit permission for this playlist", true); }
     }
 
     async function exportPlaylist(format) {
       const items = await getActivePlaylistTracks();
-      if (!items.length) { Spicetify.showNotification?.("Abre una playlist para exportarla", true); return; }
-      let content = "", mime = "text/plain", ext = format;
-      if (format === "json") {
-        content = JSON.stringify(items, null, 2); mime = "application/json";
-      } else if (format === "csv") {
+      if (!items.length) { Spicetify.showNotification?.("Open a playlist first to export", true); return; }
+      let content = "", mime = "text/plain";
+      if (format === "json") { content = JSON.stringify(items, null, 2); mime = "application/json"; }
+      else if (format === "csv") {
         const esc = (s) => `"${String(s || "").replace(/"/g, '""')}"`;
         content = "Artist,Title,DurationSec,URI\n" + items.map((i) => `${esc(i.artist)},${esc(i.title)},${i.durationSec},${esc(i.uri)}`).join("\n");
         mime = "text/csv";
@@ -597,17 +667,17 @@
       const blob = new Blob([content], { type: mime });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `spotify-playlist-${new Date().toISOString().slice(0, 10)}.${ext}`;
+      a.download = `spotify-playlist-${new Date().toISOString().slice(0, 10)}.${format}`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-      Spicetify.showNotification?.(`Exportadas ${items.length} pistas en .${ext.toUpperCase()}`);
+      Spicetify.showNotification?.(`Exported ${items.length} tracks as .${format.toUpperCase()}`);
     }
 
     return { activePlaylistUri, getActivePlaylistTracks, removeDuplicates, exportPlaylist };
   })();
 
   // =========================================================================
-  // TRACK / WEB JAM / MINI-HUD / DISCORD RPC / OBS / RGB BRIDGE
+  // TRACK / WEB JAM / MINI-HUD / DISCORD RPC / OBS BRIDGE
   // =========================================================================
   const webJamBridge = (() => {
     let stateTimer = null, cmdTimer = null;
@@ -624,7 +694,8 @@
         const qBadge = ll.active ? `LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k` : "";
         const dspBadge = activeFeatureNames().filter((x) => x !== "Lossless").slice(0, 3).join(" · ");
         const payload = {
-          title: tr.title || "Spotify", artist: tr.artist, album: tr.album, cover: tr.cover,
+          title: tr.title || "Spotify", artist: tr.artist, album: tr.album,
+          cover: state.motion.hdCover || tr.cover,
           isPlaying: tr.isPlaying, positionMs: tr.positionMs, durationMs: tr.durationMs,
           volume: typeof Spicetify.Player.getVolume === "function" ? Spicetify.Player.getVolume() : 1,
           lyric: lyricsEngine.currentLine() || "",
@@ -646,8 +717,7 @@
 
     async function pollCommands() {
       if (!state.connected || !window.Spicetify?.Player) return;
-      const needCmd = state.config.webJamEnabled || state.config.miniHudEnabled;
-      if (!needCmd) return;
+      if (!state.config.webJamEnabled && !state.config.miniHudEnabled) return;
       try {
         const res = await fetch(`${API}/api/jam/commands`, { cache: "no-store" });
         if (!res.ok) return;
@@ -662,7 +732,7 @@
             const uri = normalizeTrackUri(cmd.uri);
             if (uri && Spicetify.addToQueue) {
               await Spicetify.addToQueue([{ uri }]);
-              Spicetify.showNotification?.("Web Jam: canción añadida a la cola");
+              Spicetify.showNotification?.("Web Jam: track added to queue");
             }
           }
         }

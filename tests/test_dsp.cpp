@@ -122,7 +122,7 @@ int main() {
         }
     }
 
-    // 3. Verify Karaoke Vocal Remover attenuates centered 1 kHz vocal while keeping 100 Hz bass
+    // 3. Verify STFT Karaoke (0%) suppresses centered vocals AND Isolation (200%) suppresses stereo backing music
     {
         TaurusDspChain chain;
         chain.Configure(48000.0);
@@ -130,23 +130,48 @@ int main() {
         cfg.masterEnabled = true; cfg.reverbEnabled = false;
         cfg.vocalEnabled = true; cfg.vocalLevel = 0.0f; cfg.smoothFadeEnabled = false;
         cfg.generation = 3;
-        std::vector<float> vocOnly(4800 * 2);
-        std::vector<float> bassOnly(4800 * 2);
-        for (int i = 0; i < 4800; ++i) {
+        std::vector<float> vocOnly(9600 * 2);
+        std::vector<float> bassAndSide(9600 * 2);
+        for (int i = 0; i < 9600; ++i) {
             float t = static_cast<float>(i) / 48000.0f;
             float v = 0.5f * std::sin(2.0f * 3.14159265f * 1000.0f * t);
-            float b = 0.5f * std::sin(2.0f * 3.14159265f * 90.0f * t);
+            float b = 0.5f * std::sin(2.0f * 3.14159265f * 85.0f * t);
+            float side = 0.45f * std::sin(2.0f * 3.14159265f * 660.0f * t);
             vocOnly[2 * i] = vocOnly[2 * i + 1] = v;
-            bassOnly[2 * i] = bassOnly[2 * i + 1] = b;
+            bassAndSide[2 * i] = b + side;
+            bassAndSide[2 * i + 1] = b - side;
         }
-        chain.ProcessInterleaved(vocOnly.data(), 4800, 2, cfg, false);
+        chain.ProcessInterleaved(vocOnly.data(), 9600, 2, cfg, false);
         chain.Reset();
-        chain.ProcessInterleaved(bassOnly.data(), 4800, 2, cfg, false);
-        double eVoc = 0.0, eBass = 0.0;
-        for (size_t i = 2000; i < vocOnly.size(); ++i) { eVoc += vocOnly[i] * vocOnly[i]; eBass += bassOnly[i] * bassOnly[i]; }
-        std::printf("Karaoke check: 1kHz centered energy=%.2f vs 90Hz bass energy=%.2f\n", eVoc, eBass);
-        if (!(eVoc < eBass * 0.15 && eBass > 200.0)) {
-            std::fprintf(stderr, "FAIL: Karaoke vocal attenuation ineffective\n");
+        chain.ProcessInterleaved(bassAndSide.data(), 9600, 2, cfg, false);
+        double eVoc = 0.0, eBack = 0.0;
+        for (size_t i = 4000; i < vocOnly.size(); ++i) { eVoc += vocOnly[i] * vocOnly[i]; eBack += bassAndSide[i] * bassAndSide[i]; }
+        std::printf("STFT Karaoke 0%% check: centered 1kHz=%.2f vs bass+stereo=%.2f\n", eVoc, eBack);
+        if (!(eVoc < eBack * 0.03 && eBack > 500.0)) {
+            std::fprintf(stderr, "FAIL: STFT Karaoke vocal suppression insufficient\n");
+            return 1;
+        }
+
+        // Now test 200% Vocal Isolation: centered vocal stays loud, stereo backing + sub-bass suppressed strongly!
+        cfg.vocalLevel = 200.0f; cfg.generation = 4;
+        for (int i = 0; i < 9600; ++i) {
+            float t = static_cast<float>(i) / 48000.0f;
+            float v = 0.45f * std::sin(2.0f * 3.14159265f * 1000.0f * t);
+            float b = 0.45f * std::sin(2.0f * 3.14159265f * 85.0f * t);
+            float side = 0.45f * std::sin(2.0f * 3.14159265f * 660.0f * t);
+            vocOnly[2 * i] = vocOnly[2 * i + 1] = v;
+            bassAndSide[2 * i] = b + side;
+            bassAndSide[2 * i + 1] = b - side;
+        }
+        chain.Reset();
+        chain.ProcessInterleaved(vocOnly.data(), 9600, 2, cfg, false);
+        chain.Reset();
+        chain.ProcessInterleaved(bassAndSide.data(), 9600, 2, cfg, false);
+        eVoc = 0.0; eBack = 0.0;
+        for (size_t i = 4000; i < vocOnly.size(); ++i) { eVoc += vocOnly[i] * vocOnly[i]; eBack += bassAndSide[i] * bassAndSide[i]; }
+        std::printf("STFT Isolation 200%% check: centered 1kHz=%.2f vs bass+stereo=%.2f\n", eVoc, eBack);
+        if (!(eBack < eVoc * 0.05 && eVoc > 500.0)) {
+            std::fprintf(stderr, "FAIL: STFT Vocal Isolation leaked too much backing music\n");
             return 1;
         }
     }

@@ -452,7 +452,7 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     }
     if (g_capState.load(std::memory_order_acquire) != CapFull) {
         g_capState.store(CapIdle, std::memory_order_release);
-        SetStatus("error", "Reproduce la canción al menos 3 segundos para anclar Lossless");
+        SetStatus("error", "Play the track for at least 3 seconds to anchor Lossless");
         return 1;
     }
 
@@ -462,11 +462,11 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
 
     LosslessReader reader;
     if (!reader.Open(fullPath, rate)) {
-        SetStatus("error", "No se pudo decodificar el archivo FLAC/WAV");
+        SetStatus("error", "Could not decode FLAC/WAV file");
         return 1;
     }
     if (reader.outTotalFrames <= capLen) {
-        SetStatus("error", "El archivo FLAC es más corto que la captura");
+        SetStatus("error", "FLAC file is shorter than capture window");
         return 1;
     }
 
@@ -563,7 +563,7 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     int64_t refHi = std::min<int64_t>(static_cast<int64_t>(reader.outTotalFrames) - static_cast<int64_t>(capLen),
                                       static_cast<int64_t>(center) + 48);
     if (refHi < refLo) {
-        SetStatus("no_match", "Posición fuera de rango del archivo FLAC");
+        SetStatus("no_match", "Playback position out of range for FLAC file");
         return 1;
     }
 
@@ -571,7 +571,7 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     std::vector<float> fineL(span), fineR(span), fineMono(span);
     uint32_t gotFine = reader.ReadOut(static_cast<uint64_t>(refLo), span, fineL.data(), fineR.data(), true);
     if (gotFine < capLen) {
-        SetStatus("error", "Lectura incompleta durante ajuste fino");
+        SetStatus("error", "Incomplete FLAC read during fine alignment");
         return 1;
     }
     for (uint32_t i = 0; i < gotFine; ++i) fineMono[i] = 0.5f * (fineL[i] + fineR[i]);
@@ -592,7 +592,7 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
 
     if (bestScore < kMinMatchScore) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "No coincide con la grabación (correlación %.2f < %.2f)", bestScore, kMinMatchScore);
+        snprintf(msg, sizeof(msg), "Track mismatch (correlation %.2f < %.2f)", bestScore, kMinMatchScore);
         SetStatus("no_match", msg);
         return 1;
     }
@@ -624,7 +624,7 @@ DWORD WINAPI AnchorWorkerProc(LPVOID param) {
     if (!wt) {
         delete wjob;
         g_activeWriters.fetch_sub(1, std::memory_order_release);
-        SetStatus("error", "No se pudo iniciar hilo lector FLAC");
+        SetStatus("error", "Could not start FLAC reader thread");
         return 1;
     }
     CloseHandle(wt);
@@ -758,8 +758,12 @@ void SetLosslessSpeed(float speed) {
 
 void NotifyLosslessSourceReset(uint64_t) {
     g_varispeedActive = false;
-    if (g_playing.load(std::memory_order_acquire) || g_capState.load(std::memory_order_acquire) == CapArmed) {
+    // If a track switch fires IAudioClient::Reset right AFTER StartLosslessAnchor armed capture,
+    // restart capture cleanly on the new post-reset stream instead of aborting the anchor!
+    if (g_playing.load(std::memory_order_acquire)) {
         StopLossless();
+    } else if (g_capState.load(std::memory_order_acquire) == CapArmed) {
+        g_capFill.store(0, std::memory_order_release);
     }
 }
 
