@@ -1604,11 +1604,26 @@
           object-fit: cover !important;
           border-radius: inherit !important;
           pointer-events: none !important;
-          z-index: 3 !important;
+          z-index: 10 !important;
+          transform: translateZ(2px) !important;
           opacity: 0;
           transition: opacity 260ms ease;
         }
         .taurus-motion-cover-vid.ready { opacity: 1 !important; }
+        .taurus-cinema-bg-vid {
+          position: absolute !important;
+          inset: 0 !important;
+          width: 100% !important;
+          height: 100% !important;
+          object-fit: cover !important;
+          transform: scale(1.16) !important;
+          filter: blur(32px) saturate(165%) brightness(0.45) !important;
+          pointer-events: none !important;
+          z-index: 0 !important;
+          opacity: 0;
+          transition: opacity 500ms ease;
+        }
+        .taurus-cinema-bg-vid.ready { opacity: 0.96 !important; }
       `;
       document.head.appendChild(st);
     }
@@ -1670,9 +1685,59 @@
     }
 
     function clearAppCoverVideos() {
-      document.querySelectorAll(".taurus-motion-cover-vid").forEach((el) => {
+      document.querySelectorAll(".taurus-motion-cover-vid, .taurus-cinema-bg-vid").forEach((el) => {
         try { el.pause(); el.removeAttribute("src"); el.load(); } catch {}
         el.remove();
+      });
+    }
+
+    function applyCinemaBgVideo() {
+      const bgVidUrl = activeTallVideo || activeSquareVideo;
+      const bgHosts = new Set();
+      document.querySelectorAll('.f5IimFOcWI6VZcJ1ilua, [style*="--cinema-mode-bg-color-from"] > div:first-child').forEach((el) => {
+        if (el.offsetWidth >= 300 && el.offsetHeight >= 200) bgHosts.add(el);
+      });
+
+      if (!local.animatedWallpaper || !bgVidUrl || !bgHosts.size) {
+        document.querySelectorAll(".taurus-cinema-bg-vid").forEach((v) => {
+          try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
+          v.remove();
+        });
+        return;
+      }
+
+      document.querySelectorAll(".taurus-cinema-bg-vid").forEach((v) => {
+        if (!bgHosts.has(v.parentElement)) {
+          try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
+          v.remove();
+        }
+      });
+
+      bgHosts.forEach((host) => {
+        const cs = getComputedStyle(host);
+        if (cs.overflow !== "hidden") host.style.overflow = "hidden";
+        const existing = host.querySelector(":scope > .taurus-cinema-bg-vid");
+        if (existing && existing.dataset.src === bgVidUrl) {
+          if (!document.hidden && existing.paused) existing.play().catch(() => {});
+          return;
+        }
+        if (existing) {
+          try { existing.pause(); existing.removeAttribute("src"); existing.load(); } catch {}
+          existing.remove();
+        }
+        const v = document.createElement("video");
+        v.className = "taurus-cinema-bg-vid";
+        v.autoplay = true;
+        v.loop = true;
+        v.muted = true;
+        v.playsInline = true;
+        v.dataset.src = bgVidUrl;
+        v.addEventListener("loadeddata", () => v.classList.add("ready"), { once: true });
+        v.addEventListener("playing", () => v.classList.add("ready"), { once: true });
+        v.addEventListener("error", () => v.remove(), { once: true });
+        v.src = bgVidUrl;
+        host.appendChild(v);
+        v.play().catch(() => {});
       });
     }
 
@@ -1709,13 +1774,17 @@
     function applyAppCoverVideos() {
       ensureMotionCss();
       const squareUrl = activeSquareVideo || activeTallVideo;
+      applyCinemaBgVideo();
       if (!local.animatedArtwork || !squareUrl) {
-        clearAppCoverVideos();
+        document.querySelectorAll(".taurus-motion-cover-vid").forEach((el) => {
+          try { el.pause(); el.removeAttribute("src"); el.load(); } catch {}
+          el.remove();
+        });
         return;
       }
 
       const targets = new Set();
-      // 1. Known playbar & Now Playing View containers across Spotify Desktop 1.2.x & 1.3.x
+      // 1. Playbar, Now Playing View, AND Spotify Native Fullscreen (Cinema Mode 3D artwork card!)
       const selectors = [
         '[data-testid="cover-art-container"]',
         '[data-testid="cover-art-slot"]',
@@ -1729,16 +1798,22 @@
         '.main-nowPlayingView-coverArtContainer',
         '.main-nowPlayingView-coverArt',
         '[data-testid="NPV_Panel_OpenDiv"] img[src*="scdn.co/image"]',
+        // Spotify Native Fullscreen / Cinema Mode center 3D artwork card
+        '[role="img"][aria-label$=" artwork"] img',
+        '.jJ2WrAc0zo7qrUl1gywD .BGHUeQm5hyByuP4VnuHT',
+        '.BGHUeQm5hyByuP4VnuHT',
+        'img.p9vvoXq64iqrRhC3S2St',
+        '[style*="--cinema-mode-bg-color-from"] img[alt$=" artwork"]',
       ];
       for (const sel of selectors) {
         document.querySelectorAll(sel).forEach((el) => {
           const box = el.tagName === "IMG" ? el.parentElement : el;
-          if (!box || box.closest("#" + PANEL_ID)) return;
+          if (!box || box.closest("#" + PANEL_ID) || box.closest("#" + FULLSCREEN_ID)) return;
           if (box.offsetWidth >= 32 && box.offsetHeight >= 32) targets.add(box);
         });
       }
 
-      // 2. Hash-matched covers in Playbar, Right Sidebar (NPV), and Album/Track Entity Header!
+      // 2. Hash-matched covers in Playbar, Right Sidebar (NPV), Native Fullscreen, and Album/Track Entity Header
       if (activeTrackCoverSuffix) {
         document.querySelectorAll('img[src*="scdn.co/image"]').forEach((img) => {
           if (img.closest("#" + PANEL_ID) || img.closest("#" + FULLSCREEN_ID)) return;
@@ -1767,17 +1842,30 @@
 
     function ensureCoverObserver() {
       if (coverObserver) return;
-      coverObserver = new MutationObserver(() => {
-        if (!local.animatedArtwork || (!activeSquareVideo && !activeTallVideo)) return;
+      const scheduleSync = (delay = 320) => {
+        if (!local.animatedArtwork && !local.animatedWallpaper) return;
+        if (!activeSquareVideo && !activeTallVideo) return;
         if (coverObsTimer) return;
         coverObsTimer = setTimeout(() => {
           coverObsTimer = null;
           applyAppCoverVideos();
-        }, 550);
-      });
+        }, delay);
+      };
+      coverObserver = new MutationObserver(() => scheduleSync(350));
       coverObserver.observe(document.body, { childList: true, subtree: true });
+      // Re-attach immediately when entering/exiting Spotify Native Fullscreen or Cinema Mode transitions
+      document.addEventListener("fullscreenchange", () => {
+        setTimeout(applyAppCoverVideos, 120);
+        setTimeout(applyAppCoverVideos, 650);
+      });
+      window.addEventListener("resize", () => scheduleSync(250));
+      setInterval(() => {
+        if (!document.hidden && (activeSquareVideo || activeTallVideo) && (local.animatedArtwork || local.animatedWallpaper)) {
+          applyAppCoverVideos();
+        }
+      }, 1200);
       document.addEventListener("visibilitychange", () => {
-        document.querySelectorAll(".taurus-motion-cover-vid, #" + BG_VIDEO_ID + " video").forEach((v) => {
+        document.querySelectorAll(".taurus-motion-cover-vid, .taurus-cinema-bg-vid, #" + BG_VIDEO_ID + " video").forEach((v) => {
           if (document.hidden) { try { v.pause(); } catch {} }
           else { v.play().catch(() => {}); }
         });
@@ -2392,6 +2480,8 @@
             covVid.onloadeddata = () => { covVid.style.opacity = "1"; };
             covVid.onplaying = () => { covVid.style.opacity = "1"; };
             covVid.play().catch(() => {});
+          } else if (covVid.paused) {
+            covVid.play().catch(() => {});
           }
         } else if (lastCovSrc) {
           lastCovSrc = ""; covVid.pause(); covVid.removeAttribute("src"); covVid.load(); covVid.style.opacity = "0";
@@ -2406,6 +2496,8 @@
             bgVid.src = wantBgVid;
             bgVid.style.display = "block";
             bgImg.style.display = "none";
+            bgVid.play().catch(() => {});
+          } else if (bgVid.paused) {
             bgVid.play().catch(() => {});
           }
         } else {
