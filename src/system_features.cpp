@@ -275,7 +275,7 @@ DWORD WINAPI RecorderWriterProc(LPVOID) {
     return 0;
 }
 
-// --- F5: Native Discord Rich Presence Pro (album art, Spotify link button, Lossless/DSP badge, optional live lyrics) ---
+// --- Native Discord Rich Presence Pro (verified handshake, album art, Listen button, Lossless/DSP badge, live lyrics) ---
 class DiscordIpcClient {
 public:
     ~DiscordIpcClient() { Disconnect(); }
@@ -286,31 +286,52 @@ public:
             pipe_ = INVALID_HANDLE_VALUE;
         }
         connected_ = false;
+        activeClientId_.clear();
     }
 
     bool IsConnected() const { return connected_; }
 
-    bool Connect() {
-        if (connected_) return true;
-        for (int i = 0; i < 4; ++i) {
+    bool Connect(const std::string& clientId) {
+        std::string cid = clientId.empty() ? std::string("1458014647193047042") : clientId;
+        if (connected_ && activeClientId_ == cid) return true;
+        if (connected_) Disconnect();
+
+        // Scan discord-ipc-0..9 to support Stable, PTB, Canary, and multi-client installs
+        for (int i = 0; i < 10; ++i) {
             wchar_t path[64];
             swprintf_s(path, L"\\\\.\\pipe\\discord-ipc-%d", i);
             HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                pipe_ = h;
-                if (SendFrame(0, "{\"v\":1,\"client_id\":\"1218310480492101723\"}")) {
-                    DrainNonBlocking();
-                    connected_ = true;
-                    return true;
-                }
-                Disconnect();
+            if (h == INVALID_HANDLE_VALUE) continue;
+
+            pipe_ = h;
+            std::string hs = "{\"v\":1,\"client_id\":\"" + JsonEsc(cid) + "\"}";
+            uint32_t respOp = 0;
+            std::string respBody;
+            // Must read & verify op=1 READY (Discord returns op=2 code=4000 and closes pipe on bad Client ID)
+            if (SendFrame(0, hs) && ReadFrameWithTimeout(respOp, respBody, 1500) &&
+                respOp == 1 && respBody.find("\"READY\"") != std::string::npos) {
+                connected_ = true;
+                activeClientId_ = cid;
+                LogPrintf("Discord RPC connected on pipe %d (client_id=%s)", i, cid.c_str());
+                return true;
             }
+            if (!respBody.empty()) {
+                LogPrintf("Discord RPC handshake rejected on pipe %d (op=%u): %s", i, respOp, respBody.substr(0, 180).c_str());
+            }
+            Disconnect();
         }
         return false;
     }
 
-    void UpdateActivity(const TrackMetadata& m, bool showLyrics) {
-        if (!Connect()) return;
+    static std::string EnsureMin2Chars(std::string s, const char* fallback) {
+        if (s.empty()) return fallback;
+        if (s.size() == 1) s.push_back(' ');
+        return s;
+    }
+
+    bool UpdateActivity(const TrackMetadata& m, bool showLyrics, const std::string& clientId) {
+        if (!Connect(clientId)) return false;
+
         std::ostringstream js;
         js.imbue(std::locale::classic());
         int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
@@ -319,38 +340,57 @@ public:
         int64_t startTs = nowSec - static_cast<int64_t>(safePos);
         int64_t endTs = (safeDur > 1.0) ? (startTs + static_cast<int64_t>(safeDur)) : 0;
 
-        std::string details = m.title.empty() ? "Spotify Desktop" : m.title;
+        std::string details = EnsureMin2Chars(Utf8Truncate(m.title, 120), "Spotify Desktop");
         std::string state;
-        if (showLyrics && !m.lyric.empty()) {
-            state = "♪ " + m.lyric;
+        if (showLyrics && m.isPlaying && !m.lyric.empty()) {
+            state = "\xE2\x99\xAA " + m.lyric; // "♪ <lyric>"
         } else {
-            state = m.artist.empty() ? "Taurus Audio Suite" : ("by " + m.artist);
+            state = m.artist.empty() ? "Taurus Audio Suite" : m.artist;
+            if (!m.isPlaying) state += " (Paused)";
             if (!m.qualityBadge.empty()) state += " | " + m.qualityBadge;
             else if (!m.dspBadge.empty()) state += " | " + m.dspBadge;
         }
+        state = EnsureMin2Chars(Utf8Truncate(state, 120), "Taurus Audio Suite");
 
         js << "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" << GetCurrentProcessId() << ",\"activity\":{"
            << "\"type\":2,"
-           << "\"details\":\"" << JsonEsc(Utf8Truncate(details, 120)) << "\","
-           << "\"state\":\"" << JsonEsc(Utf8Truncate(state, 120)) << "\"";
+           << "\"status_display_type\":2,"
+           << "\"details\":\"" << JsonEsc(details) << "\","
+           << "\"state\":\"" << JsonEsc(state) << "\"";
 
-        if (!m.cover.empty() && m.cover.rfind("https://", 0) == 0) {
-            std::string ltext = m.album.empty() ? "Taurus Suite v4.0" : m.album;
+        if (!m.cover.empty() && m.cover.rfind("https://", 0) == 0 && m.cover.size() <= 250) {
+            std::string ltext = m.album.empty() ? "Taurus Suite" : m.album;
             if (!m.qualityBadge.empty()) ltext += " · " + m.qualityBadge;
             else if (!m.dspBadge.empty()) ltext += " · " + m.dspBadge;
-            js << ",\"assets\":{\"large_image\":\"" << JsonEsc(Utf8Truncate(m.cover, 240)) << "\","
-               << "\"large_text\":\"" << JsonEsc(Utf8Truncate(ltext, 120)) << "\"}";
+            js << ",\"assets\":{\"large_image\":\"" << JsonEsc(m.cover) << "\","
+               << "\"large_text\":\"" << JsonEsc(EnsureMin2Chars(Utf8Truncate(ltext, 120), "Taurus Suite")) << "\"}";
         }
-        if (!m.trackUrl.empty() && m.trackUrl.rfind("https://open.spotify.com/", 0) == 0) {
-            js << ",\"buttons\":[{\"label\":\"Listen on Spotify\",\"url\":\"" << JsonEsc(Utf8Truncate(m.trackUrl, 200)) << "\"}]";
+        if (!m.trackUrl.empty() && m.trackUrl.rfind("https://open.spotify.com/", 0) == 0 && m.trackUrl.size() <= 200) {
+            js << ",\"buttons\":[{\"label\":\"Listen on Spotify\",\"url\":\"" << JsonEsc(m.trackUrl) << "\"}]";
         }
         if (m.isPlaying && endTs > startTs) {
             js << ",\"timestamps\":{\"start\":" << startTs << ",\"end\":" << endTs << "}";
         }
         js << "}},\"nonce\":\"taurus-" << ++nonce_ << "\"}";
 
-        if (!SendFrame(1, js.str())) Disconnect();
-        else DrainNonBlocking();
+        if (!SendFrame(1, js.str())) {
+            Disconnect();
+            return false;
+        }
+        uint32_t respOp = 0;
+        std::string respBody;
+        if (ReadFrameWithTimeout(respOp, respBody, 800)) {
+            if (respOp == 2) {
+                LogPrintf("Discord RPC closed pipe after SET_ACTIVITY: %s", respBody.substr(0, 180).c_str());
+                Disconnect();
+                return false;
+            }
+            if (respBody.find("\"evt\":\"ERROR\"") != std::string::npos) {
+                LogPrintf("Discord RPC SET_ACTIVITY error: %s", respBody.substr(0, 220).c_str());
+                return false;
+            }
+        }
+        return true;
     }
 
     void ClearActivity() {
@@ -359,7 +399,13 @@ public:
         js.imbue(std::locale::classic());
         js << "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" << GetCurrentProcessId()
            << ",\"activity\":null},\"nonce\":\"taurus-clr-" << ++nonce_ << "\"}";
-        if (!SendFrame(1, js.str())) Disconnect();
+        if (!SendFrame(1, js.str())) {
+            Disconnect();
+            return;
+        }
+        uint32_t op = 0;
+        std::string body;
+        ReadFrameWithTimeout(op, body, 300);
     }
 
 private:
@@ -372,18 +418,40 @@ private:
         return true;
     }
 
-    void DrainNonBlocking() {
-        for (int iter = 0; iter < 8; ++iter) {
+    bool ReadExact(void* dst, DWORD need, uint32_t timeoutMs) {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        DWORD got = 0;
+        uint64_t deadline = GetTickCount64() + timeoutMs;
+        while (got < need) {
+            if (pipe_ == INVALID_HANDLE_VALUE) return false;
             DWORD avail = 0;
-            if (pipe_ == INVALID_HANDLE_VALUE || !PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
-            char sink[2048];
+            if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) return false;
+            if (avail == 0) {
+                if (GetTickCount64() >= deadline) return false;
+                Sleep(15);
+                continue;
+            }
             DWORD rd = 0;
-            if (!ReadFile(pipe_, sink, std::min<DWORD>(avail, sizeof(sink)), &rd, nullptr) || rd == 0) break;
+            if (!ReadFile(pipe_, p + got, std::min<DWORD>(need - got, avail), &rd, nullptr) || rd == 0) return false;
+            got += rd;
         }
+        return true;
+    }
+
+    bool ReadFrameWithTimeout(uint32_t& outOp, std::string& outBody, uint32_t timeoutMs) {
+        uint32_t hdr[2]{};
+        if (!ReadExact(hdr, 8, timeoutMs)) return false;
+        outOp = hdr[0];
+        uint32_t len = hdr[1];
+        if (len > 65536) return false;
+        outBody.assign(len, '\0');
+        if (len > 0 && !ReadExact(outBody.data(), len, timeoutMs)) return false;
+        return true;
     }
 
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
     bool connected_ = false;
+    std::string activeClientId_;
     uint32_t nonce_ = 0;
 };
 
@@ -1200,8 +1268,10 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
                      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
 
     DiscordIpcClient discord;
-    uint64_t lastRpcRev = 0;
     uint64_t lastRpcTick = 0;
+    std::string lastRpcSig;
+    std::string lastRpcLyric;
+    int64_t lastRpcStartTs = 0;
     uint64_t lastDevTick = 0;
     uint64_t lastCacheTick = 0;
     uint64_t lastGameTick = 0;
@@ -1279,20 +1349,37 @@ DWORD WINAPI SystemWorkerProc(LPVOID) {
             }
         }
 
-        // F5: Discord Rich Presence Pro
+        // Discord Rich Presence Pro (change-gated + respects Discord's 5 updates / 20s IPC rate limit)
         if (cfg.discordRpcEnabled) {
-            uint64_t rev = g_trackRev.load(std::memory_order_acquire);
-            if (rev != lastRpcRev || (now - lastRpcTick) > 15000) {
-                AcquireSRWLockShared(&g_sysLock);
-                TrackMetadata m = g_trackMeta;
-                ReleaseSRWLockShared(&g_sysLock);
-                if (!m.title.empty()) discord.UpdateActivity(m, cfg.discordShowLyrics);
-                lastRpcRev = rev;
-                lastRpcTick = now;
+            AcquireSRWLockShared(&g_sysLock);
+            TrackMetadata m = g_trackMeta;
+            ReleaseSRWLockShared(&g_sysLock);
+            if (!m.title.empty()) {
+                std::string cid(cfg.discordClientId);
+                std::string sig = cid + "|" + m.title + "|" + m.artist + "|" + m.album + "|" +
+                                  m.cover + "|" + m.trackUrl + "|" + m.qualityBadge + "|" + m.dspBadge + "|" +
+                                  (m.isPlaying ? "1" : "0") + "|" + (cfg.discordShowLyrics ? "1" : "0");
+                int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+                int64_t curStart = nowSec - static_cast<int64_t>(std::isfinite(m.positionSec) ? std::max(0.0, m.positionSec) : 0.0);
+                bool majorChange = (sig != lastRpcSig) || (m.isPlaying && lastRpcStartTs > 0 && std::llabs(curStart - lastRpcStartTs) >= 3);
+                bool lyricChange = cfg.discordShowLyrics && m.isPlaying && (m.lyric != lastRpcLyric) && ((now - lastRpcTick) >= 4200);
+                bool retryOrHeartbeat = (!discord.IsConnected() && (now - lastRpcTick) >= 4000) ||
+                                        (discord.IsConnected() && (now - lastRpcTick) >= 20000);
+                if (majorChange || lyricChange || retryOrHeartbeat) {
+                    if (discord.UpdateActivity(m, cfg.discordShowLyrics, cid)) {
+                        lastRpcSig = std::move(sig);
+                        lastRpcLyric = m.lyric;
+                        lastRpcStartTs = m.isPlaying ? curStart : 0;
+                    }
+                    lastRpcTick = now;
+                }
             }
         } else if (discord.IsConnected()) {
             discord.ClearActivity();
             discord.Disconnect();
+            lastRpcSig.clear();
+            lastRpcLyric.clear();
+            lastRpcStartTs = 0;
         }
         AcquireSRWLockExclusive(&g_sysLock);
         g_discordConnected = discord.IsConnected();

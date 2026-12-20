@@ -149,6 +149,22 @@ TaurusAudioConfig AtomicAudioConfig::Sanitize(TaurusAudioConfig c) {
     c.outputGainDb      = ClampVal(c.outputGainDb, -12.0f, 6.0f);
     c.duckAmountDb      = ClampVal(c.duckAmountDb, -24.0f, -3.0f);
     c.windowBackdropMode = ClampInt(c.windowBackdropMode, 0, 3);
+
+    // Sanitize Discord Application Client ID (must be 16..22 ASCII digits; fallback to verified Spotify RPC app)
+    char cleanCid[32]{};
+    size_t cj = 0;
+    for (size_t i = 0; i < 31 && c.discordClientId[i] != '\0'; ++i) {
+        if (c.discordClientId[i] >= '0' && c.discordClientId[i] <= '9') {
+            cleanCid[cj++] = c.discordClientId[i];
+        }
+    }
+    if (cj < 16 || cj > 22) {
+        static constexpr char kDefCid[] = "1458014647193047042";
+        std::memcpy(c.discordClientId, kDefCid, sizeof(kDefCid));
+    } else {
+        cleanCid[cj] = '\0';
+        std::memcpy(c.discordClientId, cleanCid, sizeof(cleanCid));
+    }
     return c;
 }
 

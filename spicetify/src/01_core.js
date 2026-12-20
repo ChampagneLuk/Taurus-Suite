@@ -245,7 +245,7 @@
       balance: 0, outputGainDb: 0,
       webJamEnabled: false, lanStreamEnabled: false, hotkeysEnabled: true,
       duckEnabled: false, duckAmountDb: -12, miniHudEnabled: false, osdToastEnabled: false,
-      discordRpcEnabled: false, discordShowLyrics: false, ramTrimmerEnabled: true,
+      discordRpcEnabled: false, discordShowLyrics: false, discordClientId: "1458014647193047042", ramTrimmerEnabled: true,
       gamingModeEnabled: false, wallpaperSyncEnabled: false, windowBackdropMode: 0,
       windowAccentBorder: false, taskbarProgressEnabled: true,
     },
@@ -325,15 +325,16 @@
     const isEpisode = item.type === "episode" || uri.startsWith("spotify:episode:");
     const rawTitle = meta.title || item.name || "";
     const artist = meta.artist_name || (item.artists || []).map((a) => a.name).join(", ") || "";
-    const album = meta.album_title || "";
+    const album = meta.album_title || item.album?.name || "";
     const albumUri = meta.album_uri || item.album?.uri || "";
     const contextUri = window.Spicetify?.Player?.data?.context?.uri || "";
-    let cover = meta.image_xlarge_url || meta.image_url || "";
+    let cover = meta.image_xlarge_url || meta.image_url || item.album?.images?.[0]?.url || "";
     if (cover.startsWith("spotify:image:")) cover = "https://i.scdn.co/image/" + cover.slice("spotify:image:".length);
     const canvasUrl = (String(meta["canvas.type"] || "").toLowerCase().includes("video") && meta["canvas.url"]) ? String(meta["canvas.url"]) : "";
     const durationMs = Math.round(Spicetify.Player.getDuration?.() || 0);
     const positionMs = Math.round(Spicetify.Player.getProgress?.() || 0);
-    const trackId = uri.startsWith("spotify:track:") ? uri.split(":")[2] : "";
+    const rawId = uri.startsWith("spotify:track:") ? (uri.split(":")[2] || "").split("?")[0] : "";
+    const trackId = /^[A-Za-z0-9]{22}$/.test(rawId) ? rawId : "";
     const trackUrl = trackId ? `https://open.spotify.com/track/${trackId}` : "";
     return {
       uri, trackId, trackUrl, albumUri, contextUri, isEpisode, rawTitle,
@@ -416,7 +417,7 @@
     }, { passive: false, capture: true });
   }
 
-  // ---- Themes, G3 Theme Studio, L6 5 Layout Presets, O1 Modular Bloat Cleaner ----
+  // ---- Themes, Theme Studio, Layout Presets, Modular Bloat Cleaner ----
   function buildThemeStudioCss() {
     const ts = local.themeStudio;
     if (!ts || !ts.enabled) return "";
@@ -767,6 +768,7 @@
     const prevLlState = state.lossless.state;
     const prevLlActive = state.lossless.active;
     const prevRec = state.system.recording;
+    const prevDiscord = state.system.discordConnected;
     const prevGame = state.system.gamingFullscreenActive;
     const prevJobState = state.slsk.job?.state;
     const prevJobProg = Math.round((state.slsk.job?.progress || 0) * 100);
@@ -822,6 +824,7 @@
       prevLlState !== state.lossless.state ||
       prevLlActive !== state.lossless.active ||
       prevRec !== state.system.recording ||
+      prevDiscord !== state.system.discordConnected ||
       (activeTab === "lossless" && (prevJobState !== state.slsk.job?.state || prevJobProg !== Math.round((state.slsk.job?.progress || 0) * 100)));
 
     if (structuralChange) safeRenderPanel();

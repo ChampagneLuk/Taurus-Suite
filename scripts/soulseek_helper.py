@@ -3593,7 +3593,207 @@ def notify_engine_attach(filename: str, hint_sec: float):
                 pass
 
 
+class AutoEqWebClient:
+    """Live searchable client for the official jaakkopasanen/AutoEq database (~8,850+ headphone/IEM curves)."""
+
+    INDEX_URL = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/INDEX.md"
+    RESULTS_BASE = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/"
+    INDEX_TTL_SEC = 7 * 86400
+    PREFERRED_SOURCES = {
+        "oratory1990": 95,
+        "crinacle": 75,
+        "rtings": 60,
+        "innerfidelity": 45,
+        "headphone.com": 38,
+        "jaakkopasanen": 35,
+        "reference audio analyzer": 20,
+    }
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = []
+        self._loaded_at = 0.0
+        self._cache_path = os.path.join(get_config_dir(), "autoeq_index_cache.json")
+        self._txt_dir = os.path.join(get_config_dir(), "autoeq_cache")
+        os.makedirs(self._txt_dir, exist_ok=True)
+
+    @staticmethod
+    def parse_index_markdown(md_text: str):
+        entries = []
+        # Match nested parentheses inside model paths (e.g. `1MORE%20Aero%20(ANC%20Off)`) before closing `) by ...`
+        line_re = re.compile(r"^\s*-\s+\[(.+?)\]\(\./(.+)\)(?:\s+by\s+(.+))?$")
+        for line in md_text.splitlines():
+            m = line_re.match(line)
+            if not m:
+                continue
+            name = m.group(1).strip()
+            rel = m.group(2).strip()
+            source = (m.group(3) or "").strip()
+            if not name or not rel or ".." in rel or "://" in rel:
+                continue
+            entries.append({"name": name, "relPath": rel, "source": source})
+        return entries
+
+    def _load_disk_cache(self):
+        try:
+            if not os.path.isfile(self._cache_path):
+                return False
+            with open(self._cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entries = data.get("entries")
+            at = float(data.get("at") or 0)
+            if isinstance(entries, list) and len(entries) > 500:
+                self._entries = entries
+                self._loaded_at = at
+                return (time.time() - at) < self.INDEX_TTL_SEC
+        except Exception:
+            pass
+        return False
+
+    def _save_disk_cache(self):
+        try:
+            tmp = self._cache_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"at": self._loaded_at, "entries": self._entries}, f, ensure_ascii=False)
+            os.replace(tmp, self._cache_path)
+        except Exception:
+            pass
+
+    def ensure_index(self, force_refresh: bool = False):
+        with self._lock:
+            now = time.time()
+            if not force_refresh and self._entries and (now - self._loaded_at) < self.INDEX_TTL_SEC:
+                return len(self._entries), ""
+            if not force_refresh and not self._entries and self._load_disk_cache():
+                return len(self._entries), ""
+
+        try:
+            req = urllib.request.Request(self.INDEX_URL, headers={"User-Agent": "TaurusSuite/4.0"})
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            parsed = self.parse_index_markdown(raw)
+            if len(parsed) > 100:
+                with self._lock:
+                    self._entries = parsed
+                    self._loaded_at = time.time()
+                    self._save_disk_cache()
+                return len(parsed), ""
+            return len(self._entries), "AutoEQ index returned unexpectedly few entries"
+        except Exception as e:
+            with self._lock:
+                if self._entries:
+                    return len(self._entries), ""
+            return 0, f"Could not reach AutoEQ online database: {e}"
+
+    def search(self, query: str, limit: int = 30):
+        total, err = self.ensure_index(False)
+        q = (query or "").strip().lower()
+        tokens = [t for t in re.split(r"[\s\-_/]+", q) if t]
+        limit = max(1, min(60, int(limit or 30)))
+
+        with self._lock:
+            pool = list(self._entries)
+
+        if not pool:
+            return {"ok": False, "error": err or "AutoEQ index unavailable", "totalIndexed": 0, "results": []}
+
+        scored = []
+        for ent in pool:
+            nl = ent["name"].lower()
+            sl = ent["source"].lower()
+            hay = nl + " " + sl
+            if tokens and not all(tok in hay for tok in tokens):
+                continue
+            score = 0
+            if q:
+                if nl == q:
+                    score += 600
+                elif nl.startswith(q):
+                    score += 240
+                elif q in nl:
+                    score += 120
+                else:
+                    score += 40
+            for pref_src, bonus in self.PREFERRED_SOURCES.items():
+                if pref_src in sl:
+                    score += bonus
+                    break
+            score -= min(40, len(nl) // 3)
+            scored.append((score, ent))
+
+        scored.sort(key=lambda x: (-x[0], x[1]["name"].lower()))
+        return {
+            "ok": True,
+            "totalIndexed": total,
+            "results": [x[1] for x in scored[:limit]],
+        }
+
+    @staticmethod
+    def _validate_rel_path(rel_path: str) -> str:
+        rel = (rel_path or "").strip().lstrip("/")
+        if rel.startswith("./"):
+            rel = rel[2:]
+        dec = urllib.parse.unquote(rel)
+        if not rel or len(rel) > 400 or ".." in dec or "\\" in dec or "\x00" in dec or "://" in dec:
+            return ""
+        return rel
+
+    def fetch_profile(self, rel_path: str, name: str = ""):
+        rel = self._validate_rel_path(rel_path)
+        if not rel:
+            return {"ok": False, "error": "Invalid AutoEQ profile path."}
+        leaf = rel.rsplit("/", 1)[-1]
+        if not leaf:
+            return {"ok": False, "error": "Malformed AutoEQ profile path."}
+
+        cache_key = hashlib.sha1(rel.encode("utf-8")).hexdigest()
+        cache_file = os.path.join(self._txt_dir, f"{cache_key}.json")
+        if os.path.isfile(cache_file):
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    cached = json.load(f)
+                if cached.get("rawText"):
+                    cached["ok"] = True
+                    cached["cached"] = True
+                    return cached
+            except Exception:
+                pass
+
+        # AutoEQ stores `<Model> ParametricEQ.txt` (preferred 10-band biquad PEQ) and `<Model> GraphicEQ.txt`.
+        candidates = [
+            ("peq", f"{self.RESULTS_BASE}{rel}/{leaf}%20ParametricEQ.txt"),
+            ("graphic", f"{self.RESULTS_BASE}{rel}/{leaf}%20GraphicEQ.txt"),
+        ]
+        last_err = "Profile file not found in AutoEQ repository."
+        for fmt, url in candidates:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "TaurusSuite/4.0"})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    txt = resp.read().decode("utf-8", "replace")
+                if txt.strip():
+                    out = {
+                        "ok": True,
+                        "name": name or urllib.parse.unquote(leaf),
+                        "format": fmt,
+                        "rawText": txt,
+                        "sourceUrl": url,
+                        "cached": False,
+                    }
+                    try:
+                        tmp = cache_file + ".tmp"
+                        with open(tmp, "w", encoding="utf-8") as f:
+                            json.dump(out, f, ensure_ascii=False)
+                        os.replace(tmp, cache_file)
+                    except Exception:
+                        pass
+                    return out
+            except Exception as e:
+                last_err = str(e)
+        return {"ok": False, "error": f"Failed to download AutoEQ curve: {last_err}"}
+
+
 MANAGER = DownloadManager()
+AUTOEQ_WEB = AutoEqWebClient()
 
 
 def _resolve_cors_origin(origin: str) -> str:
@@ -3843,6 +4043,10 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             self._send_json(200, TUNNEL.status(), allowed)
         elif parsed.path == "/system/check-update":
             self._send_json(200, check_github_update(), allowed)
+        elif parsed.path == "/autoeq/search":
+            q = (qs.get("q") or [""])[0]
+            lim = _safe_int((qs.get("limit") or ["30"])[0], 30)
+            self._send_json(200, AUTOEQ_WEB.search(q, lim), allowed)
         else:
             self._send_json(404, {"error": "not_found"}, allowed)
 
@@ -3990,6 +4194,9 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 400, res, allowed)
         elif path == "/system/repair":
             self._send_json(200, run_auto_repair(), allowed)
+        elif path == "/autoeq/fetch":
+            res = AUTOEQ_WEB.fetch_profile(str(data.get("relPath") or ""), str(data.get("name") or ""))
+            self._send_json(200 if res.get("ok") else 400, res, allowed)
         else:
             self._send_json(404, {"error": "not_found"}, allowed)
 
@@ -4116,11 +4323,20 @@ def run_self_test():
             if os.path.exists(p):
                 os.remove(p)
 
-    # 9. K5 Plain text playlist parser + O4 auto-repair
+    # 9. Plain text playlist parser + auto-repair + AutoEQ web index parser/path guard
     pl = parse_universal_playlist("", "1. Daft Punk - Digital Love\n2. Radiohead - Reckoner")
     assert pl["ok"] and len(pl["tracks"]) == 2 and pl["tracks"][0]["artist"] == "Daft Punk"
     rep = run_auto_repair()
     assert rep["ok"]
+    ae_sample = (
+        "- [Sennheiser HD 650](./oratory1990/over-ear/Sennheiser%20HD%20650) by oratory1990 on GRAS\n"
+        "- [1MORE Aero (ANC Off)](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)) by HypetheSonics on GRAS\n"
+        "- [Bad](../etc/passwd) by bad"
+    )
+    ae_parsed = AutoEqWebClient.parse_index_markdown(ae_sample)
+    assert len(ae_parsed) == 2 and ae_parsed[1]["relPath"].endswith("(ANC%20Off)")
+    assert AutoEqWebClient._validate_rel_path("../secret") == ""
+    assert AutoEqWebClient._validate_rel_path("oratory1990/over-ear/Sennheiser%20HD%20650") != ""
 
     print("ALL TAURUS SUITE v4.0 PYTHON HELPER UNIT TESTS PASSED")
 

@@ -3,7 +3,7 @@
   // - Custom Inline Liquid Glass Modal (FIXES AutoEQ Copy/Paste + replaces ALL window.prompt!)
   // - A1/N3 AutoEQ 30+ Headphone DB & Dual GraphicEQ/ParametricEQ/REW Parser
   // - A8 Per-Track/Album/Playlist DSP Auto-Profiles
-  // - C6 Blind ABX Lossless Comparator (Exact Binomial p-value)
+  // - Blind ABX Lossless Comparator (Exact Binomial p-value)
   // - E3 Tap-to-Sync LRC Editor, E5 HD Lyric Card Generator (1:1 & 9:16 PNG)
   // - G1 Global Command Palette (Ctrl+K), J3 Live Chord Detector, J4 Tap Tempo
   // - N1 Real-Time Webcam Head-Tracking Spatial Audio, O5 Multi-Profile Switcher
@@ -217,6 +217,157 @@
       saveLocalPrefs();
       pushConfig({ peqEnabled: entry.b.length > 0, peqPreampDb: entry.pre || 0, peqBands: bands });
       Spicetify.showNotification?.(`AutoEQ PEQ applied: ${entry.name}`);
+    }
+
+    // Live AutoEQ Online Search & Fetch (8,850+ official jaakkopasanen/AutoEq profiles via helper OR direct GitHub fallback)
+    const AUTOEQ_INDEX_URL = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/INDEX.md";
+    const AUTOEQ_RAW_BASE = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/";
+    let autoEqWebIndex = null;
+    let autoEqWebLoading = null;
+
+    function parseAutoEqIndexMarkdown(mdText) {
+      const out = [];
+      // Match nested parentheses inside model paths (e.g. `(ANC%20Off)`) before closing `) by ...`
+      const lineRe = /^\s*-\s+\[(.+?)\]\(\.\/(.+)\)(?:\s+by\s+(.+))?$/;
+      for (const line of String(mdText || "").split(/\r?\n/)) {
+        const m = line.match(lineRe);
+        if (!m) continue;
+        const name = m[1].trim(), relPath = m[2].trim(), source = (m[3] || "").trim();
+        if (!name || !relPath || relPath.includes("..") || relPath.includes("://")) continue;
+        out.push({ name, relPath, source });
+      }
+      return out;
+    }
+
+    async function ensureDirectAutoEqIndex() {
+      if (Array.isArray(autoEqWebIndex) && autoEqWebIndex.length > 100) return autoEqWebIndex;
+      if (autoEqWebLoading) return autoEqWebLoading;
+      autoEqWebLoading = (async () => {
+        try {
+          const r = await fetch(AUTOEQ_INDEX_URL);
+          if (!r.ok) return [];
+          const txt = await r.text();
+          autoEqWebIndex = parseAutoEqIndexMarkdown(txt);
+          return autoEqWebIndex;
+        } catch {
+          return [];
+        } finally {
+          autoEqWebLoading = null;
+        }
+      })();
+      return autoEqWebLoading;
+    }
+
+    function rankAutoEqList(pool, query, limit = 25) {
+      const q = String(query || "").trim().toLowerCase();
+      const tokens = q.split(/[\s\-_/]+/).filter(Boolean);
+      const pref = [
+        ["oratory1990", 95], ["crinacle", 75], ["rtings", 60],
+        ["innerfidelity", 45], ["headphone.com", 38], ["jaakkopasanen", 35],
+      ];
+      const scored = [];
+      for (const ent of pool) {
+        const nl = ent.name.toLowerCase(), sl = (ent.source || "").toLowerCase();
+        const hay = `${nl} ${sl}`;
+        if (tokens.length && !tokens.every((t) => hay.includes(t))) continue;
+        let sc = 0;
+        if (q) {
+          if (nl === q) sc += 600;
+          else if (nl.startsWith(q)) sc += 240;
+          else if (nl.includes(q)) sc += 120;
+          else sc += 40;
+        }
+        for (const [k, bonus] of pref) { if (sl.includes(k)) { sc += bonus; break; } }
+        sc -= Math.min(40, Math.floor(nl.length / 3));
+        scored.push([sc, ent]);
+      }
+      scored.sort((a, b) => (b[0] - a[0]) || a[1].name.localeCompare(b[1].name));
+      return scored.slice(0, limit).map((x) => x[1]);
+    }
+
+    async function searchAutoEqWeb(query, limit = 25) {
+      const q = String(query || "").trim();
+      // 1. Try fast local Python helper cache (0-5 ms after first index load)
+      if (state.slsk.available) {
+        try {
+          const r = await fetch(`${SLSK_API}/autoeq/search?q=${encodeURIComponent(q)}&limit=${limit}`);
+          if (r.ok) {
+            const d = await r.json();
+            if (d.ok && Array.isArray(d.results)) {
+              return { ok: true, source: "web", totalIndexed: d.totalIndexed || 0, results: d.results };
+            }
+          }
+        } catch {}
+      }
+      // 2. Direct browser fallback to official AutoEQ GitHub index (works even in Standalone Mode!)
+      const pool = await ensureDirectAutoEqIndex();
+      if (pool.length > 0) {
+        return { ok: true, source: "web", totalIndexed: pool.length, results: rankAutoEqList(pool, q, limit) };
+      }
+      // 3. Offline fallback to built-in presets
+      const localHits = AUTOEQ_DB
+        .filter((hp) => !q || hp.name.toLowerCase().includes(q.toLowerCase()))
+        .slice(0, limit)
+        .map((hp) => ({ name: hp.name, source: "Built-in Offline", builtin: hp }));
+      return { ok: true, source: "offline", totalIndexed: AUTOEQ_DB.length, results: localHits };
+    }
+
+    async function fetchAndApplyAutoEqWeb(entry) {
+      if (!entry) return false;
+      if (entry.builtin) { applyAutoEqProfile(entry.builtin); return true; }
+      const rel = String(entry.relPath || "").trim().replace(/^\.?\//, "");
+      if (!rel || rel.includes("..") || rel.includes("://")) {
+        Spicetify.showNotification?.("Invalid AutoEQ profile path", true);
+        return false;
+      }
+      Spicetify.showNotification?.(`Downloading AutoEQ curve: ${entry.name}...`);
+      let rawText = "";
+      if (state.slsk.available) {
+        try {
+          const r = await fetch(`${SLSK_API}/autoeq/fetch`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ relPath: rel, name: entry.name }),
+          });
+          const d = await r.json();
+          if (r.ok && d.ok && d.rawText) rawText = d.rawText;
+        } catch {}
+      }
+      if (!rawText) {
+        const leaf = rel.split("/").pop() || "";
+        for (const suffix of ["%20ParametricEQ.txt", "%20GraphicEQ.txt"]) {
+          try {
+            const r = await fetch(`${AUTOEQ_RAW_BASE}${rel}/${leaf}${suffix}`);
+            if (r.ok) {
+              const t = await r.text();
+              if (t && t.trim()) { rawText = t; break; }
+            }
+          } catch {}
+        }
+      }
+      if (!rawText) {
+        Spicetify.showNotification?.(`Could not download AutoEQ curve for ${entry.name}`, true);
+        return false;
+      }
+      const parsed = parseAutoEqOrRew(rawText);
+      if (!parsed) {
+        Spicetify.showNotification?.(`AutoEQ curve format unrecognized for ${entry.name}`, true);
+        return false;
+      }
+      const label = entry.source ? `${entry.name} (${entry.source.split(" on ")[0]})` : entry.name;
+      if (parsed.mode === "peq") {
+        local.lastAutoEqName = label;
+        local.peqBypassed = false;
+        saveLocalPrefs();
+        pushConfig({ peqEnabled: true, peqPreampDb: parsed.peqPreampDb, peqBands: parsed.peqBands });
+        const cnt = parsed.peqBands.filter((b) => b.enabled).length;
+        Spicetify.showNotification?.(`Applied AutoEQ: ${label} (${cnt} bands, ${parsed.peqPreampDb.toFixed(1)} dB preamp)`);
+      } else {
+        local.lastAutoEqName = label;
+        saveLocalPrefs();
+        pushConfig({ eqEnabled: true, eqGains: parsed.eqGains });
+        Spicetify.showNotification?.(`Applied AutoEQ GraphicEQ: ${label}`);
+      }
+      return true;
     }
 
     function openAutoEqPasteModal(modeHint = "AutoEQ / REW") {
@@ -620,36 +771,36 @@
         const cmds = [
           { name: "Toggle Taurus Panel", k: "UI", fn: () => setOpen(!isOpen) },
           { name: "Cinematic Fullscreen (Apple Split-Screen)", k: "Shift+F", fn: () => { local.fullscreenMode = "apple"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
-          { name: "Vintage Vinyl Turntable Fullscreen", k: "B6", fn: () => { local.fullscreenMode = "vinyl"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
-          { name: "Vintage CD Jewel Player Fullscreen", k: "B6", fn: () => { local.fullscreenMode = "cd"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
-          { name: "Retro Cassette Deck Fullscreen", k: "B6", fn: () => { local.fullscreenMode = "cassette"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
+          { name: "Vintage Vinyl Turntable Fullscreen", k: "Deck", fn: () => { local.fullscreenMode = "vinyl"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
+          { name: "Vintage CD Jewel Player Fullscreen", k: "Deck", fn: () => { local.fullscreenMode = "cd"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
+          { name: "Retro Cassette Deck Fullscreen", k: "Deck", fn: () => { local.fullscreenMode = "cassette"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
           { name: "Classic 3D Cover Flow Navigator", k: "Ctrl+Shift+C", fn: () => librarySocial.coverFlow.open() },
-          { name: "Open Multi-Monitor Theater Window", k: "L5", fn: () => librarySocial.openTheaterPopout() },
+          { name: "Open Multi-Monitor Theater Window", k: "Theater", fn: () => librarySocial.openTheaterPopout() },
           { name: "Toggle Animated Floating Bar (PiP)", k: "PiP", fn: () => floatingPipBar.isOpen() ? floatingPipBar.close() : floatingPipBar.open() },
-          { name: "Import AutoEQ / REW Parametric EQ Curve", k: "A1/N3", fn: () => openAutoEqPasteModal("AutoEQ / REW") },
+          { name: "Import AutoEQ / REW Parametric EQ Curve", k: "PEQ", fn: () => openAutoEqPasteModal("AutoEQ / REW") },
           { name: "Toggle Master Audio DSP", k: "DSP", fn: () => pushConfig({ masterEnabled: !state.config.masterEnabled }) },
           { name: "Toggle Karaoke (0% Vocals)", k: "STFT", fn: () => pushConfig({ vocalEnabled: !state.config.vocalEnabled, vocalLevel: 0 }) },
-          { name: "Toggle 432 Hz Musical Tuning", k: "J1", fn: () => pushConfig({ pitchEnabled: !state.config.pitchEnabled, pitchSemitones: -0.31767 }) },
-          { name: "Start Blind ABX Lossless Test", k: "C6", fn: () => { activeTab = "lossless"; setOpen(true); abx.start(); } },
-          { name: "DJ-Set Harmonic Queue Sort (Camelot)", k: "D2", fn: () => librarySocial.sortQueueHarmonically() },
+          { name: "Toggle 432 Hz Musical Tuning", k: "Pitch", fn: () => pushConfig({ pitchEnabled: !state.config.pitchEnabled, pitchSemitones: -0.31767 }) },
+          { name: "Start Blind ABX Lossless Test", k: "ABX", fn: () => { activeTab = "lossless"; setOpen(true); abx.start(); } },
+          { name: "DJ-Set Harmonic Queue Sort (Camelot)", k: "DJ", fn: () => librarySocial.sortQueueHarmonically() },
           { name: "True Shuffle Queue (Fisher-Yates)", k: "DJ", fn: () => djTools.trueShuffleQueue() },
-          { name: "Generate HD Lyric Card (1:1 PNG)", k: "E5", fn: () => generateLyricCard("1:1") },
-          { name: "Generate HD Lyric Card (9:16 Story)", k: "E5", fn: () => generateLyricCard("9:16") },
-          { name: "Open Tap-to-Sync LRC Editor", k: "E3", fn: () => openTapToSyncEditor() },
-          { name: "Universal Playlist Importer (Apple/YT/Deezer)", k: "K5", fn: () => librarySocial.openUniversalImporterModal() },
-          { name: "Fix Ghost / Unavailable Tracks in Playlist", k: "K2", fn: () => librarySocial.fixGhostTracks() },
-          { name: "Export Full Account Snapshot Backup", k: "O2", fn: () => librarySocial.exportFullAccountSnapshot() },
-          { name: "Profile: Audiophile Bit-Perfect Mode", k: "O5", fn: () => applyUserProfileMode("audiophile") },
-          { name: "Profile: Gaming Low-RAM Mode", k: "O5", fn: () => applyUserProfileMode("gaming") },
-          { name: "Profile: Work Focus (Ambient + Binaural)", k: "O5", fn: () => applyUserProfileMode("work") },
-          { name: "Profile: Party DJ + Listen Together", k: "O5", fn: () => applyUserProfileMode("party") },
-          { name: "Profile: Late Night Dynamics", k: "O5", fn: () => applyUserProfileMode("latenight") },
+          { name: "Generate HD Lyric Card (1:1 PNG)", k: "Card", fn: () => generateLyricCard("1:1") },
+          { name: "Generate HD Lyric Card (9:16 Story)", k: "Card", fn: () => generateLyricCard("9:16") },
+          { name: "Open Tap-to-Sync LRC Editor", k: "LRC", fn: () => openTapToSyncEditor() },
+          { name: "Universal Playlist Importer (Apple/YT/Deezer)", k: "Import", fn: () => librarySocial.openUniversalImporterModal() },
+          { name: "Fix Ghost / Unavailable Tracks in Playlist", k: "Fix", fn: () => librarySocial.fixGhostTracks() },
+          { name: "Export Full Account Snapshot Backup", k: "Backup", fn: () => librarySocial.exportFullAccountSnapshot() },
+          { name: "Profile: Audiophile Bit-Perfect Mode", k: "Mode", fn: () => applyUserProfileMode("audiophile") },
+          { name: "Profile: Gaming Low-RAM Mode", k: "Mode", fn: () => applyUserProfileMode("gaming") },
+          { name: "Profile: Work Focus (Ambient + Binaural)", k: "Mode", fn: () => applyUserProfileMode("work") },
+          { name: "Profile: Party DJ + Listen Together", k: "Mode", fn: () => applyUserProfileMode("party") },
+          { name: "Profile: Late Night Dynamics", k: "Mode", fn: () => applyUserProfileMode("latenight") },
         ];
         for (const hp of AUTOEQ_DB.slice(0, 12)) {
-          cmds.push({ name: `AutoEQ: ${hp.name}`, k: "A1", fn: () => applyAutoEqProfile(hp) });
+          cmds.push({ name: `AutoEQ: ${hp.name}`, k: "AutoEQ", fn: () => applyAutoEqProfile(hp) });
         }
         for (const dev of state.audioDevices || []) {
-          cmds.push({ name: `Switch Audio Output -> ${dev.name}`, k: "M4", fn: () => librarySocial.switchAudioDevice(dev.id) });
+          cmds.push({ name: `Switch Audio Output -> ${dev.name}`, k: "Audio", fn: () => librarySocial.switchAudioDevice(dev.id) });
         }
         return cmds;
       }
@@ -701,6 +852,7 @@
 
     return {
       openInputModal, closeModal, parseAutoEqOrRew, AUTOEQ_DB, applyAutoEqProfile, openAutoEqPasteModal,
+      searchAutoEqWeb, fetchAndApplyAutoEqWeb, parseAutoEqIndexMarkdown,
       savePerTrackDsp, applyPerTrackDspIfMatched, abx, detectLiveChord, tapTempo, headTracker,
       openTapToSyncEditor, generateLyricCard, applyUserProfileMode, commandPalette,
     };

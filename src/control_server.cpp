@@ -361,6 +361,7 @@ std::string SerializeConfigJson(const TaurusAudioConfig& c) {
        << "  \"osdToastEnabled\": " << B(c.osdToastEnabled) << ",\n"
        << "  \"discordRpcEnabled\": " << B(c.discordRpcEnabled) << ",\n"
        << "  \"discordShowLyrics\": " << B(c.discordShowLyrics) << ",\n"
+       << "  \"discordClientId\": \"" << JsonEscape(c.discordClientId) << "\",\n"
        << "  \"ramTrimmerEnabled\": " << B(c.ramTrimmerEnabled) << ",\n"
        << "  \"gamingModeEnabled\": " << B(c.gamingModeEnabled) << ",\n"
        << "  \"wallpaperSyncEnabled\": " << B(c.wallpaperSyncEnabled) << ",\n"
@@ -739,6 +740,10 @@ void ApplyJsonPatch(const std::string& body, AtomicAudioConfig* cfg, bool persis
     if (GetBool(root, "osdToastEnabled", b)) c.osdToastEnabled = b;
     if (GetBool(root, "discordRpcEnabled", b)) c.discordRpcEnabled = b;
     if (GetBool(root, "discordShowLyrics", b)) c.discordShowLyrics = b;
+    if (GetStr(root, "discordClientId", s)) {
+        std::memset(c.discordClientId, 0, sizeof(c.discordClientId));
+        std::memcpy(c.discordClientId, s.data(), std::min(s.size(), sizeof(c.discordClientId) - 1));
+    }
     if (GetBool(root, "ramTrimmerEnabled", b)) c.ramTrimmerEnabled = b;
     if (GetBool(root, "gamingModeEnabled", b)) c.gamingModeEnabled = b;
     if (GetBool(root, "wallpaperSyncEnabled", b)) c.wallpaperSyncEnabled = b;
@@ -1116,9 +1121,20 @@ DWORD WINAPI ServerThreadProc(LPVOID) {
     addr.sin_port = htons(kControlPort);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
-        listen(listenSock, 16) == SOCKET_ERROR) {
-        LogPrintf("bind/listen 127.0.0.1:%u failed err=%d", kControlPort, WSAGetLastError());
+    bool bound = false;
+    int lastErr = 0;
+    // Retry bind during fast Spotify restarts while the previous process releases 127.0.0.1:49731
+    for (int attempt = 0; attempt < 16 && !g_stopFlag.load(std::memory_order_acquire); ++attempt) {
+        if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != SOCKET_ERROR) {
+            bound = true;
+            break;
+        }
+        lastErr = WSAGetLastError();
+        if (lastErr != WSAEADDRINUSE) break;
+        Sleep(250);
+    }
+    if (!bound || listen(listenSock, 16) == SOCKET_ERROR) {
+        LogPrintf("bind/listen 127.0.0.1:%u failed err=%d", kControlPort, bound ? WSAGetLastError() : lastErr);
         closesocket(listenSock);
         WSACleanup();
         return 1;

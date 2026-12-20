@@ -174,6 +174,7 @@ struct TaurusAudioConfig {
     bool osdToastEnabled = false;
     bool discordRpcEnabled = false;
     bool discordShowLyrics = false;
+    char discordClientId[32] = "1458014647193047042";
     bool ramTrimmerEnabled = true;
     bool gamingModeEnabled = false;
     bool wallpaperSyncEnabled = false;

@@ -1039,10 +1039,13 @@
         const ll = state.lossless;
         const qBadge = ll.active ? `LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k` : "";
         const dspBadge = activeFeatureNames().filter((x) => x !== "Lossless").slice(0, 3).join(" · ");
+        const rpcCover = (state.motion.hdCover && state.motion.hdCover.startsWith("https://") && state.motion.hdCover.length <= 240)
+          ? state.motion.hdCover
+          : tr.cover;
         const payload = {
           title: tr.title || "Spotify", artist: tr.artist, album: tr.album,
           trackUrl: tr.trackUrl || "",
-          cover: state.motion.hdCover || tr.cover,
+          cover: rpcCover || "",
           motionStripUrl: local.animatedArtwork ? (state.motion.hudStripUrl || "") : "",
           isPlaying: tr.isPlaying, positionMs: tr.positionMs, durationMs: tr.durationMs,
           volume: typeof Spicetify.Player.getVolume === "function" ? Spicetify.Player.getVolume() : 1,

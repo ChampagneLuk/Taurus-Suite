@@ -68,6 +68,7 @@ globalThis.__exports = {
   parseLrc: lyricsEngine.parseLrc,
   offlineRomanize: (s) => lyricsEngine.parseLrc("[00:01.00] " + s)[0]?.rom || "",
   parseAutoEqOrRew: studioPro.parseAutoEqOrRew,
+  parseAutoEqIndexMarkdown: studioPro.parseAutoEqIndexMarkdown,
   detectLiveChord: studioPro.detectLiveChord,
   binomP: studioPro.abx.binomP,
   setLosslessFiles: (arr) => { state.losslessFiles = arr; },
@@ -143,6 +144,23 @@ const dirty = JSON.parse('{"__proto__":{"polluted":true},"ok":1}');
 const clean = ex.stripUnsafeKeys(dirty);
 assert.equal(Object.prototype.hasOwnProperty.call(clean, "__proto__"), false);
 assert.equal(clean.ok, 1);
+
+// 6k. AutoEQ live INDEX.md parser + path traversal guard
+const idxEntries = ex.parseAutoEqIndexMarkdown(
+  "- [Sennheiser HD 650](./oratory1990/over-ear/Sennheiser%20HD%20650) by oratory1990 on GRAS\n" +
+  "- [1MORE Aero (ANC Off)](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)) by HypetheSonics on GRAS\n" +
+  "- [Evil](../secret/file) by bad\n" +
+  "- [HyperX Cloud II](./rtings/over-ear/HyperX%20Cloud%20II) by rtings"
+);
+assert.equal(idxEntries.length, 3);
+assert.equal(idxEntries[0].name, "Sennheiser HD 650");
+assert.equal(idxEntries[1].relPath, "HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)");
+assert.equal(idxEntries[2].relPath, "rtings/over-ear/HyperX%20Cloud%20II");
+
+// 6l. Regression check: no internal catalog code prefixes in visible UI strings
+for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind ABX", "O3 Audio Pipeline", "H2 Share Outside"]) {
+  assert.equal(src.includes(forbidden), false, `Catalog prefix leaked into UI: ${forbidden}`);
+}
 
 // 7. Full bundled UI render & cross-module export smoke test across all 8 tabs (connected + standalone)
 {

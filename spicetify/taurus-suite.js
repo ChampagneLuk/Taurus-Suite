@@ -264,7 +264,7 @@
       balance: 0, outputGainDb: 0,
       webJamEnabled: false, lanStreamEnabled: false, hotkeysEnabled: true,
       duckEnabled: false, duckAmountDb: -12, miniHudEnabled: false, osdToastEnabled: false,
-      discordRpcEnabled: false, discordShowLyrics: false, ramTrimmerEnabled: true,
+      discordRpcEnabled: false, discordShowLyrics: false, discordClientId: "1458014647193047042", ramTrimmerEnabled: true,
       gamingModeEnabled: false, wallpaperSyncEnabled: false, windowBackdropMode: 0,
       windowAccentBorder: false, taskbarProgressEnabled: true,
     },
@@ -344,15 +344,16 @@
     const isEpisode = item.type === "episode" || uri.startsWith("spotify:episode:");
     const rawTitle = meta.title || item.name || "";
     const artist = meta.artist_name || (item.artists || []).map((a) => a.name).join(", ") || "";
-    const album = meta.album_title || "";
+    const album = meta.album_title || item.album?.name || "";
     const albumUri = meta.album_uri || item.album?.uri || "";
     const contextUri = window.Spicetify?.Player?.data?.context?.uri || "";
-    let cover = meta.image_xlarge_url || meta.image_url || "";
+    let cover = meta.image_xlarge_url || meta.image_url || item.album?.images?.[0]?.url || "";
     if (cover.startsWith("spotify:image:")) cover = "https://i.scdn.co/image/" + cover.slice("spotify:image:".length);
     const canvasUrl = (String(meta["canvas.type"] || "").toLowerCase().includes("video") && meta["canvas.url"]) ? String(meta["canvas.url"]) : "";
     const durationMs = Math.round(Spicetify.Player.getDuration?.() || 0);
     const positionMs = Math.round(Spicetify.Player.getProgress?.() || 0);
-    const trackId = uri.startsWith("spotify:track:") ? uri.split(":")[2] : "";
+    const rawId = uri.startsWith("spotify:track:") ? (uri.split(":")[2] || "").split("?")[0] : "";
+    const trackId = /^[A-Za-z0-9]{22}$/.test(rawId) ? rawId : "";
     const trackUrl = trackId ? `https://open.spotify.com/track/${trackId}` : "";
     return {
       uri, trackId, trackUrl, albumUri, contextUri, isEpisode, rawTitle,
@@ -435,7 +436,7 @@
     }, { passive: false, capture: true });
   }
 
-  // ---- Themes, G3 Theme Studio, L6 5 Layout Presets, O1 Modular Bloat Cleaner ----
+  // ---- Themes, Theme Studio, Layout Presets, Modular Bloat Cleaner ----
   function buildThemeStudioCss() {
     const ts = local.themeStudio;
     if (!ts || !ts.enabled) return "";
@@ -786,6 +787,7 @@
     const prevLlState = state.lossless.state;
     const prevLlActive = state.lossless.active;
     const prevRec = state.system.recording;
+    const prevDiscord = state.system.discordConnected;
     const prevGame = state.system.gamingFullscreenActive;
     const prevJobState = state.slsk.job?.state;
     const prevJobProg = Math.round((state.slsk.job?.progress || 0) * 100);
@@ -841,6 +843,7 @@
       prevLlState !== state.lossless.state ||
       prevLlActive !== state.lossless.active ||
       prevRec !== state.system.recording ||
+      prevDiscord !== state.system.discordConnected ||
       (activeTab === "lossless" && (prevJobState !== state.slsk.job?.state || prevJobProg !== Math.round((state.slsk.job?.progress || 0) * 100)));
 
     if (structuralChange) safeRenderPanel();
@@ -1932,10 +1935,13 @@
         const ll = state.lossless;
         const qBadge = ll.active ? `LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k` : "";
         const dspBadge = activeFeatureNames().filter((x) => x !== "Lossless").slice(0, 3).join(" · ");
+        const rpcCover = (state.motion.hdCover && state.motion.hdCover.startsWith("https://") && state.motion.hdCover.length <= 240)
+          ? state.motion.hdCover
+          : tr.cover;
         const payload = {
           title: tr.title || "Spotify", artist: tr.artist, album: tr.album,
           trackUrl: tr.trackUrl || "",
-          cover: state.motion.hdCover || tr.cover,
+          cover: rpcCover || "",
           motionStripUrl: local.animatedArtwork ? (state.motion.hudStripUrl || "") : "",
           isPlaying: tr.isPlaying, positionMs: tr.positionMs, durationMs: tr.durationMs,
           volume: typeof Spicetify.Player.getVolume === "function" ? Spicetify.Player.getVolume() : 1,
@@ -3831,7 +3837,7 @@
   // - Custom Inline Liquid Glass Modal (FIXES AutoEQ Copy/Paste + replaces ALL window.prompt!)
   // - A1/N3 AutoEQ 30+ Headphone DB & Dual GraphicEQ/ParametricEQ/REW Parser
   // - A8 Per-Track/Album/Playlist DSP Auto-Profiles
-  // - C6 Blind ABX Lossless Comparator (Exact Binomial p-value)
+  // - Blind ABX Lossless Comparator (Exact Binomial p-value)
   // - E3 Tap-to-Sync LRC Editor, E5 HD Lyric Card Generator (1:1 & 9:16 PNG)
   // - G1 Global Command Palette (Ctrl+K), J3 Live Chord Detector, J4 Tap Tempo
   // - N1 Real-Time Webcam Head-Tracking Spatial Audio, O5 Multi-Profile Switcher
@@ -4045,6 +4051,157 @@
       saveLocalPrefs();
       pushConfig({ peqEnabled: entry.b.length > 0, peqPreampDb: entry.pre || 0, peqBands: bands });
       Spicetify.showNotification?.(`AutoEQ PEQ applied: ${entry.name}`);
+    }
+
+    // Live AutoEQ Online Search & Fetch (8,850+ official jaakkopasanen/AutoEq profiles via helper OR direct GitHub fallback)
+    const AUTOEQ_INDEX_URL = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/INDEX.md";
+    const AUTOEQ_RAW_BASE = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/";
+    let autoEqWebIndex = null;
+    let autoEqWebLoading = null;
+
+    function parseAutoEqIndexMarkdown(mdText) {
+      const out = [];
+      // Match nested parentheses inside model paths (e.g. `(ANC%20Off)`) before closing `) by ...`
+      const lineRe = /^\s*-\s+\[(.+?)\]\(\.\/(.+)\)(?:\s+by\s+(.+))?$/;
+      for (const line of String(mdText || "").split(/\r?\n/)) {
+        const m = line.match(lineRe);
+        if (!m) continue;
+        const name = m[1].trim(), relPath = m[2].trim(), source = (m[3] || "").trim();
+        if (!name || !relPath || relPath.includes("..") || relPath.includes("://")) continue;
+        out.push({ name, relPath, source });
+      }
+      return out;
+    }
+
+    async function ensureDirectAutoEqIndex() {
+      if (Array.isArray(autoEqWebIndex) && autoEqWebIndex.length > 100) return autoEqWebIndex;
+      if (autoEqWebLoading) return autoEqWebLoading;
+      autoEqWebLoading = (async () => {
+        try {
+          const r = await fetch(AUTOEQ_INDEX_URL);
+          if (!r.ok) return [];
+          const txt = await r.text();
+          autoEqWebIndex = parseAutoEqIndexMarkdown(txt);
+          return autoEqWebIndex;
+        } catch {
+          return [];
+        } finally {
+          autoEqWebLoading = null;
+        }
+      })();
+      return autoEqWebLoading;
+    }
+
+    function rankAutoEqList(pool, query, limit = 25) {
+      const q = String(query || "").trim().toLowerCase();
+      const tokens = q.split(/[\s\-_/]+/).filter(Boolean);
+      const pref = [
+        ["oratory1990", 95], ["crinacle", 75], ["rtings", 60],
+        ["innerfidelity", 45], ["headphone.com", 38], ["jaakkopasanen", 35],
+      ];
+      const scored = [];
+      for (const ent of pool) {
+        const nl = ent.name.toLowerCase(), sl = (ent.source || "").toLowerCase();
+        const hay = `${nl} ${sl}`;
+        if (tokens.length && !tokens.every((t) => hay.includes(t))) continue;
+        let sc = 0;
+        if (q) {
+          if (nl === q) sc += 600;
+          else if (nl.startsWith(q)) sc += 240;
+          else if (nl.includes(q)) sc += 120;
+          else sc += 40;
+        }
+        for (const [k, bonus] of pref) { if (sl.includes(k)) { sc += bonus; break; } }
+        sc -= Math.min(40, Math.floor(nl.length / 3));
+        scored.push([sc, ent]);
+      }
+      scored.sort((a, b) => (b[0] - a[0]) || a[1].name.localeCompare(b[1].name));
+      return scored.slice(0, limit).map((x) => x[1]);
+    }
+
+    async function searchAutoEqWeb(query, limit = 25) {
+      const q = String(query || "").trim();
+      // 1. Try fast local Python helper cache (0-5 ms after first index load)
+      if (state.slsk.available) {
+        try {
+          const r = await fetch(`${SLSK_API}/autoeq/search?q=${encodeURIComponent(q)}&limit=${limit}`);
+          if (r.ok) {
+            const d = await r.json();
+            if (d.ok && Array.isArray(d.results)) {
+              return { ok: true, source: "web", totalIndexed: d.totalIndexed || 0, results: d.results };
+            }
+          }
+        } catch {}
+      }
+      // 2. Direct browser fallback to official AutoEQ GitHub index (works even in Standalone Mode!)
+      const pool = await ensureDirectAutoEqIndex();
+      if (pool.length > 0) {
+        return { ok: true, source: "web", totalIndexed: pool.length, results: rankAutoEqList(pool, q, limit) };
+      }
+      // 3. Offline fallback to built-in presets
+      const localHits = AUTOEQ_DB
+        .filter((hp) => !q || hp.name.toLowerCase().includes(q.toLowerCase()))
+        .slice(0, limit)
+        .map((hp) => ({ name: hp.name, source: "Built-in Offline", builtin: hp }));
+      return { ok: true, source: "offline", totalIndexed: AUTOEQ_DB.length, results: localHits };
+    }
+
+    async function fetchAndApplyAutoEqWeb(entry) {
+      if (!entry) return false;
+      if (entry.builtin) { applyAutoEqProfile(entry.builtin); return true; }
+      const rel = String(entry.relPath || "").trim().replace(/^\.?\//, "");
+      if (!rel || rel.includes("..") || rel.includes("://")) {
+        Spicetify.showNotification?.("Invalid AutoEQ profile path", true);
+        return false;
+      }
+      Spicetify.showNotification?.(`Downloading AutoEQ curve: ${entry.name}...`);
+      let rawText = "";
+      if (state.slsk.available) {
+        try {
+          const r = await fetch(`${SLSK_API}/autoeq/fetch`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ relPath: rel, name: entry.name }),
+          });
+          const d = await r.json();
+          if (r.ok && d.ok && d.rawText) rawText = d.rawText;
+        } catch {}
+      }
+      if (!rawText) {
+        const leaf = rel.split("/").pop() || "";
+        for (const suffix of ["%20ParametricEQ.txt", "%20GraphicEQ.txt"]) {
+          try {
+            const r = await fetch(`${AUTOEQ_RAW_BASE}${rel}/${leaf}${suffix}`);
+            if (r.ok) {
+              const t = await r.text();
+              if (t && t.trim()) { rawText = t; break; }
+            }
+          } catch {}
+        }
+      }
+      if (!rawText) {
+        Spicetify.showNotification?.(`Could not download AutoEQ curve for ${entry.name}`, true);
+        return false;
+      }
+      const parsed = parseAutoEqOrRew(rawText);
+      if (!parsed) {
+        Spicetify.showNotification?.(`AutoEQ curve format unrecognized for ${entry.name}`, true);
+        return false;
+      }
+      const label = entry.source ? `${entry.name} (${entry.source.split(" on ")[0]})` : entry.name;
+      if (parsed.mode === "peq") {
+        local.lastAutoEqName = label;
+        local.peqBypassed = false;
+        saveLocalPrefs();
+        pushConfig({ peqEnabled: true, peqPreampDb: parsed.peqPreampDb, peqBands: parsed.peqBands });
+        const cnt = parsed.peqBands.filter((b) => b.enabled).length;
+        Spicetify.showNotification?.(`Applied AutoEQ: ${label} (${cnt} bands, ${parsed.peqPreampDb.toFixed(1)} dB preamp)`);
+      } else {
+        local.lastAutoEqName = label;
+        saveLocalPrefs();
+        pushConfig({ eqEnabled: true, eqGains: parsed.eqGains });
+        Spicetify.showNotification?.(`Applied AutoEQ GraphicEQ: ${label}`);
+      }
+      return true;
     }
 
     function openAutoEqPasteModal(modeHint = "AutoEQ / REW") {
@@ -4448,36 +4605,36 @@
         const cmds = [
           { name: "Toggle Taurus Panel", k: "UI", fn: () => setOpen(!isOpen) },
           { name: "Cinematic Fullscreen (Apple Split-Screen)", k: "Shift+F", fn: () => { local.fullscreenMode = "apple"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
-          { name: "Vintage Vinyl Turntable Fullscreen", k: "B6", fn: () => { local.fullscreenMode = "vinyl"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
-          { name: "Vintage CD Jewel Player Fullscreen", k: "B6", fn: () => { local.fullscreenMode = "cd"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
-          { name: "Retro Cassette Deck Fullscreen", k: "B6", fn: () => { local.fullscreenMode = "cassette"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
+          { name: "Vintage Vinyl Turntable Fullscreen", k: "Deck", fn: () => { local.fullscreenMode = "vinyl"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
+          { name: "Vintage CD Jewel Player Fullscreen", k: "Deck", fn: () => { local.fullscreenMode = "cd"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
+          { name: "Retro Cassette Deck Fullscreen", k: "Deck", fn: () => { local.fullscreenMode = "cassette"; saveLocalPrefs(); fullscreenView.setOpen(true); } },
           { name: "Classic 3D Cover Flow Navigator", k: "Ctrl+Shift+C", fn: () => librarySocial.coverFlow.open() },
-          { name: "Open Multi-Monitor Theater Window", k: "L5", fn: () => librarySocial.openTheaterPopout() },
+          { name: "Open Multi-Monitor Theater Window", k: "Theater", fn: () => librarySocial.openTheaterPopout() },
           { name: "Toggle Animated Floating Bar (PiP)", k: "PiP", fn: () => floatingPipBar.isOpen() ? floatingPipBar.close() : floatingPipBar.open() },
-          { name: "Import AutoEQ / REW Parametric EQ Curve", k: "A1/N3", fn: () => openAutoEqPasteModal("AutoEQ / REW") },
+          { name: "Import AutoEQ / REW Parametric EQ Curve", k: "PEQ", fn: () => openAutoEqPasteModal("AutoEQ / REW") },
           { name: "Toggle Master Audio DSP", k: "DSP", fn: () => pushConfig({ masterEnabled: !state.config.masterEnabled }) },
           { name: "Toggle Karaoke (0% Vocals)", k: "STFT", fn: () => pushConfig({ vocalEnabled: !state.config.vocalEnabled, vocalLevel: 0 }) },
-          { name: "Toggle 432 Hz Musical Tuning", k: "J1", fn: () => pushConfig({ pitchEnabled: !state.config.pitchEnabled, pitchSemitones: -0.31767 }) },
-          { name: "Start Blind ABX Lossless Test", k: "C6", fn: () => { activeTab = "lossless"; setOpen(true); abx.start(); } },
-          { name: "DJ-Set Harmonic Queue Sort (Camelot)", k: "D2", fn: () => librarySocial.sortQueueHarmonically() },
+          { name: "Toggle 432 Hz Musical Tuning", k: "Pitch", fn: () => pushConfig({ pitchEnabled: !state.config.pitchEnabled, pitchSemitones: -0.31767 }) },
+          { name: "Start Blind ABX Lossless Test", k: "ABX", fn: () => { activeTab = "lossless"; setOpen(true); abx.start(); } },
+          { name: "DJ-Set Harmonic Queue Sort (Camelot)", k: "DJ", fn: () => librarySocial.sortQueueHarmonically() },
           { name: "True Shuffle Queue (Fisher-Yates)", k: "DJ", fn: () => djTools.trueShuffleQueue() },
-          { name: "Generate HD Lyric Card (1:1 PNG)", k: "E5", fn: () => generateLyricCard("1:1") },
-          { name: "Generate HD Lyric Card (9:16 Story)", k: "E5", fn: () => generateLyricCard("9:16") },
-          { name: "Open Tap-to-Sync LRC Editor", k: "E3", fn: () => openTapToSyncEditor() },
-          { name: "Universal Playlist Importer (Apple/YT/Deezer)", k: "K5", fn: () => librarySocial.openUniversalImporterModal() },
-          { name: "Fix Ghost / Unavailable Tracks in Playlist", k: "K2", fn: () => librarySocial.fixGhostTracks() },
-          { name: "Export Full Account Snapshot Backup", k: "O2", fn: () => librarySocial.exportFullAccountSnapshot() },
-          { name: "Profile: Audiophile Bit-Perfect Mode", k: "O5", fn: () => applyUserProfileMode("audiophile") },
-          { name: "Profile: Gaming Low-RAM Mode", k: "O5", fn: () => applyUserProfileMode("gaming") },
-          { name: "Profile: Work Focus (Ambient + Binaural)", k: "O5", fn: () => applyUserProfileMode("work") },
-          { name: "Profile: Party DJ + Listen Together", k: "O5", fn: () => applyUserProfileMode("party") },
-          { name: "Profile: Late Night Dynamics", k: "O5", fn: () => applyUserProfileMode("latenight") },
+          { name: "Generate HD Lyric Card (1:1 PNG)", k: "Card", fn: () => generateLyricCard("1:1") },
+          { name: "Generate HD Lyric Card (9:16 Story)", k: "Card", fn: () => generateLyricCard("9:16") },
+          { name: "Open Tap-to-Sync LRC Editor", k: "LRC", fn: () => openTapToSyncEditor() },
+          { name: "Universal Playlist Importer (Apple/YT/Deezer)", k: "Import", fn: () => librarySocial.openUniversalImporterModal() },
+          { name: "Fix Ghost / Unavailable Tracks in Playlist", k: "Fix", fn: () => librarySocial.fixGhostTracks() },
+          { name: "Export Full Account Snapshot Backup", k: "Backup", fn: () => librarySocial.exportFullAccountSnapshot() },
+          { name: "Profile: Audiophile Bit-Perfect Mode", k: "Mode", fn: () => applyUserProfileMode("audiophile") },
+          { name: "Profile: Gaming Low-RAM Mode", k: "Mode", fn: () => applyUserProfileMode("gaming") },
+          { name: "Profile: Work Focus (Ambient + Binaural)", k: "Mode", fn: () => applyUserProfileMode("work") },
+          { name: "Profile: Party DJ + Listen Together", k: "Mode", fn: () => applyUserProfileMode("party") },
+          { name: "Profile: Late Night Dynamics", k: "Mode", fn: () => applyUserProfileMode("latenight") },
         ];
         for (const hp of AUTOEQ_DB.slice(0, 12)) {
-          cmds.push({ name: `AutoEQ: ${hp.name}`, k: "A1", fn: () => applyAutoEqProfile(hp) });
+          cmds.push({ name: `AutoEQ: ${hp.name}`, k: "AutoEQ", fn: () => applyAutoEqProfile(hp) });
         }
         for (const dev of state.audioDevices || []) {
-          cmds.push({ name: `Switch Audio Output -> ${dev.name}`, k: "M4", fn: () => librarySocial.switchAudioDevice(dev.id) });
+          cmds.push({ name: `Switch Audio Output -> ${dev.name}`, k: "Audio", fn: () => librarySocial.switchAudioDevice(dev.id) });
         }
         return cmds;
       }
@@ -4529,6 +4686,7 @@
 
     return {
       openInputModal, closeModal, parseAutoEqOrRew, AUTOEQ_DB, applyAutoEqProfile, openAutoEqPasteModal,
+      searchAutoEqWeb, fetchAndApplyAutoEqWeb, parseAutoEqIndexMarkdown,
       savePerTrackDsp, applyPerTrackDspIfMatched, abx, detectLiveChord, tapTempo, headTracker,
       openTapToSyncEditor, generateLyricCard, applyUserProfileMode, commandPalette,
     };
@@ -5299,6 +5457,9 @@
   let spectralPreview = null;
   let historyQuery = "";
   let autoEqSearch = "";
+  let autoEqWebResults = [];
+  let autoEqWebStatus = "Search 8,850+ official AutoEQ headphone & IEM profiles online";
+  let autoEqSearchTimer = null;
   let updateStatus = "";
   let updateAvailable = false;
   let jamChatMessages = [];
@@ -5471,7 +5632,7 @@
         b.onclick = () => pushConfig({ pitchEnabled: st !== 0, pitchSemitones: st, losslessSpeed: sp, timeStretchPreservePitch: false }); pBtns.appendChild(b);
       });
       cPit.append(pBtns,
-        makeOptRow("Preserve Pitch during Speed Change (J2 Time-Stretch)", "Changes tempo 0.5x–1.5x on FLAC without altering musical key", c.timeStretchPreservePitch, (v) => pushConfig({ timeStretchPreservePitch: v })),
+        makeOptRow("Preserve Pitch during Speed Change (Time-Stretch)", "Changes tempo 0.5x–1.5x on FLAC without altering musical key", c.timeStretchPreservePitch, (v) => pushConfig({ timeStretchPreservePitch: v })),
         makeSlider("Pitch (Semitones)", Number(c.pitchSemitones).toFixed(2), -12, 12, 0.05, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(2)} st`, (v) => pushConfig({ pitchSemitones: v, pitchEnabled: Math.abs(v) > 0.01 }, false)),
         makeSlider("Playback Speed (FLAC)", Number(c.losslessSpeed).toFixed(2), 0.5, 2.0, 0.02, (v) => `${Number(v).toFixed(2)}x`, (v) => pushConfig({ losslessSpeed: v }, false))
       );
@@ -5495,30 +5656,86 @@
 
     // ==================== TAB 2: SPATIAL / EQ ====================
     } else if (activeTab === "spatial") {
-      // A1 & N3: 10-Band True AutoEQ / REW Parametric EQ (COPY/PASTE FIXED!)
+      // 10-Band True AutoEQ / REW Parametric EQ + Live 8,850+ AutoEQ Web Search
       const cPeq = document.createElement("div"); cPeq.className = "ts-card";
       const activePeqCount = (c.peqBands || []).filter((b) => b && b.enabled).length;
       cPeq.appendChild(makeOptRow(
-        "10-Band True Parametric EQ (AutoEQ + REW Room EQ)",
+        "10-Band True Parametric EQ (AutoEQ + Room EQ)",
         local.lastAutoEqName ? `Loaded: ${local.lastAutoEqName} (${activePeqCount} biquad bands)` : "Exact biquad PK / LowShelf / HighShelf filters",
         c.peqEnabled, (v) => pushConfig({ peqEnabled: v })
       ));
+      const hpSearchRow = document.createElement("div"); hpSearchRow.className = "ts-row";
       const hpSearch = document.createElement("input");
-      hpSearch.className = "ts-sel-input"; hpSearch.placeholder = "Search headphone/IEM (e.g. AirPods, Sony XM5, HD 600, Moondrop)...";
+      hpSearch.className = "ts-sel-input";
+      hpSearch.placeholder = "Search AutoEQ online (e.g. AirPods, HyperX, HD 650, KZ, Sony XM5)...";
       hpSearch.value = autoEqSearch;
-      hpSearch.addEventListener("input", () => { autoEqSearch = hpSearch.value; updateHpList(); });
-      const hpSel = document.createElement("select"); hpSel.className = "ts-sel-input";
-      const updateHpList = () => {
-        const q = autoEqSearch.trim().toLowerCase();
-        hpSel.innerHTML = `<option value="">-- Select from ${studioPro.AUTOEQ_DB.length} Built-in AutoEQ Profiles --</option>`;
-        studioPro.AUTOEQ_DB.forEach((hp, idx) => {
-          if (q && !hp.name.toLowerCase().includes(q)) return;
-          const o = document.createElement("option"); o.value = String(idx); o.textContent = hp.name;
-          if (local.lastAutoEqName === hp.name) o.selected = true;
-          hpSel.appendChild(o);
-        });
+      const bSearchWeb = document.createElement("button"); bSearchWeb.className = "ts-btn ts-btn-pri"; bSearchWeb.textContent = "Search";
+      hpSearchRow.append(hpSearch, bSearchWeb);
+
+      const hpStatusEl = document.createElement("div"); hpStatusEl.className = "ts-hint"; hpStatusEl.style.color = "#bae6fd";
+      hpStatusEl.textContent = autoEqWebStatus;
+      const hpResultsEl = document.createElement("div");
+      hpResultsEl.style.cssText = "display:flex;flex-direction:column;gap:4px;max-height:175px;overflow-y:auto;";
+
+      const drawAutoEqResults = () => {
+        hpStatusEl.textContent = autoEqWebStatus;
+        hpResultsEl.innerHTML = "";
+        for (const item of autoEqWebResults.slice(0, 20)) {
+          const row = document.createElement("div"); row.className = "ts-ll-item";
+          const srcLabel = item.source || "AutoEQ";
+          row.innerHTML = `<div style="min-width:0;flex:1"><div class="ts-ll-name" title="${escHtml(item.name)}">${escHtml(item.name)}</div><div class="ts-ll-meta">${escHtml(srcLabel)}</div></div>`;
+          const bAp = document.createElement("button"); bAp.className = "ts-btn ts-btn-pri"; bAp.textContent = "Apply";
+          bAp.onclick = async () => {
+            bAp.disabled = true; bAp.textContent = "...";
+            await studioPro.fetchAndApplyAutoEqWeb(item);
+            bAp.disabled = false; bAp.textContent = "Apply";
+          };
+          row.appendChild(bAp);
+          hpResultsEl.appendChild(row);
+        }
       };
-      updateHpList();
+
+      const runWebAutoEqSearch = async (qStr) => {
+        const q = String(qStr || "").trim();
+        if (!q) {
+          autoEqWebResults = [];
+          autoEqWebStatus = "Type any headphone or IEM model to search 8,850+ official AutoEQ curves";
+          drawAutoEqResults();
+          return;
+        }
+        autoEqWebStatus = `Searching AutoEQ online for "${q}"...`;
+        hpStatusEl.textContent = autoEqWebStatus;
+        const res = await studioPro.searchAutoEqWeb(q, 24);
+        if (autoEqSearch.trim() !== q) return; // stale async reply
+        autoEqWebResults = res.results || [];
+        if (autoEqWebResults.length) {
+          autoEqWebStatus = res.source === "web"
+            ? `Found ${autoEqWebResults.length} match(es) across ${res.totalIndexed.toLocaleString()} official AutoEQ profiles`
+            : `Offline mode: ${autoEqWebResults.length} built-in match(es)`;
+        } else {
+          autoEqWebStatus = `No AutoEQ match for "${q}" (try shorter keywords, e.g. "HD 600" or "Cloud II")`;
+        }
+        drawAutoEqResults();
+      };
+
+      hpSearch.addEventListener("input", () => {
+        autoEqSearch = hpSearch.value;
+        if (autoEqSearchTimer) clearTimeout(autoEqSearchTimer);
+        autoEqSearchTimer = setTimeout(() => runWebAutoEqSearch(autoEqSearch), 220);
+      });
+      hpSearch.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); if (autoEqSearchTimer) clearTimeout(autoEqSearchTimer); runWebAutoEqSearch(hpSearch.value); }
+      });
+      bSearchWeb.onclick = () => { if (autoEqSearchTimer) clearTimeout(autoEqSearchTimer); runWebAutoEqSearch(hpSearch.value); };
+      drawAutoEqResults();
+
+      const hpSel = document.createElement("select"); hpSel.className = "ts-sel-input";
+      hpSel.innerHTML = `<option value="">-- Quick Offline Presets (${studioPro.AUTOEQ_DB.length} Popular Models) --</option>`;
+      studioPro.AUTOEQ_DB.forEach((hp, idx) => {
+        const o = document.createElement("option"); o.value = String(idx); o.textContent = hp.name;
+        if (local.lastAutoEqName === hp.name) o.selected = true;
+        hpSel.appendChild(o);
+      });
       hpSel.addEventListener("change", () => {
         const idx = parseInt(hpSel.value, 10);
         if (Number.isFinite(idx) && studioPro.AUTOEQ_DB[idx]) studioPro.applyAutoEqProfile(studioPro.AUTOEQ_DB[idx]);
@@ -5529,7 +5746,7 @@
       const bAb = document.createElement("button"); bAb.className = "ts-btn"; bAb.textContent = c.peqEnabled ? "A/B: Bypass PEQ" : "A/B: Engage PEQ";
       bAb.onclick = () => pushConfig({ peqEnabled: !c.peqEnabled });
       peqActs.append(bPasteEq, bAb);
-      cPeq.append(hpSearch, hpSel,
+      cPeq.append(hpSearchRow, hpStatusEl, hpResultsEl, hpSel,
         makeSlider("PEQ Preamp Gain", Number(c.peqPreampDb || 0).toFixed(1), -15, 6, 0.2, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)} dB`, (v) => pushConfig({ peqPreampDb: v }, false)),
         peqActs
       );
@@ -5566,7 +5783,7 @@
         makeSlider("Width", Math.round(c.spatialWidth), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ spatialWidth: v }, false)),
         makeSlider("Depth", Math.round(c.spatialDepth), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ spatialDepth: v }, false)),
         makeSlider("Vocal Focus", Math.round(c.spatialVocalFocus), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ spatialVocalFocus: v }, false)),
-        makeOptRow("N1 Real-Time Head-Tracking 3D Audio", studioPro.headTracker.isRunning() ? `Webcam tracking live (Yaw ${studioPro.headTracker.getYaw()}°)` : "ITD + ILD head-shadow rotation anchored to screen", c.headTrackEnabled, (v) => pushConfig({ headTrackEnabled: v }))
+        makeOptRow("Real-Time Head-Tracking 3D Audio", studioPro.headTracker.isRunning() ? `Webcam tracking live (Yaw ${studioPro.headTracker.getYaw()}°)` : "ITD + ILD head-shadow rotation anchored to screen", c.headTrackEnabled, (v) => pushConfig({ headTrackEnabled: v }))
       );
       const htRow = document.createElement("div"); htRow.className = "ts-wrap";
       const bCam = document.createElement("button"); bCam.className = "ts-btn ts-btn-pri";
@@ -5580,7 +5797,7 @@
           if (!c.headTrackEnabled) pushConfig({ headTrackEnabled: true }, false);
           studioPro.headTracker.pushPose(v, 0);
         }),
-        makeOptRow("A4 BS2B Headphone Crossfeed", "Natural speaker-like stereo imaging on headphones", c.crossfeedEnabled, (v) => pushConfig({ crossfeedEnabled: v }))
+        makeOptRow("BS2B Headphone Crossfeed", "Natural speaker-like stereo imaging on headphones", c.crossfeedEnabled, (v) => pushConfig({ crossfeedEnabled: v }))
       );
       const cg = document.createElement("div"); cg.className = "ts-grid4";
       ["Jan Meier", "Chu Moy", "Default", "Custom"].forEach((nm, idx) => {
@@ -5614,7 +5831,7 @@
         makeOptRow("Vocal De-Esser & Tube Warmth", "", c.deesserEnabled, (v) => pushConfig({ deesserEnabled: v })),
         makeSlider("Tube Warmth Drive", Number(c.tubeDriveDb).toFixed(1), 0, 12, 0.5, (v) => `${Number(v).toFixed(1)} dB`, (v) => pushConfig({ tubeDriveDb: v, tubeEnabled: v > 0.2 }, false)),
         makeSlider("Subsonic HPF", Math.round(c.subsonicHz), 0, 80, 5, (v) => (v < 15 ? "Off" : `${Math.round(v)} Hz`), (v) => pushConfig({ subsonicHz: v < 15 ? 0 : v }, false)),
-        makeOptRow("HRIR Convolver + N2 .wav / .sofa Importer", "", c.convolverEnabled, (v) => pushConfig({ convolverEnabled: v, convolverFile: c.convolverFile || state.irFiles[0] || "" }))
+        makeOptRow("HRIR Convolver (.wav / .sofa Importer)", "", c.convolverEnabled, (v) => pushConfig({ convolverEnabled: v, convolverFile: c.convolverFile || state.irFiles[0] || "" }))
       );
       const sel = document.createElement("select"); sel.className = "ts-sel-input";
       sel.innerHTML = `<option value="">-- Select HRIR / Room --</option>` + state.irFiles.map((fn) => `<option value="${escHtml(fn)}" ${fn === c.convolverFile ? "selected" : ""}>${escHtml(fn)}</option>`).join("");
@@ -5635,7 +5852,7 @@
         makeSlider("Convolver Mix", Math.round(c.convolverMix), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ convolverMix: v }, false)),
         makeOptRow("Late-Night & 3-Band Broadcast Dynamics", "", c.nightModeEnabled, (v) => pushConfig({ nightModeEnabled: v })),
         makeOptRow("3-Band Broadcast Compressor", "", c.multibandEnabled, (v) => pushConfig({ multibandEnabled: v })),
-        makeOptRow("A6 EBU R128 K-Weighted Smart ReplayGain", "Matches true perceived loudness across Ogg & FLAC", c.smartGainEnabled, (v) => pushConfig({ smartGainEnabled: v })),
+        makeOptRow("EBU R128 K-Weighted Smart ReplayGain", "Matches true perceived loudness across Ogg & FLAC", c.smartGainEnabled, (v) => pushConfig({ smartGainEnabled: v })),
         makeSlider("Target Loudness", Math.round(Number(c.smartGainTargetLufs ?? -14)), -23, -8, 1, (v) => `${Math.round(v)} LUFS`, (v) => pushConfig({ smartGainTargetLufs: v }, false)),
         makeSlider("True Peak Limiter Ceiling", Number(c.limiterCeilingDb ?? -0.3).toFixed(1), -3.0, -0.1, 0.1, (v) => `${Number(v).toFixed(1)} dBTP`, (v) => pushConfig({ limiterCeilingDb: v }, false)),
         makeSlider("L / R Balance", Number(c.balance ?? 0).toFixed(2), -1, 1, 0.02, (v) => (Math.abs(v) < 0.02 ? "Center" : v < 0 ? `L ${Math.round(-v * 100)}%` : `R ${Math.round(v * 100)}%`), (v) => pushConfig({ balance: v }, false)),
@@ -5655,10 +5872,10 @@
         makeOptRow("Auto-Lossless (FLAC / WAV)", "Automatically replaces Spotify PCM with local FLAC before DSP", local.autoLossless, (v) => {
           local.autoLossless = v; saveLocalPrefs(); if (v) losslessMgr.onSongChange(); else losslessMgr.stop(); renderPanel();
         }),
-        makeOptRow("C2 Predictive Queue Auto-Cache", "Pre-downloads next 2 queued tracks in FLAC via Soulseek", local.predictiveQueueCache, (v) => {
+        makeOptRow("Predictive Queue Auto-Cache", "Pre-downloads next 2 queued tracks in FLAC via Soulseek", local.predictiveQueueCache, (v) => {
           local.predictiveQueueCache = v; saveLocalPrefs(); renderPanel();
         }),
-        makeOptRow("C1 Auto-Reject Fake FLAC Transcodes (<17 kHz)", "Verifies real FFT spectrum shelf before saving downloads", state.slsk.rejectFakeFlac !== false, (v) => {
+        makeOptRow("Auto-Reject Fake FLAC Transcodes (<17 kHz)", "Verifies real FFT spectrum shelf before saving downloads", state.slsk.rejectFakeFlac !== false, (v) => {
           state.slsk.rejectFakeFlac = v;
           fetch(`${SLSK_API}/slsk/options`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rejectFakeFlac: v }) }).catch(() => {});
           renderPanel();
@@ -5687,7 +5904,7 @@
       // C6: Blind ABX Lossless Comparator
       const cAbx = document.createElement("div"); cAbx.className = "ts-card";
       const abx = studioPro.abx;
-      cAbx.innerHTML = `<div class="ts-label">C6 Blind ABX Comparator (Spotify Ogg vs Local FLAC)</div><div class="ts-hint">${abx.active ? `Trial ${abx.trials + 1}/${abx.totalTarget} · Listening to: <b>${abx.currentListen}</b> · Score: ${abx.correct}/${abx.trials} (p = ${abx.binomP(abx.correct, abx.trials).toFixed(3)})` : "Instant glitch-free C++ audio-thread switching to test if you can hear Lossless."}</div>`;
+      cAbx.innerHTML = `<div class="ts-label">Blind ABX Comparator (Spotify Ogg vs Local FLAC)</div><div class="ts-hint">${abx.active ? `Trial ${abx.trials + 1}/${abx.totalTarget} · Listening to: <b>${abx.currentListen}</b> · Score: ${abx.correct}/${abx.trials} (p = ${abx.binomP(abx.correct, abx.trials).toFixed(3)})` : "Instant glitch-free C++ audio-thread switching to test if you can hear Lossless."}</div>`;
       const abxBtns = document.createElement("div"); abxBtns.className = "ts-wrap";
       if (!abx.active) {
         const bGo = document.createElement("button"); bGo.className = "ts-btn ts-btn-pri"; bGo.textContent = "Start Blind ABX Test"; bGo.onclick = () => abx.start();
@@ -5764,7 +5981,7 @@
       const lr = document.createElement("div"); lr.className = "ts-row";
       lr.innerHTML = `<div><div class="ts-label">Local Lossless Library (${state.losslessFiles.length})</div><div class="ts-hint">Primary + ${state.extraLosslessDirs.length} extra folder(s)</div></div>`;
       const lActs = document.createElement("div"); lActs.className = "ts-wrap";
-      const bAddDir = document.createElement("button"); bAddDir.className = "ts-btn"; bAddDir.textContent = "+ Folder (C3)";
+      const bAddDir = document.createElement("button"); bAddDir.className = "ts-btn"; bAddDir.textContent = "+ Folder";
       bAddDir.onclick = () => studioPro.openInputModal({
         title: "Add External Local/NAS Lossless Folder (Read-Only)",
         hint: "Enter one folder path per line (Taurus scans .flac/.wav and never deletes external files):",
@@ -5791,14 +6008,14 @@
         const bs = document.createElement("div"); bs.style.cssText = "display:flex;gap:3px;flex-shrink:0";
         const bp = document.createElement("button"); bp.className = "ts-btn"; bp.textContent = "Anchor";
         bp.onclick = () => { const cur = getCurrentTrack(); losslessMgr.attachFile(f.name, cur ? cur.positionSec : -1); };
-        const bSpec = document.createElement("button"); bSpec.className = "ts-btn"; bSpec.textContent = "C1"; bSpec.title = "Anti-Fake-FLAC Spectral Check";
+        const bSpec = document.createElement("button"); bSpec.className = "ts-btn"; bSpec.textContent = "FFT"; bSpec.title = "Anti-Fake-FLAC Spectral Check";
         bSpec.onclick = async () => {
           Spicetify.showNotification?.("Analyzing FFT spectrum shelf...");
           const r = await (await fetch(`${SLSK_API}/lossless/analyze?file=${encodeURIComponent(f.name)}`)).json();
           if (r.ok) { spectralPreview = { ...r, file: f.name }; renderPanel(); }
           else Spicetify.showNotification?.(r.error || "Analysis failed", true);
         };
-        const bCvt = document.createElement("button"); bCvt.className = "ts-btn"; bCvt.textContent = "FX/C4"; bCvt.title = "Tag / Convert / Offline FX Render";
+        const bCvt = document.createElement("button"); bCvt.className = "ts-btn"; bCvt.textContent = "Export"; bCvt.title = "Tag / Convert / Offline FX Render";
         bCvt.onclick = () => studioPro.openInputModal({
           title: `Export / Tag: ${f.name}`,
           hint: "Enter action: 'tag' (embed Spotify metadata & HD cover), 'alac', 'opus', 'mp3', 'slowed' (Offline Slowed+Reverb), or 'fx' (render active PEQ/Bass/Karaoke).",
@@ -5857,7 +6074,7 @@
 
       // A10: Binaural Beats Focus Engine
       const cBin = document.createElement("div"); cBin.className = "ts-card";
-      cBin.appendChild(makeOptRow("A10 Binaural Beats Focus Engine (Headphones)", "Pure stereo L/R phase-locked oscillators in C++", c.binauralEnabled, (v) => pushConfig({ binauralEnabled: v })));
+      cBin.appendChild(makeOptRow("Binaural Beats Focus Engine (Headphones)", "Pure stereo L/R phase-locked oscillators in C++", c.binauralEnabled, (v) => pushConfig({ binauralEnabled: v })));
       const bg = document.createElement("div"); bg.className = "ts-grid5";
       [["Delta 2Hz", 2], ["Theta 6Hz", 6], ["Alpha 10Hz", 10], ["Beta 16Hz", 16], ["Gamma 40Hz", 40]].forEach(([lbl, hz]) => {
         const b = document.createElement("button"); b.className = "ts-pill" + (c.binauralEnabled && Math.abs(c.binauralBeatHz - hz) < 1 ? " sel" : "");
@@ -5874,7 +6091,7 @@
       // D4: Smart Sleep Timer (Mins / End-of-Track / End-of-Album + Fade + PC Sleep)
       const cSlp = document.createElement("div"); cSlp.className = "ts-card";
       const rem = ambientEngine.remainingText();
-      cSlp.innerHTML = `<div class="ts-label">D4 Smart Sleep Timer (with ${local.sleepFadeSec || 30}s Fade-Out)</div><div class="ts-hint">${rem ? `Active: ${rem}` : "Select minutes or end-of-track/album"}</div>`;
+      cSlp.innerHTML = `<div class="ts-label">Smart Sleep Timer (with ${local.sleepFadeSec || 30}s Fade-Out)</div><div class="ts-hint">${rem ? `Active: ${rem}` : "Select minutes or end-of-track/album"}</div>`;
       const sg = document.createElement("div"); sg.className = "ts-grid4";
       [[0, "mins", "Off"], [15, "mins", "15 min"], [30, "mins", "30 min"], [60, "mins", "60 min"], [0, "endTrack", "End Track"], [0, "endAlbum", "End Album"]].forEach(([m, md, lbl]) => {
         const b = document.createElement("button"); b.className = "ts-pill" + ((md === "mins" ? (local.sleepMode === "mins" && local.sleepMinutes === m) : local.sleepMode === md) ? " sel" : "");
@@ -5888,7 +6105,7 @@
       // B3 + J3: Live Audiophile & Musical Key/Chord Meters
       const cM = document.createElement("div"); cM.className = "ts-card";
       const mt = state.meters;
-      cM.innerHTML = `<div class="ts-label">B3/J3 Live Audiophile & Musical Meters</div>
+      cM.innerHTML = `<div class="ts-label">Live Audiophile & Musical Meters</div>
         <div class="ts-grid4">
           <div class="ts-pill" style="cursor:default">BPM<small id="ts-m-bpm">${mt.bpm > 0 ? Math.round(mt.bpm) + " BPM" : "..."}</small></div>
           <div class="ts-pill" style="cursor:default">Chord/Key<small id="ts-m-chord">${escHtml(studioPro.detectLiveChord(mt.chroma))}</small></div>
@@ -5904,7 +6121,7 @@
       // D1/D2: Harmonic AutoMix + DJ-Set Queue Sorter
       const cDj = document.createElement("div"); cDj.className = "ts-card";
       cDj.append(
-        makeOptRow("D1 Harmonic AutoMix (220 Hz Bass-Swap)", "Smooth bass-cut outro into next track bass drop", local.autoMixEnabled, (v) => { local.autoMixEnabled = v; saveLocalPrefs(); djTools.resetAutoMixDsp(); djTools.ensureAutoMixLoop(); syncButton(); renderPanel(); }),
+        makeOptRow("Harmonic AutoMix (220 Hz Bass-Swap)", "Smooth bass-cut outro into next track bass drop", local.autoMixEnabled, (v) => { local.autoMixEnabled = v; saveLocalPrefs(); djTools.resetAutoMixDsp(); djTools.ensureAutoMixLoop(); syncButton(); renderPanel(); }),
         makeSlider("AutoMix Window", local.autoMixSec || 6, 3, 12, 1, (v) => `${Math.round(v)} s`, (v) => { local.autoMixSec = v; saveLocalPrefs(); })
       );
       const amRow = document.createElement("div"); amRow.className = "ts-row";
@@ -5912,12 +6129,12 @@
       const bTestAm = document.createElement("button"); bTestAm.className = "ts-btn ts-btn-pri"; bTestAm.textContent = "Test AutoMix"; bTestAm.onclick = () => djTools.testAutoMixNow();
       amRow.appendChild(bTestAm); cDj.appendChild(amRow);
       const qActs = document.createElement("div"); qActs.className = "ts-wrap";
-      const bHarm = document.createElement("button"); bHarm.className = "ts-btn ts-btn-pri"; bHarm.textContent = "D2 Harmonic Queue Sort (Camelot)"; bHarm.onclick = () => librarySocial.sortQueueHarmonically();
+      const bHarm = document.createElement("button"); bHarm.className = "ts-btn ts-btn-pri"; bHarm.textContent = "Harmonic Queue Sort (Camelot)"; bHarm.onclick = () => librarySocial.sortQueueHarmonically();
       const bShuf = document.createElement("button"); bShuf.className = "ts-btn"; bShuf.textContent = "True Shuffle"; bShuf.onclick = () => djTools.trueShuffleQueue();
       const bRad = document.createElement("button"); bRad.className = "ts-btn"; bRad.textContent = "Smart Radio"; bRad.onclick = () => djTools.startSmartRadio();
       qActs.append(bHarm, bShuf, bRad); cDj.appendChild(qActs);
       cDj.append(
-        makeOptRow("D5 Leading + Trailing Silence Trimmer", "Auto-skips silent intros & dead air tails", c.trimSilenceEnabled, (v) => { pushConfig({ trimSilenceEnabled: v }); visualizer.sync(); }),
+        makeOptRow("Leading + Trailing Silence Trimmer", "Auto-skips silent intros & dead air tails", c.trimSilenceEnabled, (v) => { pushConfig({ trimSilenceEnabled: v }); visualizer.sync(); }),
         makeOptRow("Stop After Current Track", "", local.stopAfterTrack, (v) => { local.stopAfterTrack = v; saveLocalPrefs(); renderPanel(); }),
         makeOptRow("Smooth Play/Pause Fade", "", c.smoothFadeEnabled, (v) => pushConfig({ smoothFadeEnabled: v })),
         makeOptRow("Mouse Wheel Fine Control", "", local.wheelFineControl, (v) => { local.wheelFineControl = v; saveLocalPrefs(); renderPanel(); })
@@ -5929,7 +6146,7 @@
       const curTr = getCurrentTrack();
       const cues = (curTr?.uri && local.hotCues?.[curTr.uri]) || [null, null, null, null];
       const fmtS = (ms) => ms == null ? "--:--" : `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, "0")}`;
-      cLp.innerHTML = `<div class="ts-label">D3 CDJ Hot-Cues (Alt+1..4) & J5/J6 Practice Loop / Micro-Sampler</div>`;
+      cLp.innerHTML = `<div class="ts-label">CDJ Hot-Cues (Alt+1..4) & Practice Loop / Micro-Sampler</div>`;
       const cueG = document.createElement("div"); cueG.className = "ts-grid4";
       [0, 1, 2, 3].forEach((idx) => {
         const b = document.createElement("button"); b.className = "ts-pill" + (cues[idx] != null ? " sel" : "");
@@ -5944,15 +6161,15 @@
       const lpBtns = document.createElement("div"); lpBtns.className = "ts-wrap";
       const bA = document.createElement("button"); bA.className = "ts-btn"; bA.textContent = `Set A (${fmtS(lp.a)})`; bA.onclick = djTools.setA;
       const bB = document.createElement("button"); bB.className = "ts-btn"; bB.textContent = `Set B (${fmtS(lp.b)})`; bB.onclick = djTools.setB;
-      const bRamp = document.createElement("button"); bRamp.className = "ts-btn" + (lp.rampEnabled ? " ts-btn-pri" : ""); bRamp.textContent = lp.rampEnabled ? "Speed-Ramp ON (+5%)" : "J5 Speed-Ramp";
+      const bRamp = document.createElement("button"); bRamp.className = "ts-btn" + (lp.rampEnabled ? " ts-btn-pri" : ""); bRamp.textContent = lp.rampEnabled ? "Speed-Ramp ON (+5%)" : "Speed-Ramp";
       bRamp.onclick = () => djTools.setRamp(!lp.rampEnabled, 0.05);
       const bCl = document.createElement("button"); bCl.className = "ts-btn ts-btn-danger"; bCl.textContent = "Clear"; bCl.onclick = djTools.clearLoop;
       lpBtns.append(bA, bB, bRamp, bCl); cLp.appendChild(lpBtns);
 
-      // J6 Micro-Sampler 24-bit WAV Loop Chopper
+      // Micro-Sampler 24-bit WAV Loop Chopper
       const smpRow = document.createElement("div"); smpRow.className = "ts-wrap";
       [4, 8, 16].forEach((bars) => {
-        const b = document.createElement("button"); b.className = "ts-btn"; b.textContent = `J6 Chop ${bars}-Bar WAV`;
+        const b = document.createElement("button"); b.className = "ts-btn"; b.textContent = `Chop ${bars}-Bar WAV`;
         b.onclick = async () => {
           const bpm = state.meters.bpm > 55 ? state.meters.bpm : (c.metronomeBpm || 120);
           const r = await (await fetch(`${API}/api/sample/capture`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bars, bpm, name: curTr?.title || "Loop" }) })).json();
@@ -5964,7 +6181,7 @@
 
       // J4 Sample-Accurate Metronome & Tap Tempo
       cLp.append(
-        makeOptRow("J4 Sample-Accurate Metronome", `Click track in C++ (${Math.round(c.metronomeBpm || 120)} BPM)`, c.metronomeEnabled, (v) => pushConfig({ metronomeEnabled: v })),
+        makeOptRow("Sample-Accurate Metronome", `Click track in C++ (${Math.round(c.metronomeBpm || 120)} BPM)`, c.metronomeEnabled, (v) => pushConfig({ metronomeEnabled: v })),
         makeSlider("Metronome BPM", Math.round(c.metronomeBpm || 120), 40, 240, 1, (v) => `${Math.round(v)} BPM`, (v) => pushConfig({ metronomeBpm: v }, false))
       );
       const metBtns = document.createElement("div"); metBtns.className = "ts-wrap";
@@ -5975,7 +6192,7 @@
 
       // D6 Smart Radio Filter Rules + K4 Fatigue Cooldown + Blocklist
       const cBlk = document.createElement("div"); cBlk.className = "ts-card";
-      cBlk.innerHTML = `<div class="ts-label">D6 Smart Queue Rules, K4 Fatigue Cooldown & Blocklist</div>`;
+      cBlk.innerHTML = `<div class="ts-label">Smart Queue Rules, Fatigue Cooldown & Blocklist</div>`;
       const rr = local.radioRules;
       const rGrid = document.createElement("div"); rGrid.className = "ts-grid3";
       [["Skip Live", "skipLive"], ["Skip Remix", "skipRemix"], ["Skip Sped/Slow", "skipSpedSlow"], ["Skip Clean", "skipClean"], ["Skip Acoustic", "skipAcoustic"], ["Skip Instrum.", "skipInstrumental"]].forEach(([lbl, k]) => {
@@ -5983,7 +6200,7 @@
         b.onclick = () => { rr[k] = !rr[k]; saveLocalPrefs(); renderPanel(); }; rGrid.appendChild(b);
       });
       cBlk.append(rGrid,
-        makeOptRow("K4 Song Fatigue Auto-Skip", `Skips songs played >=${local.fatigueCooldown.maxPlays}x in last ${local.fatigueCooldown.windowDays} days`, local.fatigueCooldown.enabled, (v) => { local.fatigueCooldown.enabled = v; saveLocalPrefs(); renderPanel(); })
+        makeOptRow("Song Fatigue Auto-Skip", `Skips songs played >=${local.fatigueCooldown.maxPlays}x in last ${local.fatigueCooldown.windowDays} days`, local.fatigueCooldown.enabled, (v) => { local.fatigueCooldown.enabled = v; saveLocalPrefs(); renderPanel(); })
       );
       const blkBtns = document.createElement("div"); blkBtns.className = "ts-wrap";
       const bBA = document.createElement("button"); bBA.className = "ts-btn"; bBA.textContent = "+ Block Artist";
@@ -6004,7 +6221,7 @@
       cMot.append(
         makeOptRow("Animated Artwork (Apple Music + Canvas)", "", local.animatedArtwork, (v) => { local.animatedArtwork = v; saveLocalPrefs(); coverEngine.syncVisuals(); renderPanel(); }),
         makeOptRow("Animated Wallpaper Backdrop", "", local.animatedWallpaper, (v) => { local.animatedWallpaper = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); renderPanel(); }),
-        makeOptRow("B2 WebGL Audio-Reactive Liquid Mesh Shader", "GPU procedural fluid mesh driven by real sub-bass energy", local.webglMesh, (v) => { local.webglMesh = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); })
+        makeOptRow("WebGL Audio-Reactive Liquid Mesh Shader", "GPU procedural fluid mesh driven by real sub-bass energy", local.webglMesh, (v) => { local.webglMesh = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); })
       );
       const mStat = document.createElement("div"); mStat.className = "ts-hint"; mStat.id = "ts-motion-status"; mStat.style.color = "#bae6fd"; mStat.textContent = coverEngine.getMotionStatusText();
       cMot.appendChild(mStat);
@@ -6012,9 +6229,9 @@
       const bPip = document.createElement("button"); bPip.className = "ts-btn ts-btn-pri"; bPip.textContent = floatingPipBar.isOpen() ? "Close Floating Bar" : "Floating PiP Bar";
       bPip.onclick = () => floatingPipBar.isOpen() ? (floatingPipBar.close(), renderPanel()) : floatingPipBar.open();
       const bFs = document.createElement("button"); bFs.className = "ts-btn"; bFs.textContent = "Fullscreen (Shift+F)"; bFs.onclick = () => { setOpen(false); fullscreenView.setOpen(true); };
-      const bCf = document.createElement("button"); bCf.className = "ts-btn"; bCf.textContent = "L7 3D Cover Flow"; bCf.onclick = () => { setOpen(false); librarySocial.coverFlow.open(); };
-      const bTh = document.createElement("button"); bTh.className = "ts-btn"; bTh.textContent = "L5 2nd-Monitor Theater"; bTh.onclick = () => librarySocial.openTheaterPopout();
-      const bL1 = document.createElement("button"); bL1.className = "ts-btn"; bL1.textContent = "L1 Custom Cover/Video";
+      const bCf = document.createElement("button"); bCf.className = "ts-btn"; bCf.textContent = "3D Cover Flow"; bCf.onclick = () => { setOpen(false); librarySocial.coverFlow.open(); };
+      const bTh = document.createElement("button"); bTh.className = "ts-btn"; bTh.textContent = "2nd-Monitor Theater"; bTh.onclick = () => librarySocial.openTheaterPopout();
+      const bL1 = document.createElement("button"); bL1.className = "ts-btn"; bL1.textContent = "Custom Cover/Video";
       bL1.onclick = () => {
         const cur = getCurrentTrack(); if (!cur?.uri) return;
         const fi = document.createElement("input"); fi.type = "file"; fi.accept = "image/*,video/webm,video/mp4";
@@ -6032,20 +6249,20 @@
       // E1-E5: Lyrics Engine, Language Study, LRC Offset, Tap-to-Sync, Lyric Card, Dossier
       const cLy = document.createElement("div"); cLy.className = "ts-card";
       cLy.append(
-        makeOptRow("E1 Word-by-Word Synced Lyrics (ELRC / LRCLIB)", "", local.lyricsEnabled, (v) => { local.lyricsEnabled = v; saveLocalPrefs(); if (v) lyricsEngine.loadForTrack(getCurrentTrack(), true); lyricsEngine.renderOverlay(); renderPanel(); }),
+        makeOptRow("Word-by-Word Synced Lyrics (ELRC / LRCLIB)", "", local.lyricsEnabled, (v) => { local.lyricsEnabled = v; saveLocalPrefs(); if (v) lyricsEngine.loadForTrack(getCurrentTrack(), true); lyricsEngine.renderOverlay(); renderPanel(); }),
         makeOptRow("Romanize Lyrics (JP/KR/RU/GR)", "", local.lyricsRomanize, (v) => { local.lyricsRomanize = v; if (v) local.lyricsEnabled = true; saveLocalPrefs(); lyricsEngine.loadForTrack(getCurrentTrack(), true); renderPanel(); }),
         makeOptRow("Live Lyrics Translation", "", local.lyricsTranslate, (v) => { local.lyricsTranslate = v; if (v) local.lyricsEnabled = true; saveLocalPrefs(); lyricsEngine.loadForTrack(getCurrentTrack(), true); renderPanel(); }),
-        makeOptRow("E2 Language Learning Mode (Click Words)", `Click any lyric word to define & save (${(local.glossary || []).length} saved)`, local.langStudyMode, (v) => { local.langStudyMode = v; saveLocalPrefs(); lyricsEngine.renderOverlay(); fullscreenView.updateLyric(); renderPanel(); })
+        makeOptRow("Language Learning Mode (Click Words)", `Click any lyric word to define & save (${(local.glossary || []).length} saved)`, local.langStudyMode, (v) => { local.langStudyMode = v; saveLocalPrefs(); lyricsEngine.renderOverlay(); fullscreenView.updateLyric(); renderPanel(); })
       );
       const offRow = document.createElement("div"); offRow.className = "ts-wrap";
       [[-250, "-250ms"], [-50, "-50ms"], [50, "+50ms"], [250, "+250ms"]].forEach(([d, lbl]) => {
         const b = document.createElement("button"); b.className = "ts-btn"; b.textContent = lbl; b.onclick = () => lyricsEngine.adjustOffsetMs(d); offRow.appendChild(b);
       });
-      const bTapSync = document.createElement("button"); bTapSync.className = "ts-btn"; bTapSync.textContent = "E3 Tap-to-Sync"; bTapSync.onclick = () => studioPro.openTapToSyncEditor();
-      const bCard1 = document.createElement("button"); bCard1.className = "ts-btn ts-btn-pri"; bCard1.textContent = "E5 Card 1:1"; bCard1.onclick = () => studioPro.generateLyricCard("1:1");
-      const bCard9 = document.createElement("button"); bCard9.className = "ts-btn"; bCard9.textContent = "Card 9:16"; bCard9.onclick = () => studioPro.generateLyricCard("9:16");
+      const bTapSync = document.createElement("button"); bTapSync.className = "ts-btn"; bTapSync.textContent = "Tap-to-Sync"; bTapSync.onclick = () => studioPro.openTapToSyncEditor();
+      const bCard1 = document.createElement("button"); bCard1.className = "ts-btn ts-btn-pri"; bCard1.textContent = "Lyric Card 1:1"; bCard1.onclick = () => studioPro.generateLyricCard("1:1");
+      const bCard9 = document.createElement("button"); bCard9.className = "ts-btn"; bCard9.textContent = "Lyric Card 9:16"; bCard9.onclick = () => studioPro.generateLyricCard("9:16");
       const bGlos = document.createElement("button"); bGlos.className = "ts-btn"; bGlos.textContent = "Export Glossary"; bGlos.onclick = lyricsEngine.exportGlossaryCsv;
-      const bDos = document.createElement("button"); bDos.className = "ts-btn"; bDos.textContent = "E4 Track Dossier";
+      const bDos = document.createElement("button"); bDos.className = "ts-btn"; bDos.textContent = "Track Dossier";
       bDos.onclick = async () => { dossierPreview = { loading: true }; renderPanel(); dossierPreview = await fetchTrackDossierData(getCurrentTrack()); renderPanel(); };
       offRow.append(bTapSync, bCard1, bCard9, bGlos, bDos);
       const lyPrev = document.createElement("div"); lyPrev.className = "ts-preview"; lyPrev.id = "ts-lyrics-preview"; lyPrev.innerHTML = lyricsEngine.renderPreviewHtml();
@@ -6065,7 +6282,7 @@
 
       // B1/B4: 60 FPS Visualizer (6 Modes)
       const cViz = document.createElement("div"); cViz.className = "ts-card";
-      cViz.appendChild(makeOptRow("B1/B4 Live 60 FPS Visualizer", "FFT, Oscilloscope, VU, Stereo Vectorscope & Waterfall Spectrogram", local.visualizer, (v) => { local.visualizer = v; saveLocalPrefs(); visualizer.sync(); renderPanel(); }));
+      cViz.appendChild(makeOptRow("Live 60 FPS Visualizer", "FFT, Oscilloscope, VU, Stereo Vectorscope & Waterfall Spectrogram", local.visualizer, (v) => { local.visualizer = v; saveLocalPrefs(); visualizer.sync(); renderPanel(); }));
       const vm = document.createElement("div"); vm.className = "ts-grid3";
       [["bars", "FFT Bars"], ["mirror", "Mirrored"], ["scope", "Oscilloscope"], ["vu", "VU Meter"], ["vector", "Vectorscope"], ["waterfall", "Waterfall"]].forEach(([id, lbl]) => {
         const b = document.createElement("button"); b.className = "ts-pill" + (local.vizMode === id ? " sel" : ""); b.textContent = lbl;
@@ -6073,9 +6290,9 @@
       });
       cViz.appendChild(vm); body.appendChild(cViz);
 
-      // G3 Theme Studio + L6 5 Layout Presets + O1 Modular Bloat Cleaner
+      // Theme Studio + Layout Presets + Modular Bloat Cleaner
       const cTh = document.createElement("div"); cTh.className = "ts-card";
-      cTh.innerHTML = `<div class="ts-label">Themes, L6 Layouts, G3 Theme Studio & O1 Bloat Cleaner</div>`;
+      cTh.innerHTML = `<div class="ts-label">Themes, Layouts, Theme Studio & Bloat Cleaner</div>`;
       const tg = document.createElement("div"); tg.className = "ts-grid3";
       [["taurusGlass", "TaurusGlass"], ["amoled", "AMOLED #000"], ["appleDark", "Apple Dark"], ["appleLight", "Apple Light"], ["spotifyClean", "Spotify Clean"]].forEach(([id, lbl]) => {
         const b = document.createElement("button"); b.className = "ts-pill" + (local.themePreset === id ? " sel" : ""); b.textContent = lbl;
@@ -6087,7 +6304,7 @@
         b.onclick = () => { local.layoutPreset = id; saveLocalPrefs(); applyUiTweaks(); renderPanel(); }; lg.appendChild(b);
       });
       cTh.append(tg, lg,
-        makeOptRow("G3 Theme Studio (Custom Blur / Opacity / Accent)", "", local.themeStudio.enabled, (v) => { local.themeStudio.enabled = v; saveLocalPrefs(); applyUiTweaks(); renderPanel(); })
+        makeOptRow("Theme Studio (Custom Blur / Opacity / Accent)", "", local.themeStudio.enabled, (v) => { local.themeStudio.enabled = v; saveLocalPrefs(); applyUiTweaks(); renderPanel(); })
       );
       if (local.themeStudio.enabled) {
         cTh.append(
@@ -6124,7 +6341,7 @@
       // K7: Wrapped + 52-Week Annual Heatmap
       const sum = playStats.computeSummary();
       const cWr = document.createElement("div"); cWr.className = "ts-card";
-      cWr.innerHTML = `<div class="ts-label">K7 Live Local Wrapped & Activity Heatmap</div>
+      cWr.innerHTML = `<div class="ts-label">Live Local Wrapped & Activity Heatmap</div>
         <div class="ts-grid3">
           <div class="ts-pill" style="cursor:default">Plays<small>${sum.totalPlays}</small></div>
           <div class="ts-pill" style="cursor:default">Minutes<small>${sum.totalMins} min</small></div>
@@ -6142,7 +6359,7 @@
       const cRate = document.createElement("div"); cRate.className = "ts-card";
       const curTr = getCurrentTrack();
       const curRec = (curTr?.uri && local.ratings?.[curTr.uri]) || { stars: 0, note: "" };
-      cRate.innerHTML = `<div class="ts-label">K8 Star Rating, Notes & Mood Tags</div><div class="ts-hint">${escHtml(curTr?.title ? `${curTr.artist} — ${curTr.title}` : "Play a track to rate or tag")}</div>`;
+      cRate.innerHTML = `<div class="ts-label">Star Rating, Notes & Mood Tags</div><div class="ts-hint">${escHtml(curTr?.title ? `${curTr.artist} — ${curTr.title}` : "Play a track to rate or tag")}</div>`;
       const stRow = document.createElement("div"); stRow.className = "ts-wrap";
       [1, 2, 3, 4, 5].forEach((n) => {
         const b = document.createElement("button"); b.className = "ts-btn" + (curRec.stars >= n ? " ts-btn-pri" : ""); b.textContent = "★";
@@ -6169,16 +6386,16 @@
 
       // K1-K6: Library Super-Tools (Smart Playlists, Ghost Fixer, Set Ops, Universal Importer, Clean Releases)
       const cPl = document.createElement("div"); cPl.className = "ts-card";
-      cPl.innerHTML = `<div class="ts-label">K1–K6 Playlist & Discovery Power Tools</div>`;
+      cPl.innerHTML = `<div class="ts-label">Playlist & Discovery Power Tools</div>`;
       const pb = document.createElement("div"); pb.className = "ts-wrap";
       const mkB = (lbl, cls, fn) => { const b = document.createElement("button"); b.className = "ts-btn " + cls; b.textContent = lbl; b.onclick = fn; return b; };
       pb.append(
-        mkB("K1 Smart Playlist (4★+)", "ts-btn-pri", () => librarySocial.runSmartPlaylistRules({ minRating: 4, name: "Taurus 4★+ Favorites" })),
-        mkB("K1 Local FLAC Mix", "", () => librarySocial.runSmartPlaylistRules({ onlyLossless: true, name: "Taurus True Lossless" })),
-        mkB("K2 Fix Ghost Tracks", "", () => librarySocial.fixGhostTracks()),
-        mkB("K3 Set Ops (Merge/Diff)", "", () => librarySocial.openPlaylistSetOpsModal()),
-        mkB("K5 Universal Importer", "ts-btn-pri", () => librarySocial.openUniversalImporterModal()),
-        mkB("K6 Clean Releases Radar", "", async () => { Spicetify.showNotification?.("Scanning followed artists..."); await librarySocial.fetchCleanNewReleases(false); renderPanel(); }),
+        mkB("Smart Playlist (4★+)", "ts-btn-pri", () => librarySocial.runSmartPlaylistRules({ minRating: 4, name: "Taurus 4★+ Favorites" })),
+        mkB("Local FLAC Mix", "", () => librarySocial.runSmartPlaylistRules({ onlyLossless: true, name: "Taurus True Lossless" })),
+        mkB("Fix Ghost Tracks", "", () => librarySocial.fixGhostTracks()),
+        mkB("Set Ops (Merge/Diff)", "", () => librarySocial.openPlaylistSetOpsModal()),
+        mkB("Universal Importer", "ts-btn-pri", () => librarySocial.openUniversalImporterModal()),
+        mkB("Clean Releases Radar", "", async () => { Spicetify.showNotification?.("Scanning followed artists..."); await librarySocial.fetchCleanNewReleases(false); renderPanel(); }),
         mkB("Remove Duplicates", "ts-btn-danger", () => playlistTools.removeDuplicates()),
         mkB("JSON", "", () => playlistTools.exportPlaylist("json")),
         mkB("CSV", "", () => playlistTools.exportPlaylist("csv")),
@@ -6196,26 +6413,31 @@
       }
       body.appendChild(cPl);
 
-      // Extended History Search
+      // Extended History Search (live focus-safe filtering)
       const cHi = document.createElement("div"); cHi.className = "ts-card";
       const hIn = document.createElement("input"); hIn.className = "ts-sel-input"; hIn.placeholder = "Search local play history (up to 10,000 plays)...";
-      hIn.value = historyQuery; hIn.oninput = () => { historyQuery = hIn.value; };
-      const bH = document.createElement("button"); bH.className = "ts-btn"; bH.textContent = "Filter History"; bH.onclick = () => renderPanel();
-      cHi.append(hIn, bH);
-      const qLow = historyQuery.trim().toLowerCase();
-      for (const h of playStats.loadLog().slice().reverse().filter((e) => !qLow || `${e.artist} ${e.title}`.toLowerCase().includes(qLow)).slice(0, 10)) {
-        const row = document.createElement("div"); row.className = "ts-ll-item";
-        const dt = new Date(h.ts).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-        row.innerHTML = `<div style="min-width:0"><div class="ts-ll-name">${escHtml(h.artist)} — ${escHtml(h.title)}</div><div class="ts-ll-meta">${dt}${h.lossless ? " · LOSSLESS" : ""}</div></div>`;
-        cHi.appendChild(row);
-      }
+      hIn.value = historyQuery;
+      const hList = document.createElement("div"); hList.style.cssText = "display:flex;flex-direction:column;gap:5px;";
+      const drawHistory = () => {
+        hList.innerHTML = "";
+        const qLow = historyQuery.trim().toLowerCase();
+        for (const h of playStats.loadLog().slice().reverse().filter((e) => !qLow || `${e.artist} ${e.title}`.toLowerCase().includes(qLow)).slice(0, 12)) {
+          const row = document.createElement("div"); row.className = "ts-ll-item";
+          const dt = new Date(h.ts).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+          row.innerHTML = `<div style="min-width:0"><div class="ts-ll-name">${escHtml(h.artist)} — ${escHtml(h.title)}</div><div class="ts-ll-meta">${dt}${h.lossless ? " · LOSSLESS" : ""}</div></div>`;
+          hList.appendChild(row);
+        }
+      };
+      hIn.oninput = () => { historyQuery = hIn.value; drawHistory(); };
+      drawHistory();
+      cHi.append(hIn, hList);
       body.appendChild(cHi);
 
     // ==================== TAB 8: SYSTEM / SOCIAL / DIAGNOSTICS ====================
     } else if (activeTab === "system") {
-      // M4/M5 Audio Output Switcher + Exclusive Mode + A2 Auto-Device Profile
+      // Audio Output Switcher + Exclusive Mode + Auto-Device Profile
       const cAud = document.createElement("div"); cAud.className = "ts-card";
-      cAud.innerHTML = `<div class="ts-label">M4/M5 Windows Audio Output & Bit-Perfect Exclusive</div>`;
+      cAud.innerHTML = `<div class="ts-label">Audio Output & Bit-Perfect Exclusive</div>`;
       if (state.audioDevices.length) {
         const oSel = document.createElement("select"); oSel.className = "ts-sel-input";
         for (const dev of state.audioDevices) {
@@ -6226,8 +6448,8 @@
         cAud.appendChild(oSel);
       }
       cAud.append(
-        makeOptRow("M5 Bit-Perfect WASAPI Exclusive Mode", t.exclusiveActive ? "ACTIVE: Hardware exclusive stream locked" : "Bypasses Windows mixer on next device/track switch", c.exclusiveMode, (v) => pushConfig({ exclusiveMode: v })),
-        makeOptRow("A2 Auto-Switch DSP per Output Device", `Current: ${sys.audioDeviceName || "Detecting..."}`, local.autoDeviceProfiles, (v) => { local.autoDeviceProfiles = v; saveLocalPrefs(); renderPanel(); })
+        makeOptRow("Bit-Perfect WASAPI Exclusive Mode", t.exclusiveActive ? "ACTIVE: Hardware exclusive stream locked" : "Bypasses Windows mixer on next device/track switch", c.exclusiveMode, (v) => pushConfig({ exclusiveMode: v })),
+        makeOptRow("Auto-Switch DSP per Output Device", `Current: ${sys.audioDeviceName || "Detecting..."}`, local.autoDeviceProfiles, (v) => { local.autoDeviceProfiles = v; saveLocalPrefs(); renderPanel(); })
       );
       if (sys.audioDeviceName) {
         const dSel = document.createElement("select"); dSel.className = "ts-sel-input";
@@ -6238,15 +6460,15 @@
       }
       body.appendChild(cAud);
 
-      // L2/L3/L4/G2/G4: Native Windows Desktop Integrations
+      // Native Windows Desktop Integrations
       const cSys = document.createElement("div"); cSys.className = "ts-card";
       cSys.append(
-        makeOptRow("G4 Gaming & Low-RAM Mode", sys.gamingFullscreenActive ? "Fullscreen game detected -> visuals paused!" : "Auto-pauses animated video & visualizer during fullscreen games", c.gamingModeEnabled, (v) => pushConfig({ gamingModeEnabled: v })),
-        makeOptRow("L2 Dynamic Desktop Wallpaper Sync", "Blurs current album cover onto Windows wallpaper (restores on disable)", c.wallpaperSyncEnabled, (v) => pushConfig({ wallpaperSyncEnabled: v })),
-        makeOptRow("L3 Win11 Reactive Album Window Border", "", c.windowAccentBorder, (v) => pushConfig({ windowAccentBorder: v })),
-        makeOptRow("L4 Windows Taskbar Playback Progress Bar", "Shows live track progress directly on Spotify taskbar icon", c.taskbarProgressEnabled, (v) => pushConfig({ taskbarProgressEnabled: v })),
+        makeOptRow("Gaming & Low-RAM Mode", sys.gamingFullscreenActive ? "Fullscreen game detected -> visuals paused!" : "Auto-pauses animated video & visualizer during fullscreen games", c.gamingModeEnabled, (v) => pushConfig({ gamingModeEnabled: v })),
+        makeOptRow("Dynamic Desktop Wallpaper Sync", "Blurs current album cover onto Windows wallpaper (restores on disable)", c.wallpaperSyncEnabled, (v) => pushConfig({ wallpaperSyncEnabled: v })),
+        makeOptRow("Win11 Reactive Album Window Border", "", c.windowAccentBorder, (v) => pushConfig({ windowAccentBorder: v })),
+        makeOptRow("Windows Taskbar Playback Progress Bar", "Shows live track progress directly on Spotify taskbar icon", c.taskbarProgressEnabled, (v) => pushConfig({ taskbarProgressEnabled: v })),
         makeOptRow("Smart Auto-Ducking (Discord / Apps)", sys.duckingActive ? "Active right now" : "Ducks Spotify during voice chat", c.duckEnabled, (v) => pushConfig({ duckEnabled: v })),
-        makeOptRow("G2 Expanded Global Hotkeys (Ctrl+Alt+...)", "R Reverb · K Karaoke · L Lossless · S Spatial · M Master · B Ambient · H HUD · W Wall · P Pause · N Next", c.hotkeysEnabled, (v) => pushConfig({ hotkeysEnabled: v })),
+        makeOptRow("Expanded Global Hotkeys (Ctrl+Alt+...)", "R Reverb · K Karaoke · L Lossless · S Spatial · M Master · B Ambient · H HUD · W Wall · P Pause · N Next", c.hotkeysEnabled, (v) => pushConfig({ hotkeysEnabled: v })),
         makeOptRow("Native Glass Mini-HUD (w/ Live FFT)", "", c.miniHudEnabled, (v) => pushConfig({ miniHudEnabled: v })),
         makeOptRow("Track Change OSD Toast", "", c.osdToastEnabled, (v) => pushConfig({ osdToastEnabled: v }))
       );
@@ -6257,13 +6479,56 @@
       bdSel.onchange = () => pushConfig({ windowBackdropMode: Number(bdSel.value) });
       cSys.appendChild(bdSel); body.appendChild(cSys);
 
-      // F5 Discord RPC Pro + F6 Multi-Platform Scrobbler
+      // Discord Rich Presence Pro + Multi-Platform Scrobbler
       const cSoc = document.createElement("div"); cSoc.className = "ts-card";
       const sc = state.slsk.scrobble || {};
       cSoc.append(
-        makeOptRow("F5 Discord Rich Presence Pro", sys.discordConnected ? "Connected (Album Cover + Listen Button + Lossless Badge)" : "Connects to local Discord IPC", c.discordRpcEnabled, (v) => pushConfig({ discordRpcEnabled: v })),
-        makeOptRow("Discord Pro: Show Live Synced Lyric Line", "", c.discordShowLyrics, (v) => pushConfig({ discordShowLyrics: v })),
-        makeOptRow("F6 Multi-Platform Scrobbling", `Last.fm: ${sc.lastfmConfigured ? "ON" : "Off"} · ListenBrainz: ${sc.lbConfigured ? "ON" : "Off"} · Queued: ${sc.queuedCount || 0}`, Boolean(sc.enabled), async (v) => {
+        makeOptRow(
+          "Discord Rich Presence Pro",
+          sys.discordConnected ? "Connected to Discord (Album Cover + Listen Button + Badge)" : (c.discordRpcEnabled ? "Connecting to local Discord Desktop IPC..." : "Shows Listening status with album art & Lossless/DSP badge"),
+          c.discordRpcEnabled,
+          (v) => { pushConfig({ discordRpcEnabled: v }); if (v) setTimeout(() => webJamBridge.pushTrackState(), 180); }
+        ),
+        makeOptRow(
+          "Discord Pro: Show Live Synced Lyric Line",
+          "Replaces artist line in Discord with the current synced lyric",
+          c.discordShowLyrics,
+          (v) => {
+            pushConfig({ discordShowLyrics: v });
+            if (v) { lyricsEngine.loadForTrack(getCurrentTrack(), true); setTimeout(() => webJamBridge.pushTrackState(), 300); }
+          }
+        )
+      );
+      const rpcRow = document.createElement("div"); rpcRow.className = "ts-wrap";
+      const rpcPresets = [
+        ["Spotify", "1458014647193047042"],
+        ["Apple Music", "842112189618978897"],
+        ["Qobuz", "921861694190407730"],
+      ];
+      for (const [nm, cid] of rpcPresets) {
+        const b = document.createElement("button");
+        b.className = "ts-btn" + ((c.discordClientId || "1458014647193047042") === cid ? " ts-btn-pri" : "");
+        b.textContent = `RPC: ${nm}`;
+        b.onclick = () => { pushConfig({ discordClientId: cid, discordRpcEnabled: true }); setTimeout(() => webJamBridge.pushTrackState(), 180); };
+        rpcRow.appendChild(b);
+      }
+      const bRpcCid = document.createElement("button"); bRpcCid.className = "ts-btn"; bRpcCid.textContent = "Custom App ID";
+      bRpcCid.onclick = () => studioPro.openInputModal({
+        title: "Custom Discord Application Client ID",
+        hint: "Optional: paste a numeric Application ID from discord.com/developers/applications (16-22 digits):",
+        initialValue: c.discordClientId || "1458014647193047042",
+        okLabel: "Save & Reconnect",
+        onConfirm: (val) => {
+          const clean = val.replace(/\D/g, "");
+          if (clean.length < 16 || clean.length > 22) { Spicetify.showNotification?.("Discord Application ID must be 16–22 digits", true); return; }
+          pushConfig({ discordClientId: clean, discordRpcEnabled: true });
+          setTimeout(() => webJamBridge.pushTrackState(), 200);
+        },
+      });
+      rpcRow.appendChild(bRpcCid);
+      cSoc.appendChild(rpcRow);
+      cSoc.appendChild(
+        makeOptRow("Multi-Platform Scrobbling", `Last.fm: ${sc.lastfmConfigured ? "ON" : "Off"} · ListenBrainz: ${sc.lbConfigured ? "ON" : "Off"} · Queued: ${sc.queuedCount || 0}`, Boolean(sc.enabled), async (v) => {
           await fetch(`${SLSK_API}/scrobble/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: v }) }).catch(() => {});
           losslessMgr.fetchSlsk().then(renderPanel);
         })
@@ -6285,7 +6550,7 @@
       });
       cSoc.appendChild(bScrCfg); body.appendChild(cSoc);
 
-      // H2 Listen Together (LAN + Cloudflare Quick Tunnel + Live Chat) + OBS + RGB
+      // Listen Together (LAN + Cloudflare Quick Tunnel + Live Chat) + OBS
       const cNet = document.createElement("div"); cNet.className = "ts-card";
       const tun = state.slsk.tunnel || {};
       cNet.append(
@@ -6294,7 +6559,7 @@
       );
       const tRow = document.createElement("div"); tRow.className = "ts-wrap";
       const bTun = document.createElement("button"); bTun.className = "ts-btn ts-btn-pri";
-      bTun.textContent = tun.running ? "Stop Cloudflare Tunnel" : "H2 Share Outside LAN (Cloudflare Tunnel)";
+      bTun.textContent = tun.running ? "Stop Cloudflare Tunnel" : "Share Outside LAN (Cloudflare Tunnel)";
       bTun.onclick = async () => {
         if (!c.webJamEnabled) pushConfig({ webJamEnabled: true, lanStreamEnabled: true });
         const ep = tun.running ? "/jam/tunnel/stop" : "/jam/tunnel/start";
@@ -6348,10 +6613,10 @@
       );
       const mActs = document.createElement("div"); mActs.className = "ts-wrap";
       const addM = (lbl, cls, fn) => { const b = document.createElement("button"); b.className = "ts-btn " + cls; b.textContent = lbl; b.onclick = fn; mActs.appendChild(b); };
-      addM("O3 Audio Pipeline Inspector", "ts-btn-pri", async () => {
+      addM("Audio Pipeline Inspector", "ts-btn-pri", async () => {
         try { state.pipeline = await (await fetch(`${API}/api/pipeline`)).json(); renderPanel(); } catch {}
       });
-      addM("G5 Check Updates", "", async () => {
+      addM("Check Updates", "", async () => {
         try {
           const r = await (await fetch(`${SLSK_API}/system/check-update`)).json();
           updateAvailable = Boolean(r.ok && r.updateAvailable);
@@ -6366,12 +6631,12 @@
           Spicetify.showNotification?.(r.ok ? "Updater launched!" : (r.error || "Update failed"), !r.ok);
         });
       }
-      addM("O4 1-Click Repair", "", async () => {
+      addM("1-Click Repair", "", async () => {
         const r = await (await fetch(`${SLSK_API}/system/repair`, { method: "POST" })).json();
         await fetch(`${API}/api/safemode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: false }) }).catch(() => {});
         Spicetify.showNotification?.(`Repair: ${(r.actions || []).join(" · ")}`); fetchState(true);
       });
-      addM("O2 Full Account Backup", "", () => librarySocial.exportFullAccountSnapshot());
+      addM("Full Account Backup", "", () => librarySocial.exportFullAccountSnapshot());
       addM("Trim RAM", "", async () => { const r = await (await fetch(`${API}/api/system/trim-ram`, { method: "POST" })).json(); Spicetify.showNotification?.(`RAM trimmed: -${Number(r.freedMb || 0).toFixed(0)} MB`); fetchState(true); });
       addM("Clean Cache", "", async () => { const r = await (await fetch(`${API}/api/system/clean-cache`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ maxMb: 512 }) })).json(); Spicetify.showNotification?.(`Cache freed: ${Number(r.freedMb || 0).toFixed(0)} MB`); fetchState(true); });
       addM("Export Config", "", exportAllConfigJson);
@@ -6485,7 +6750,7 @@
       playStats.onSongChange();
       studioPro.applyPerTrackDspIfMatched(tr);
       coverEngine.loadMotionForTrack(tr);
-      if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
+      if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.discordShowLyrics || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
         lyricsEngine.loadForTrack(tr);
       }
       if (tr?.cover) coverEngine.extractColorAndPushRgb(tr.cover);
@@ -6502,7 +6767,7 @@
         sponsorBlock.onProgress(pos);
         losslessMgr.onProgress(pos);
         djTools.onProgress(pos);
-        if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
+        if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.discordShowLyrics || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
           lyricsEngine.onProgress(pos);
         }
       });
