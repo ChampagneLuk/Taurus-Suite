@@ -1,17 +1,19 @@
 /* Taurus Liquid Glass Theme (GPU-Optimized for low RAM on Spotify Desktop 1.3.x) */
 /* Cover image is pre-blurred once per song change on a tiny 96x96 canvas in theme.js,
-   eliminating per-frame full-viewport blur and per-card backdrop-filter GPU allocations. */
-:root {
+   eliminating per-frame full-viewport blur and per-card backdrop-filter GPU allocations.
+   All visual overrides are scoped under html:not(.taurus-themes-off) so disabling UI Themes
+   in Taurus Suite restores stock Spotify appearance instantly with zero restart. */
+html:not(.taurus-themes-off) {
   --taurus-glass-bg: rgba(16, 18, 24, 0.72);
   --taurus-glass-card: rgba(255, 255, 255, 0.06);
   --taurus-glass-border: rgba(255, 255, 255, 0.10);
 }
 
-body {
+html:not(.taurus-themes-off) body {
   --taurus-cover-url: none;
 }
 
-body::before {
+html:not(.taurus-themes-off) body::before {
   content: "";
   position: fixed;
   inset: 0;
@@ -33,33 +35,33 @@ html.taurus-hidden .Root__now-playing-bar {
   transition: none !important;
 }
 
-.Root__top-container {
+html:not(.taurus-themes-off) .Root__top-container {
   position: relative;
   z-index: 1;
   background: transparent !important;
 }
 
-.Root__nav-bar,
-.Root__main-view,
-.Root__right-sidebar,
-.main-yourLibraryX-entryPoints,
-.main-yourLibraryX-libraryContainer,
-.main-buddyFeed-container {
+html:not(.taurus-themes-off) .Root__nav-bar,
+html:not(.taurus-themes-off) .Root__main-view,
+html:not(.taurus-themes-off) .Root__right-sidebar,
+html:not(.taurus-themes-off) .main-yourLibraryX-entryPoints,
+html:not(.taurus-themes-off) .main-yourLibraryX-libraryContainer,
+html:not(.taurus-themes-off) .main-buddyFeed-container {
   background: var(--taurus-glass-bg) !important;
   border: 1px solid var(--taurus-glass-border) !important;
   border-radius: 16px !important;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
 }
 
-.main-view-container__scroll-node-child,
-.main-entityHeader-backgroundColor,
-.main-actionBarBackground-background,
-.main-home-homeHeader {
+html:not(.taurus-themes-off) .main-view-container__scroll-node-child,
+html:not(.taurus-themes-off) .main-entityHeader-backgroundColor,
+html:not(.taurus-themes-off) .main-actionBarBackground-background,
+html:not(.taurus-themes-off) .main-home-homeHeader {
   background: transparent !important;
   background-image: none !important;
 }
 
-.Root__now-playing-bar {
+html:not(.taurus-themes-off) .Root__now-playing-bar {
   background: rgba(14, 16, 22, 0.78) !important;
   backdrop-filter: blur(14px) !important;
   -webkit-backdrop-filter: blur(14px) !important;
@@ -67,31 +69,31 @@ html.taurus-hidden .Root__now-playing-bar {
   box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
 }
 
-.main-topBar-background {
+html:not(.taurus-themes-off) .main-topBar-background {
   background: rgba(14, 16, 22, 0.76) !important;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07) !important;
 }
 
-.main-card-card,
-.view-homeShortcutsGrid-shortcut {
+html:not(.taurus-themes-off) .main-card-card,
+html:not(.taurus-themes-off) .view-homeShortcutsGrid-shortcut {
   background: var(--taurus-glass-card) !important;
   border: 1px solid rgba(255, 255, 255, 0.07) !important;
   border-radius: 14px !important;
   transition: background 140ms ease, border-color 140ms ease !important;
 }
 
-.main-card-card:hover,
-.view-homeShortcutsGrid-shortcut:hover {
+html:not(.taurus-themes-off) .main-card-card:hover,
+html:not(.taurus-themes-off) .view-homeShortcutsGrid-shortcut:hover {
   background: rgba(255, 255, 255, 0.12) !important;
   border-color: rgba(255, 255, 255, 0.16) !important;
 }
 
-.main-image-image,
-.cover-art-image {
+html:not(.taurus-themes-off) .main-image-image,
+html:not(.taurus-themes-off) .cover-art-image {
   border-radius: 10px !important;
 }
 
-.main-trackList-trackListRow:hover {
+html:not(.taurus-themes-off) .main-trackList-trackListRow:hover {
   background: rgba(255, 255, 255, 0.08) !important;
   border-radius: 10px !important;
 }

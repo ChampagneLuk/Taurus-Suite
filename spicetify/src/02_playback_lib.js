@@ -860,19 +860,84 @@
       }
     }
 
-    async function trueShuffleQueue() {
+    let lastShuffleSig = "";
+    let lastShuffleContextUri = "";
+    let autoShuffleTimer = 0;
+
+    async function trueShuffleQueue(opts = {}) {
+      if (!local.trueShuffleEnabled && !opts.force) {
+        Spicetify.showNotification?.("True Shuffle is disabled — enable the toggle first", true);
+        return false;
+      }
       try {
+        const curUri = getCurrentTrack()?.uri || "";
         const q = Spicetify.Queue?.nextTracks || [];
-        const uris = q.map((x) => x?.contextTrack?.uri).filter((u) => u && u.startsWith("spotify:track:"));
-        if (uris.length < 2) { Spicetify.showNotification?.("Need at least 2 tracks in queue", true); return; }
-        for (let i = uris.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [uris[i], uris[j]] = [uris[j], uris[i]];
+        const seen = new Set();
+        const uris = [];
+        for (const x of q) {
+          const u = x?.contextTrack?.uri || "";
+          if (!u.startsWith("spotify:track:") || u === curUri || seen.has(u)) continue;
+          seen.add(u);
+          uris.push(u);
         }
+        if (uris.length < 2) {
+          if (!opts.silentIfShort) Spicetify.showNotification?.("Need at least 2 tracks in queue", true);
+          return false;
+        }
+        const batch = uris.slice(0, 60);
+        const shuffleInPlace = (arr) => {
+          for (let i = arr.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [arr[i], arr[j]] = [arr[j], arr[i]];
+          }
+        };
+        shuffleInPlace(batch);
+        // Prevent consecutive runs from landing on the exact same order
+        if (batch.join("|") === lastShuffleSig && batch.length >= 2) {
+          shuffleInPlace(batch);
+          if (batch.join("|") === lastShuffleSig) batch.push(batch.shift());
+        }
+        lastShuffleSig = batch.join("|");
         if (Spicetify.Platform?.PlayerAPI?.clearQueue) await Spicetify.Platform.PlayerAPI.clearQueue();
-        await Spicetify.addToQueue(uris.slice(0, 60).map((uri) => ({ uri })));
-        Spicetify.showNotification?.(`True Shuffle: ${Math.min(60, uris.length)} tracks shuffled (Fisher-Yates)`);
-      } catch { Spicetify.showNotification?.("Could not reshuffle queue here", true); }
+        await Spicetify.addToQueue(batch.map((uri) => ({ uri })));
+        state.taurusQueueOwner = "shuffle";
+        Spicetify.showNotification?.(`True Shuffle: ${batch.length} tracks shuffled (Fisher-Yates)`);
+        return true;
+      } catch {
+        if (!opts.silentIfShort) Spicetify.showNotification?.("Could not reshuffle queue here", true);
+        return false;
+      }
+    }
+
+    async function setTrueShuffleEnabled(enabled) {
+      const on = Boolean(enabled);
+      local.trueShuffleEnabled = on;
+      if (on) {
+        local.harmonicQueueSortEnabled = false;
+        lastShuffleContextUri = Spicetify.Player?.data?.context?.uri || "";
+        saveLocalPrefs();
+        await trueShuffleQueue({ force: true, silentIfShort: true });
+      } else {
+        if (autoShuffleTimer) { clearTimeout(autoShuffleTimer); autoShuffleTimer = 0; }
+        lastShuffleContextUri = "";
+        saveLocalPrefs();
+        if (state.taurusQueueOwner === "shuffle") {
+          await clearTaurusQueue("True Shuffle disabled — restored normal queue");
+        } else {
+          Spicetify.showNotification?.("True Shuffle disabled");
+        }
+      }
+      safeRenderPanel();
+    }
+
+    function onContextChange(contextUri) {
+      if (!local.trueShuffleEnabled || !contextUri || contextUri === lastShuffleContextUri) return;
+      lastShuffleContextUri = contextUri;
+      if (autoShuffleTimer) clearTimeout(autoShuffleTimer);
+      autoShuffleTimer = setTimeout(() => {
+        autoShuffleTimer = 0;
+        if (local.trueShuffleEnabled) trueShuffleQueue({ auto: true, silentIfShort: true });
+      }, 550);
     }
 
     async function startSmartRadio() {
@@ -898,7 +963,7 @@
     }
 
     return {
-      onSongChange, onProgress, trueShuffleQueue, startSmartRadio,
+      onSongChange, onProgress, onContextChange, trueShuffleQueue, setTrueShuffleEnabled, startSmartRadio,
       ensureAutoMixLoop, testAutoMixNow, resetAutoMixDsp, triggerHotCue, clearHotCue,
       getAutoMixStatus: () => amStatus,
       setA: () => { loopA = Math.round(Spicetify.Player?.getProgress?.() || 0); safeRenderPanel(); },

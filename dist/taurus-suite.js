@@ -151,6 +151,9 @@ return Array.from({ length: 10 }, () => ({ enabled: false, type: 0, freqHz: 1000
 function makeDefaultLocalPrefs() {
 return {
 perfMode: false,
+uiThemesEnabled: true,
+harmonicQueueSortEnabled: false,
+trueShuffleEnabled: false,
 visualizer: false,
 vizMode: "bars",
 webglMesh: false,
@@ -236,6 +239,9 @@ const merged = {
 sleepMinutes: 0,
 stopAfterTrack: false,
 sleepFadeSec: Math.max(5, Math.min(120, Number(saved.sleepFadeSec) || 30)),
+uiThemesEnabled: typeof saved.uiThemesEnabled === "boolean" ? saved.uiThemesEnabled : base.uiThemesEnabled,
+harmonicQueueSortEnabled: Boolean(saved.harmonicQueueSortEnabled),
+trueShuffleEnabled: Boolean(saved.trueShuffleEnabled) && !saved.harmonicQueueSortEnabled,
 customFont: ALLOWED_FONTS.has(saved.customFont || "") ? (saved.customFont || "") : "",
 slskMaxGb: typeof saved.slskMaxGb === "number" && saved.slskMaxGb !== 10 ? saved.slskMaxGb : 0,
 themeStudio: { ...base.themeStudio, ...(saved.themeStudio || {}) },
@@ -351,7 +357,21 @@ meters: { rms: 0, peak: 0, vuL: 0, vuR: 0, lufs: -70, lufsIntegrated: -70, trueP
 motion: { squareMp4: "", tallMp4: "", hudStripUrl: "", hdCover: "", source: "" },
 customArt: {},
 pipeline: null,
+taurusQueueOwner: "",
 };
+async function clearTaurusQueue(notice = "", force = false) {
+if (!force && !state.taurusQueueOwner) return false;
+state.taurusQueueOwner = "";
+try {
+if (Spicetify.Platform?.PlayerAPI?.clearQueue) {
+await Spicetify.Platform.PlayerAPI.clearQueue();
+}
+if (notice) Spicetify.showNotification?.(notice);
+return true;
+} catch {
+return false;
+}
+}
 let activeTab = "reverb";
 let isOpen = false;
 let playbarBtn = null;
@@ -504,6 +524,7 @@ if (bindBar() || ++tries > 20) clearInterval(retry);
 }
 }
 function buildThemeStudioCss() {
+if (local.uiThemesEnabled === false) return "";
 const ts = local.themeStudio;
 if (!ts || !ts.enabled) return "";
 const blur = Math.max(0, Math.min(48, Number(ts.blurPx) || 22));
@@ -538,10 +559,56 @@ el = document.createElement("style");
 el.id = UI_STYLE_ID;
 document.head.appendChild(el);
 }
+const themesOn = local.uiThemesEnabled !== false;
+try {
+document.documentElement?.classList?.toggle?.("taurus-themes-off", !themesOn);
+if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+window.dispatchEvent(new CustomEvent("taurus-themes-toggle", { detail: { enabled: themesOn } }));
+}
+} catch {}
 const rules = [
 `html.taurus-hidden *, html.taurus-hidden *::before, html.taurus-hidden *::after { animation-play-state: paused !important; transition: none !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }`,
 ];
-if (local.themePreset === "amoled") {
+if (!themesOn) {
+rules.push(`
+html.taurus-themes-off, :root.taurus-themes-off {
+--spice-text: #ffffff !important;
+--spice-subtext: #b3b3b3 !important;
+--spice-main: #121212 !important;
+--spice-main-elevated: #242424 !important;
+--spice-highlight: #1a1a1a !important;
+--spice-highlight-elevated: #2a2a2a !important;
+--spice-sidebar: #000000 !important;
+--spice-player: #181818 !important;
+--spice-card: #282828 !important;
+--spice-shadow: #000000 !important;
+--spice-selected-row: #ffffff !important;
+--spice-button: #1db954 !important;
+--spice-button-active: #1ed760 !important;
+--spice-button-disabled: #535353 !important;
+--spice-tab-active: #333333 !important;
+--spice-misc: #7f7f7f !important;
+--spice-rgb-text: 255,255,255 !important;
+--spice-rgb-subtext: 179,179,179 !important;
+--spice-rgb-main: 18,18,18 !important;
+--spice-rgb-main-elevated: 36,36,36 !important;
+--spice-rgb-highlight: 26,26,26 !important;
+--spice-rgb-highlight-elevated: 42,42,42 !important;
+--spice-rgb-sidebar: 0,0,0 !important;
+--spice-rgb-player: 24,24,24 !important;
+--spice-rgb-card: 40,40,40 !important;
+--spice-rgb-button: 29,185,84 !important;
+--spice-rgb-button-active: 30,215,96 !important;
+--spice-rgb-tab-active: 51,51,51 !important;
+}
+html.taurus-themes-off body::before,
+html.taurus-themes-off #${BG_VIDEO_ID},
+html.taurus-themes-off #${WEBGL_BG_ID} {
+display: none !important;
+opacity: 0 !important;
+}
+`);
+} else if (local.themePreset === "amoled") {
 rules.push(`
 :root, body, .Root__main-view, .Root__nav-bar, .Root__right-sidebar, .main-view-container {
 --taurus-glass-bg:#000000 !important; --taurus-glass-card:#0b0b0d !important; --taurus-glass-border:rgba(255,255,255,0.08) !important;
@@ -623,6 +690,7 @@ body::before, #${BG_VIDEO_ID}, #${WEBGL_BG_ID} { opacity:0 !important; }
 } else if ((local.animatedWallpaper || local.webglMesh) && !local.perfMode) {
 rules.push(`:root { --taurus-glass-bg:rgba(12,14,20,0.62) !important; }`);
 }
+if (themesOn) {
 if (local.layoutPreset === "appleMusic") {
 rules.push(`
 .Root__now-playing-bar { margin:8px 16px 10px !important; border-radius:18px !important; border:1px solid rgba(255,255,255,0.12) !important; }
@@ -654,6 +722,7 @@ rules.push(`body, button, input, select { font-family: "${local.customFont}", -a
 }
 if (!local.glassBackdrop && local.themePreset === "taurusGlass") {
 rules.push(`body::before { opacity:0 !important; } .Root__now-playing-bar { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; background:#121212 !important; }`);
+}
 }
 if (local.perfMode) {
 rules.push(`
@@ -1767,19 +1836,80 @@ try { Spicetify.Player.next(); } catch {}
 }
 }
 }
-async function trueShuffleQueue() {
-try {
-const q = Spicetify.Queue?.nextTracks || [];
-const uris = q.map((x) => x?.contextTrack?.uri).filter((u) => u && u.startsWith("spotify:track:"));
-if (uris.length < 2) { Spicetify.showNotification?.("Need at least 2 tracks in queue", true); return; }
-for (let i = uris.length - 1; i > 0; i--) {
-const j = Math.floor(Math.random() * (i + 1));
-[uris[i], uris[j]] = [uris[j], uris[i]];
+let lastShuffleSig = "";
+let lastShuffleContextUri = "";
+let autoShuffleTimer = 0;
+async function trueShuffleQueue(opts = {}) {
+if (!local.trueShuffleEnabled && !opts.force) {
+Spicetify.showNotification?.("True Shuffle is disabled — enable the toggle first", true);
+return false;
 }
+try {
+const curUri = getCurrentTrack()?.uri || "";
+const q = Spicetify.Queue?.nextTracks || [];
+const seen = new Set();
+const uris = [];
+for (const x of q) {
+const u = x?.contextTrack?.uri || "";
+if (!u.startsWith("spotify:track:") || u === curUri || seen.has(u)) continue;
+seen.add(u);
+uris.push(u);
+}
+if (uris.length < 2) {
+if (!opts.silentIfShort) Spicetify.showNotification?.("Need at least 2 tracks in queue", true);
+return false;
+}
+const batch = uris.slice(0, 60);
+const shuffleInPlace = (arr) => {
+for (let i = arr.length - 1; i > 0; i--) {
+const j = Math.floor(Math.random() * (i + 1));
+[arr[i], arr[j]] = [arr[j], arr[i]];
+}
+};
+shuffleInPlace(batch);
+if (batch.join("|") === lastShuffleSig && batch.length >= 2) {
+shuffleInPlace(batch);
+if (batch.join("|") === lastShuffleSig) batch.push(batch.shift());
+}
+lastShuffleSig = batch.join("|");
 if (Spicetify.Platform?.PlayerAPI?.clearQueue) await Spicetify.Platform.PlayerAPI.clearQueue();
-await Spicetify.addToQueue(uris.slice(0, 60).map((uri) => ({ uri })));
-Spicetify.showNotification?.(`True Shuffle: ${Math.min(60, uris.length)} tracks shuffled (Fisher-Yates)`);
-} catch { Spicetify.showNotification?.("Could not reshuffle queue here", true); }
+await Spicetify.addToQueue(batch.map((uri) => ({ uri })));
+state.taurusQueueOwner = "shuffle";
+Spicetify.showNotification?.(`True Shuffle: ${batch.length} tracks shuffled (Fisher-Yates)`);
+return true;
+} catch {
+if (!opts.silentIfShort) Spicetify.showNotification?.("Could not reshuffle queue here", true);
+return false;
+}
+}
+async function setTrueShuffleEnabled(enabled) {
+const on = Boolean(enabled);
+local.trueShuffleEnabled = on;
+if (on) {
+local.harmonicQueueSortEnabled = false;
+lastShuffleContextUri = Spicetify.Player?.data?.context?.uri || "";
+saveLocalPrefs();
+await trueShuffleQueue({ force: true, silentIfShort: true });
+} else {
+if (autoShuffleTimer) { clearTimeout(autoShuffleTimer); autoShuffleTimer = 0; }
+lastShuffleContextUri = "";
+saveLocalPrefs();
+if (state.taurusQueueOwner === "shuffle") {
+await clearTaurusQueue("True Shuffle disabled — restored normal queue");
+} else {
+Spicetify.showNotification?.("True Shuffle disabled");
+}
+}
+safeRenderPanel();
+}
+function onContextChange(contextUri) {
+if (!local.trueShuffleEnabled || !contextUri || contextUri === lastShuffleContextUri) return;
+lastShuffleContextUri = contextUri;
+if (autoShuffleTimer) clearTimeout(autoShuffleTimer);
+autoShuffleTimer = setTimeout(() => {
+autoShuffleTimer = 0;
+if (local.trueShuffleEnabled) trueShuffleQueue({ auto: true, silentIfShort: true });
+}, 550);
 }
 async function startSmartRadio() {
 const tr = getCurrentTrack();
@@ -1803,7 +1933,7 @@ Spicetify.showNotification?.(`Smart Radio: added ${Math.min(20, picked.length)} 
 } catch { Spicetify.showNotification?.("Recommendations API unavailable in this session", true); }
 }
 return {
-onSongChange, onProgress, trueShuffleQueue, startSmartRadio,
+onSongChange, onProgress, onContextChange, trueShuffleQueue, setTrueShuffleEnabled, startSmartRadio,
 ensureAutoMixLoop, testAutoMixNow, resetAutoMixDsp, triggerHotCue, clearHotCue,
 getAutoMixStatus: () => amStatus,
 setA: () => { loopA = Math.round(Spicetify.Player?.getProgress?.() || 0); safeRenderPanel(); },
@@ -2195,6 +2325,7 @@ document.head.appendChild(st);
 }
 function shouldShowAnimatedBackdrop() {
 return Boolean(
+local.uiThemesEnabled !== false &&
 local.animatedWallpaper && !local.webglMesh && !isGamingPaused() && !fullscreenView.isOpen() &&
 (activeLowTallVideo || activeLowSqVideo || activeTallVideo || activeSquareVideo) &&
 local.themePreset !== "amoled" && local.themePreset !== "appleLight" && local.themePreset !== "spotifyClean"
@@ -2687,6 +2818,7 @@ return true;
 }
 function wantEnabled() {
 return Boolean(
+local.uiThemesEnabled !== false &&
 local.webglMesh && !coverEngine.isGamingPaused() &&
 local.themePreset !== "amoled" && local.themePreset !== "appleLight" && local.themePreset !== "spotifyClean"
 );
@@ -4738,8 +4870,12 @@ const cmds = [
 { name: "Toggle Karaoke (0% Vocals)", k: "STFT", fn: () => pushConfig({ vocalEnabled: !state.config.vocalEnabled, vocalLevel: 0 }) },
 { name: "Toggle 432 Hz Musical Tuning", k: "Pitch", fn: () => pushConfig({ pitchEnabled: !state.config.pitchEnabled, pitchSemitones: -0.31767 }) },
 { name: "Start Blind ABX Lossless Test", k: "ABX", fn: () => { activeTab = "lossless"; setOpen(true); abx.start(); } },
-{ name: "DJ-Set Harmonic Queue Sort (Camelot)", k: "DJ", fn: () => librarySocial.sortQueueHarmonically() },
-{ name: "True Shuffle Queue (Fisher-Yates)", k: "DJ", fn: () => djTools.trueShuffleQueue() },
+{ name: "Toggle UI Themes (TaurusGlass & Presets)", k: "UI", fn: () => { local.uiThemesEnabled = !(local.uiThemesEnabled !== false); saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); } },
+{ name: "Toggle Harmonic Queue Sort (Camelot + BPM)", k: "DJ", fn: () => librarySocial.setHarmonicQueueSortEnabled(!local.harmonicQueueSortEnabled) },
+{ name: "Toggle True Shuffle (Fisher-Yates)", k: "DJ", fn: () => djTools.setTrueShuffleEnabled(!local.trueShuffleEnabled) },
+{ name: "Clear Manual Queue (Restore Playlist Order)", k: "DJ", fn: () => clearTaurusQueue("Manual queue cleared — restored normal playlist order", true) },
+{ name: "Re-Sort Queue Harmonically Now", k: "DJ", fn: () => librarySocial.sortQueueHarmonically() },
+{ name: "Reshuffle Queue Now (True Shuffle)", k: "DJ", fn: () => djTools.trueShuffleQueue() },
 { name: "Generate HD Lyric Card (1:1 PNG)", k: "Card", fn: () => generateLyricCard("1:1") },
 { name: "Generate HD Lyric Card (9:16 Story)", k: "Card", fn: () => generateLyricCard("9:16") },
 { name: "Open Tap-to-Sync LRC Editor", k: "LRC", fn: () => openTapToSyncEditor() },
@@ -4827,17 +4963,100 @@ const d = Math.abs(a.num - b.num);
 const ring = Math.min(d, 12 - d);
 return ring + (a.mode === b.mode ? 0 : 0.7);
 }
-async function sortQueueHarmonically() {
+let lastHarmonicOrderSig = "";
+let lastHarmonicFirstUri = "";
+let lastHarmonicTransitions = new Set();
+let lastHarmonicContextUri = "";
+let autoHarmonicTimer = 0;
+function buildHarmonicOrder(tracks, opts = {}) {
+const { anchorAf = null, lastOrderSig = "", lastFirstUri = "", lastTransitions = null, rng = Math.random } = opts;
+const seen = new Set();
+const pool = [];
+for (const t of tracks || []) {
+if (!t?.uri || seen.has(t.uri)) continue;
+seen.add(t.uri);
+pool.push(t);
+}
+if (pool.length <= 1) return pool;
+for (let i = pool.length - 1; i > 0; i--) {
+const j = Math.floor(rng() * (i + 1));
+[pool[i], pool[j]] = [pool[j], pool[i]];
+}
+const pickWeightedCandidate = (scored, windowDelta, topK) => {
+scored.sort((a, b) => a.cost - b.cost);
+const best = scored[0].cost;
+const cands = scored.filter((x) => x.cost <= best + windowDelta).slice(0, topK);
+if (cands.length === 1) return cands[0].idx;
+let totalW = 0;
+const weights = cands.map((c) => {
+const w = 1 / (1 + Math.max(0, c.cost - best) * 0.65);
+totalW += w;
+return w;
+});
+let r = rng() * totalW;
+for (let i = 0; i < cands.length; i++) {
+r -= weights[i];
+if (r <= 0) return cands[i].idx;
+}
+return cands[0].idx;
+};
+let startIdx = 0;
+if (anchorAf) {
+const scoredStart = pool.map((t, idx) => ({
+idx,
+cost: camelotDistance(anchorAf, t.af) * 14 + Math.abs(t.af.bpm - anchorAf.bpm) * 0.45 +
+Math.abs(t.af.energy - anchorAf.energy) * 8 + (t.uri === lastFirstUri ? 24 : 0) + rng() * 0.5,
+}));
+startIdx = pickWeightedCandidate(scoredStart, 9, 4);
+} else {
+const freshIdxs = pool.map((t, i) => (t.uri !== lastFirstUri ? i : -1)).filter((i) => i >= 0);
+startIdx = freshIdxs.length ? freshIdxs[Math.floor(rng() * freshIdxs.length)] : Math.floor(rng() * pool.length);
+}
+const ordered = [pool.splice(startIdx, 1)[0]];
+while (pool.length) {
+const prev = ordered[ordered.length - 1];
+const cur = prev.af;
+const scored = pool.map((t, idx) => {
+const c = t.af;
+const repeatEdgePenalty = lastTransitions && lastTransitions.has(`${prev.uri}>${t.uri}`) ? 18 : 0;
+const cost = camelotDistance(cur, c) * 14 + Math.abs(c.bpm - cur.bpm) * 0.45 +
+Math.abs(c.energy - cur.energy) * 8 + repeatEdgePenalty + rng() * 0.35;
+return { idx, cost };
+});
+const bestI = pickWeightedCandidate(scored, 8, 4);
+ordered.push(pool.splice(bestI, 1)[0]);
+}
+if (lastOrderSig && ordered.length >= 2 && ordered.map((x) => x.uri).join("|") === lastOrderSig) {
+ordered.push(ordered.shift());
+}
+return ordered;
+}
+async function sortQueueHarmonically(opts = {}) {
+if (!local.harmonicQueueSortEnabled && !opts.force) {
+Spicetify.showNotification?.("Harmonic Queue Sort is disabled — enable the toggle first", true);
+return false;
+}
+const curTr = getCurrentTrack();
+const curUri = curTr?.uri || "";
+const curId = curUri.startsWith("spotify:track:") ? (curUri.split(":")[2] || "") : "";
 const q = Spicetify.Queue?.nextTracks || [];
-const tracks = q.map((x) => ({
-uri: x?.contextTrack?.uri || "",
-id: (x?.contextTrack?.uri || "").split(":")[2] || "",
-title: x?.contextTrack?.metadata?.title || "",
-})).filter((x) => x.uri.startsWith("spotify:track:") && x.id).slice(0, 50);
-if (tracks.length < 3) { Spicetify.showNotification?.("Need at least 3 tracks in queue for Harmonic Sort", true); return; }
+const seen = new Set();
+const tracks = [];
+for (const x of q) {
+const uri = x?.contextTrack?.uri || "";
+const id = uri.split(":")[2] || "";
+if (!uri.startsWith("spotify:track:") || !id || uri === curUri || seen.has(uri)) continue;
+seen.add(uri);
+tracks.push({ uri, id, title: x?.contextTrack?.metadata?.title || "" });
+if (tracks.length >= 49) break;
+}
+if (tracks.length < 3) {
+if (!opts.silentIfShort) Spicetify.showNotification?.("Need at least 3 tracks in queue for Harmonic Sort", true);
+return false;
+}
 try {
-const ids = tracks.map((t) => t.id).join(",");
-const feat = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/audio-features?ids=${ids}`);
+const reqIds = curId ? [curId, ...tracks.map((t) => t.id)] : tracks.map((t) => t.id);
+const feat = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/audio-features?ids=${reqIds.join(",")}`);
 const byId = new Map();
 for (const af of feat?.audio_features || []) {
 if (!af?.id) continue;
@@ -4846,28 +5065,60 @@ const num = af.mode === 1 ? CAMELOT_MAJ[k] : CAMELOT_MIN[k];
 byId.set(af.id, { bpm: af.tempo || 120, num, mode: af.mode === 1 ? "B" : "A", energy: af.energy || 0.5 });
 }
 if (byId.size === 0) {
-Spicetify.showNotification?.("Spotify returned no audio features for this queue", true);
-return;
+if (!opts.silentIfShort) Spicetify.showNotification?.("Spotify returned no audio features for this queue", true);
+return false;
 }
+const anchorAf = curId ? (byId.get(curId) || null) : null;
 const pool = tracks.map((t) => ({ ...t, af: byId.get(t.id) || { bpm: 120, num: 8, mode: "A", energy: 0.5 } }));
-pool.sort((a, b) => a.af.bpm - b.af.bpm);
-const ordered = [pool.shift()];
-while (pool.length) {
-const cur = ordered[ordered.length - 1].af;
-let bestI = 0, bestCost = 1e9;
-for (let i = 0; i < pool.length; i++) {
-const c = pool[i].af;
-const cost = camelotDistance(cur, c) * 14 + Math.abs(c.bpm - cur.bpm) * 0.45 + Math.abs(c.energy - cur.energy) * 8;
-if (cost < bestCost) { bestCost = cost; bestI = i; }
-}
-ordered.push(pool.splice(bestI, 1)[0]);
-}
+const ordered = buildHarmonicOrder(pool, {
+anchorAf,
+lastOrderSig: lastHarmonicOrderSig,
+lastFirstUri: lastHarmonicFirstUri,
+lastTransitions: lastHarmonicTransitions,
+});
+lastHarmonicOrderSig = ordered.map((x) => x.uri).join("|");
+lastHarmonicFirstUri = ordered[0]?.uri || "";
+const nextEdges = new Set();
+for (let i = 0; i < ordered.length - 1; i++) nextEdges.add(`${ordered[i].uri}>${ordered[i + 1].uri}`);
+lastHarmonicTransitions = nextEdges;
 if (Spicetify.Platform?.PlayerAPI?.clearQueue) await Spicetify.Platform.PlayerAPI.clearQueue();
 await Spicetify.addToQueue(ordered.map((x) => ({ uri: x.uri })));
-Spicetify.showNotification?.(`DJ-Set Sort: ${ordered.length} tracks ordered harmonically (Camelot + BPM)`);
+state.taurusQueueOwner = "harmonic";
+Spicetify.showNotification?.(`Harmonic Sort: ${ordered.length} tracks ordered smoothly (Camelot + BPM)`);
+return true;
 } catch {
-Spicetify.showNotification?.("Audio Features API unavailable in this Spotify session", true);
+if (!opts.silentIfShort) Spicetify.showNotification?.("Audio Features API unavailable in this Spotify session", true);
+return false;
 }
+}
+async function setHarmonicQueueSortEnabled(enabled) {
+const on = Boolean(enabled);
+local.harmonicQueueSortEnabled = on;
+if (on) {
+local.trueShuffleEnabled = false;
+lastHarmonicContextUri = Spicetify.Player?.data?.context?.uri || "";
+saveLocalPrefs();
+await sortQueueHarmonically({ force: true, silentIfShort: true });
+} else {
+if (autoHarmonicTimer) { clearTimeout(autoHarmonicTimer); autoHarmonicTimer = 0; }
+lastHarmonicContextUri = "";
+saveLocalPrefs();
+if (state.taurusQueueOwner === "harmonic") {
+await clearTaurusQueue("Harmonic Queue Sort disabled — restored normal queue");
+} else {
+Spicetify.showNotification?.("Harmonic Queue Sort disabled");
+}
+}
+safeRenderPanel();
+}
+function onContextChange(contextUri) {
+if (!local.harmonicQueueSortEnabled || !contextUri || contextUri === lastHarmonicContextUri) return;
+lastHarmonicContextUri = contextUri;
+if (autoHarmonicTimer) clearTimeout(autoHarmonicTimer);
+autoHarmonicTimer = setTimeout(() => {
+autoHarmonicTimer = 0;
+if (local.harmonicQueueSortEnabled) sortQueueHarmonically({ auto: true, silentIfShort: true });
+}, 550);
 }
 async function runSmartPlaylistRules({ minRating = 0, tag = "", minDur = 0, maxDur = 0, onlyLossless = false, name = "Taurus Smart Mix" }) {
 const items = await playlistTools.getActivePlaylistTracks(true);
@@ -5363,7 +5614,8 @@ Spicetify.showNotification?.("Failed to switch audio device", true);
 }
 }
 return {
-sortQueueHarmonically, runSmartPlaylistRules, fixGhostTracks, openPlaylistSetOpsModal,
+buildHarmonicOrder, sortQueueHarmonically, setHarmonicQueueSortEnabled, onContextChange,
+runSmartPlaylistRules, fixGhostTracks, openPlaylistSetOpsModal,
 openUniversalImporterModal, fetchCleanNewReleases, getCachedReleases: () => cachedReleases,
 renderHeatmapSvg, setTrackRating, editTrackNote, openTheaterPopout, closeTheaterPopout,
 drawTheaterViz, isTheaterOpen: () => Boolean(theaterWin && !theaterWin.closed),
@@ -6182,11 +6434,16 @@ const amRow = document.createElement("div"); amRow.className = "ts-row";
 amRow.innerHTML = `<div class="ts-hint">Status: <b id="ts-am-status" style="color:#93c5fd">${escHtml(djTools.getAutoMixStatus())}</b></div>`;
 const bTestAm = document.createElement("button"); bTestAm.className = "ts-btn ts-btn-pri"; bTestAm.textContent = "Test AutoMix"; bTestAm.onclick = () => djTools.testAutoMixNow();
 amRow.appendChild(bTestAm); cDj.appendChild(amRow);
+cDj.append(
+makeOptRow("Harmonic Queue Sort (Camelot + BPM)", "Auto-orders queue harmonically with fresh non-repeating progressions", local.harmonicQueueSortEnabled, (v) => { librarySocial.setHarmonicQueueSortEnabled(v); renderPanel(); }),
+makeOptRow("True Shuffle (Fisher-Yates)", "Unbiased random queue shuffle per playlist (mutually exclusive with Harmonic Sort)", local.trueShuffleEnabled, (v) => { djTools.setTrueShuffleEnabled(v); renderPanel(); })
+);
 const qActs = document.createElement("div"); qActs.className = "ts-wrap";
-const bHarm = document.createElement("button"); bHarm.className = "ts-btn ts-btn-pri"; bHarm.textContent = "Harmonic Queue Sort (Camelot)"; bHarm.onclick = () => librarySocial.sortQueueHarmonically();
-const bShuf = document.createElement("button"); bShuf.className = "ts-btn"; bShuf.textContent = "True Shuffle"; bShuf.onclick = () => djTools.trueShuffleQueue();
+const bHarm = document.createElement("button"); bHarm.className = "ts-btn" + (local.harmonicQueueSortEnabled ? " ts-btn-pri" : ""); bHarm.textContent = "Re-Sort Harmonic"; bHarm.disabled = !local.harmonicQueueSortEnabled; bHarm.style.opacity = local.harmonicQueueSortEnabled ? "1" : "0.45"; bHarm.onclick = () => librarySocial.sortQueueHarmonically();
+const bShuf = document.createElement("button"); bShuf.className = "ts-btn" + (local.trueShuffleEnabled ? " ts-btn-pri" : ""); bShuf.textContent = "Reshuffle Now"; bShuf.disabled = !local.trueShuffleEnabled; bShuf.style.opacity = local.trueShuffleEnabled ? "1" : "0.45"; bShuf.onclick = () => djTools.trueShuffleQueue();
+const bClrQ = document.createElement("button"); bClrQ.className = "ts-btn"; bClrQ.textContent = "Clear Queue"; bClrQ.onclick = () => clearTaurusQueue("Manual queue cleared — restored normal playlist order", true);
 const bRad = document.createElement("button"); bRad.className = "ts-btn"; bRad.textContent = "Smart Radio"; bRad.onclick = () => djTools.startSmartRadio();
-qActs.append(bHarm, bShuf, bRad); cDj.appendChild(qActs);
+qActs.append(bHarm, bShuf, bClrQ, bRad); cDj.appendChild(qActs);
 cDj.append(
 makeOptRow("Leading + Trailing Silence Trimmer", "Auto-skips silent intros & dead air tails", c.trimSilenceEnabled, (v) => { pushConfig({ trimSilenceEnabled: v }); visualizer.sync(); }),
 makeOptRow("Stop After Current Track", "", local.stopAfterTrack, (v) => { local.stopAfterTrack = v; saveLocalPrefs(); renderPanel(); }),
@@ -6331,6 +6588,11 @@ b.onclick = () => { local.vizMode = id; local.visualizer = true; saveLocalPrefs(
 cViz.appendChild(vm); body.appendChild(cViz);
 const cTh = document.createElement("div"); cTh.className = "ts-card";
 cTh.innerHTML = `<div class="ts-label">Themes, Layouts, Theme Studio & Bloat Cleaner</div>`;
+const themesOn = local.uiThemesEnabled !== false;
+cTh.appendChild(
+makeOptRow("Enable UI Themes (TaurusGlass & Presets)", "Disable to restore stock Spotify look with zero restart", themesOn, (v) => { local.uiThemesEnabled = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); })
+);
+if (themesOn) {
 const tg = document.createElement("div"); tg.className = "ts-grid3";
 [["taurusGlass", "TaurusGlass"], ["amoled", "AMOLED #000"], ["appleDark", "Apple Dark"], ["appleLight", "Apple Light"], ["spotifyClean", "Spotify Clean"]].forEach(([id, lbl]) => {
 const b = document.createElement("button"); b.className = "ts-pill" + (local.themePreset === id ? " sel" : ""); b.textContent = lbl;
@@ -6360,6 +6622,12 @@ const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.dow
 setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 };
 tsRow.append(cPick, bExpCss); cTh.appendChild(tsRow);
+}
+} else {
+const thOffHint = document.createElement("div");
+thOffHint.className = "ts-hint";
+thOffHint.textContent = "UI Themes disabled — using native Spotify dark appearance.";
+cTh.appendChild(thOffHint);
 }
 const bl = local.bloat;
 const blG = document.createElement("div"); blG.className = "ts-grid4";
@@ -6755,6 +7023,9 @@ ambientEngine.setPodcastPaused(Boolean(local.ambientPodcastPause && isEp));
 sponsorBlock.loadSegmentsForEpisode(item);
 losslessMgr.onSongChange();
 djTools.onSongChange();
+const ctxUri = Spicetify.Player.data?.context?.uri || "";
+djTools.onContextChange(ctxUri);
+librarySocial.onContextChange(ctxUri);
 playStats.onSongChange();
 studioPro.applyPerTrackDspIfMatched(tr);
 coverEngine.loadMotionForTrack(tr);

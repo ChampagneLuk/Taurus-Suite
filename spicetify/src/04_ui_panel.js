@@ -860,11 +860,16 @@
       amRow.innerHTML = `<div class="ts-hint">Status: <b id="ts-am-status" style="color:#93c5fd">${escHtml(djTools.getAutoMixStatus())}</b></div>`;
       const bTestAm = document.createElement("button"); bTestAm.className = "ts-btn ts-btn-pri"; bTestAm.textContent = "Test AutoMix"; bTestAm.onclick = () => djTools.testAutoMixNow();
       amRow.appendChild(bTestAm); cDj.appendChild(amRow);
+      cDj.append(
+        makeOptRow("Harmonic Queue Sort (Camelot + BPM)", "Auto-orders queue harmonically with fresh non-repeating progressions", local.harmonicQueueSortEnabled, (v) => { librarySocial.setHarmonicQueueSortEnabled(v); renderPanel(); }),
+        makeOptRow("True Shuffle (Fisher-Yates)", "Unbiased random queue shuffle per playlist (mutually exclusive with Harmonic Sort)", local.trueShuffleEnabled, (v) => { djTools.setTrueShuffleEnabled(v); renderPanel(); })
+      );
       const qActs = document.createElement("div"); qActs.className = "ts-wrap";
-      const bHarm = document.createElement("button"); bHarm.className = "ts-btn ts-btn-pri"; bHarm.textContent = "Harmonic Queue Sort (Camelot)"; bHarm.onclick = () => librarySocial.sortQueueHarmonically();
-      const bShuf = document.createElement("button"); bShuf.className = "ts-btn"; bShuf.textContent = "True Shuffle"; bShuf.onclick = () => djTools.trueShuffleQueue();
+      const bHarm = document.createElement("button"); bHarm.className = "ts-btn" + (local.harmonicQueueSortEnabled ? " ts-btn-pri" : ""); bHarm.textContent = "Re-Sort Harmonic"; bHarm.disabled = !local.harmonicQueueSortEnabled; bHarm.style.opacity = local.harmonicQueueSortEnabled ? "1" : "0.45"; bHarm.onclick = () => librarySocial.sortQueueHarmonically();
+      const bShuf = document.createElement("button"); bShuf.className = "ts-btn" + (local.trueShuffleEnabled ? " ts-btn-pri" : ""); bShuf.textContent = "Reshuffle Now"; bShuf.disabled = !local.trueShuffleEnabled; bShuf.style.opacity = local.trueShuffleEnabled ? "1" : "0.45"; bShuf.onclick = () => djTools.trueShuffleQueue();
+      const bClrQ = document.createElement("button"); bClrQ.className = "ts-btn"; bClrQ.textContent = "Clear Queue"; bClrQ.onclick = () => clearTaurusQueue("Manual queue cleared — restored normal playlist order", true);
       const bRad = document.createElement("button"); bRad.className = "ts-btn"; bRad.textContent = "Smart Radio"; bRad.onclick = () => djTools.startSmartRadio();
-      qActs.append(bHarm, bShuf, bRad); cDj.appendChild(qActs);
+      qActs.append(bHarm, bShuf, bClrQ, bRad); cDj.appendChild(qActs);
       cDj.append(
         makeOptRow("Leading + Trailing Silence Trimmer", "Auto-skips silent intros & dead air tails", c.trimSilenceEnabled, (v) => { pushConfig({ trimSilenceEnabled: v }); visualizer.sync(); }),
         makeOptRow("Stop After Current Track", "", local.stopAfterTrack, (v) => { local.stopAfterTrack = v; saveLocalPrefs(); renderPanel(); }),
@@ -1019,35 +1024,46 @@
 
       const cTh = document.createElement("div"); cTh.className = "ts-card";
       cTh.innerHTML = `<div class="ts-label">Themes, Layouts, Theme Studio & Bloat Cleaner</div>`;
-      const tg = document.createElement("div"); tg.className = "ts-grid3";
-      [["taurusGlass", "TaurusGlass"], ["amoled", "AMOLED #000"], ["appleDark", "Apple Dark"], ["appleLight", "Apple Light"], ["spotifyClean", "Spotify Clean"]].forEach(([id, lbl]) => {
-        const b = document.createElement("button"); b.className = "ts-pill" + (local.themePreset === id ? " sel" : ""); b.textContent = lbl;
-        b.onclick = () => { local.themePreset = id; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); renderPanel(); }; tg.appendChild(b);
-      });
-      const lg = document.createElement("div"); lg.className = "ts-grid5";
-      [["default", "Default"], ["appleMusic", "Apple"], ["tidal", "Tidal"], ["compact", "Compact"], ["winamp", "Winamp"]].forEach(([id, lbl]) => {
-        const b = document.createElement("button"); b.className = "ts-pill" + (local.layoutPreset === id ? " sel" : ""); b.style.textAlign = "center"; b.textContent = lbl;
-        b.onclick = () => { local.layoutPreset = id; saveLocalPrefs(); applyUiTweaks(); renderPanel(); }; lg.appendChild(b);
-      });
-      cTh.append(tg, lg,
-        makeOptRow("Theme Studio (Custom Blur / Opacity / Accent)", "", local.themeStudio.enabled, (v) => { local.themeStudio.enabled = v; saveLocalPrefs(); applyUiTweaks(); renderPanel(); })
+      const themesOn = local.uiThemesEnabled !== false;
+      cTh.appendChild(
+        makeOptRow("Enable UI Themes (TaurusGlass & Presets)", "Disable to restore stock Spotify look with zero restart", themesOn, (v) => { local.uiThemesEnabled = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); })
       );
-      if (local.themeStudio.enabled) {
-        cTh.append(
-          makeSlider("Glass Blur", local.themeStudio.blurPx, 0, 48, 2, (v) => `${v} px`, (v) => { local.themeStudio.blurPx = v; saveLocalPrefs(); scheduleUiTweaks(); }),
-          makeSlider("Surface Opacity", Math.round(local.themeStudio.opacity * 100), 30, 96, 2, (v) => `${v}%`, (v) => { local.themeStudio.opacity = v / 100; saveLocalPrefs(); scheduleUiTweaks(); }),
-          makeSlider("Corner Radius", local.themeStudio.radiusPx, 0, 26, 2, (v) => `${v} px`, (v) => { local.themeStudio.radiusPx = v; saveLocalPrefs(); scheduleUiTweaks(); })
+      if (themesOn) {
+        const tg = document.createElement("div"); tg.className = "ts-grid3";
+        [["taurusGlass", "TaurusGlass"], ["amoled", "AMOLED #000"], ["appleDark", "Apple Dark"], ["appleLight", "Apple Light"], ["spotifyClean", "Spotify Clean"]].forEach(([id, lbl]) => {
+          const b = document.createElement("button"); b.className = "ts-pill" + (local.themePreset === id ? " sel" : ""); b.textContent = lbl;
+          b.onclick = () => { local.themePreset = id; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); renderPanel(); }; tg.appendChild(b);
+        });
+        const lg = document.createElement("div"); lg.className = "ts-grid5";
+        [["default", "Default"], ["appleMusic", "Apple"], ["tidal", "Tidal"], ["compact", "Compact"], ["winamp", "Winamp"]].forEach(([id, lbl]) => {
+          const b = document.createElement("button"); b.className = "ts-pill" + (local.layoutPreset === id ? " sel" : ""); b.style.textAlign = "center"; b.textContent = lbl;
+          b.onclick = () => { local.layoutPreset = id; saveLocalPrefs(); applyUiTweaks(); renderPanel(); }; lg.appendChild(b);
+        });
+        cTh.append(tg, lg,
+          makeOptRow("Theme Studio (Custom Blur / Opacity / Accent)", "", local.themeStudio.enabled, (v) => { local.themeStudio.enabled = v; saveLocalPrefs(); applyUiTweaks(); renderPanel(); })
         );
-        const tsRow = document.createElement("div"); tsRow.className = "ts-row";
-        const cPick = document.createElement("input"); cPick.type = "color"; cPick.value = local.themeStudio.accentHex || "#1ed760";
-        cPick.oninput = () => { local.themeStudio.accentHex = cPick.value; saveLocalPrefs(); scheduleUiTweaks(); };
-        const bExpCss = document.createElement("button"); bExpCss.className = "ts-btn"; bExpCss.textContent = "Export Theme .css";
-        bExpCss.onclick = () => {
-          const blob = new Blob([buildThemeStudioCss()], { type: "text/css" });
-          const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "taurus-custom-theme.css"; a.click();
-          setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-        };
-        tsRow.append(cPick, bExpCss); cTh.appendChild(tsRow);
+        if (local.themeStudio.enabled) {
+          cTh.append(
+            makeSlider("Glass Blur", local.themeStudio.blurPx, 0, 48, 2, (v) => `${v} px`, (v) => { local.themeStudio.blurPx = v; saveLocalPrefs(); scheduleUiTweaks(); }),
+            makeSlider("Surface Opacity", Math.round(local.themeStudio.opacity * 100), 30, 96, 2, (v) => `${v}%`, (v) => { local.themeStudio.opacity = v / 100; saveLocalPrefs(); scheduleUiTweaks(); }),
+            makeSlider("Corner Radius", local.themeStudio.radiusPx, 0, 26, 2, (v) => `${v} px`, (v) => { local.themeStudio.radiusPx = v; saveLocalPrefs(); scheduleUiTweaks(); })
+          );
+          const tsRow = document.createElement("div"); tsRow.className = "ts-row";
+          const cPick = document.createElement("input"); cPick.type = "color"; cPick.value = local.themeStudio.accentHex || "#1ed760";
+          cPick.oninput = () => { local.themeStudio.accentHex = cPick.value; saveLocalPrefs(); scheduleUiTweaks(); };
+          const bExpCss = document.createElement("button"); bExpCss.className = "ts-btn"; bExpCss.textContent = "Export Theme .css";
+          bExpCss.onclick = () => {
+            const blob = new Blob([buildThemeStudioCss()], { type: "text/css" });
+            const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "taurus-custom-theme.css"; a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+          };
+          tsRow.append(cPick, bExpCss); cTh.appendChild(tsRow);
+        }
+      } else {
+        const thOffHint = document.createElement("div");
+        thOffHint.className = "ts-hint";
+        thOffHint.textContent = "UI Themes disabled — using native Spotify dark appearance.";
+        cTh.appendChild(thOffHint);
       }
       const bl = local.bloat;
       const blG = document.createElement("div"); blG.className = "ts-grid4";
@@ -1466,6 +1482,9 @@
       sponsorBlock.loadSegmentsForEpisode(item);
       losslessMgr.onSongChange();
       djTools.onSongChange();
+      const ctxUri = Spicetify.Player.data?.context?.uri || "";
+      djTools.onContextChange(ctxUri);
+      librarySocial.onContextChange(ctxUri);
       playStats.onSongChange();
       studioPro.applyPerTrackDspIfMatched(tr);
       coverEngine.loadMotionForTrack(tr);

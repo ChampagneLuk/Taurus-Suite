@@ -18,18 +18,111 @@
       return ring + (a.mode === b.mode ? 0 : 0.7);
     }
 
-    async function sortQueueHarmonically() {
+    let lastHarmonicOrderSig = "";
+    let lastHarmonicFirstUri = "";
+    let lastHarmonicTransitions = new Set();
+    let lastHarmonicContextUri = "";
+    let autoHarmonicTimer = 0;
+
+    function buildHarmonicOrder(tracks, opts = {}) {
+      const { anchorAf = null, lastOrderSig = "", lastFirstUri = "", lastTransitions = null, rng = Math.random } = opts;
+      const seen = new Set();
+      const pool = [];
+      for (const t of tracks || []) {
+        if (!t?.uri || seen.has(t.uri)) continue;
+        seen.add(t.uri);
+        pool.push(t);
+      }
+      if (pool.length <= 1) return pool;
+
+      // Pre-shuffle so identical-cost/fallback tracks never freeze into the same deterministic order
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+
+      const pickWeightedCandidate = (scored, windowDelta, topK) => {
+        scored.sort((a, b) => a.cost - b.cost);
+        const best = scored[0].cost;
+        const cands = scored.filter((x) => x.cost <= best + windowDelta).slice(0, topK);
+        if (cands.length === 1) return cands[0].idx;
+        let totalW = 0;
+        const weights = cands.map((c) => {
+          const w = 1 / (1 + Math.max(0, c.cost - best) * 0.65);
+          totalW += w;
+          return w;
+        });
+        let r = rng() * totalW;
+        for (let i = 0; i < cands.length; i++) {
+          r -= weights[i];
+          if (r <= 0) return cands[i].idx;
+        }
+        return cands[0].idx;
+      };
+
+      // Choose starting track dynamically (anchored to current track if known, avoiding previous starter)
+      let startIdx = 0;
+      if (anchorAf) {
+        const scoredStart = pool.map((t, idx) => ({
+          idx,
+          cost: camelotDistance(anchorAf, t.af) * 14 + Math.abs(t.af.bpm - anchorAf.bpm) * 0.45 +
+            Math.abs(t.af.energy - anchorAf.energy) * 8 + (t.uri === lastFirstUri ? 24 : 0) + rng() * 0.5,
+        }));
+        startIdx = pickWeightedCandidate(scoredStart, 9, 4);
+      } else {
+        const freshIdxs = pool.map((t, i) => (t.uri !== lastFirstUri ? i : -1)).filter((i) => i >= 0);
+        startIdx = freshIdxs.length ? freshIdxs[Math.floor(rng() * freshIdxs.length)] : Math.floor(rng() * pool.length);
+      }
+
+      const ordered = [pool.splice(startIdx, 1)[0]];
+      while (pool.length) {
+        const prev = ordered[ordered.length - 1];
+        const cur = prev.af;
+        const scored = pool.map((t, idx) => {
+          const c = t.af;
+          const repeatEdgePenalty = lastTransitions && lastTransitions.has(`${prev.uri}>${t.uri}`) ? 18 : 0;
+          const cost = camelotDistance(cur, c) * 14 + Math.abs(c.bpm - cur.bpm) * 0.45 +
+            Math.abs(c.energy - cur.energy) * 8 + repeatEdgePenalty + rng() * 0.35;
+          return { idx, cost };
+        });
+        const bestI = pickWeightedCandidate(scored, 8, 4);
+        ordered.push(pool.splice(bestI, 1)[0]);
+      }
+
+      // Guarantee consecutive runs on the same small queue never emit the exact same sequence
+      if (lastOrderSig && ordered.length >= 2 && ordered.map((x) => x.uri).join("|") === lastOrderSig) {
+        ordered.push(ordered.shift());
+      }
+      return ordered;
+    }
+
+    async function sortQueueHarmonically(opts = {}) {
+      if (!local.harmonicQueueSortEnabled && !opts.force) {
+        Spicetify.showNotification?.("Harmonic Queue Sort is disabled — enable the toggle first", true);
+        return false;
+      }
+      const curTr = getCurrentTrack();
+      const curUri = curTr?.uri || "";
+      const curId = curUri.startsWith("spotify:track:") ? (curUri.split(":")[2] || "") : "";
       const q = Spicetify.Queue?.nextTracks || [];
-      const tracks = q.map((x) => ({
-        uri: x?.contextTrack?.uri || "",
-        id: (x?.contextTrack?.uri || "").split(":")[2] || "",
-        title: x?.contextTrack?.metadata?.title || "",
-      })).filter((x) => x.uri.startsWith("spotify:track:") && x.id).slice(0, 50);
-      if (tracks.length < 3) { Spicetify.showNotification?.("Need at least 3 tracks in queue for Harmonic Sort", true); return; }
+      const seen = new Set();
+      const tracks = [];
+      for (const x of q) {
+        const uri = x?.contextTrack?.uri || "";
+        const id = uri.split(":")[2] || "";
+        if (!uri.startsWith("spotify:track:") || !id || uri === curUri || seen.has(uri)) continue;
+        seen.add(uri);
+        tracks.push({ uri, id, title: x?.contextTrack?.metadata?.title || "" });
+        if (tracks.length >= 49) break;
+      }
+      if (tracks.length < 3) {
+        if (!opts.silentIfShort) Spicetify.showNotification?.("Need at least 3 tracks in queue for Harmonic Sort", true);
+        return false;
+      }
 
       try {
-        const ids = tracks.map((t) => t.id).join(",");
-        const feat = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/audio-features?ids=${ids}`);
+        const reqIds = curId ? [curId, ...tracks.map((t) => t.id)] : tracks.map((t) => t.id);
+        const feat = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/audio-features?ids=${reqIds.join(",")}`);
         const byId = new Map();
         for (const af of feat?.audio_features || []) {
           if (!af?.id) continue;
@@ -39,28 +132,63 @@
         }
         // Guard against Spotify blocking audio-features so we never destructively clear/scramble the queue
         if (byId.size === 0) {
-          Spicetify.showNotification?.("Spotify returned no audio features for this queue", true);
-          return;
+          if (!opts.silentIfShort) Spicetify.showNotification?.("Spotify returned no audio features for this queue", true);
+          return false;
         }
+        const anchorAf = curId ? (byId.get(curId) || null) : null;
         const pool = tracks.map((t) => ({ ...t, af: byId.get(t.id) || { bpm: 120, num: 8, mode: "A", energy: 0.5 } }));
-        pool.sort((a, b) => a.af.bpm - b.af.bpm);
-        const ordered = [pool.shift()];
-        while (pool.length) {
-          const cur = ordered[ordered.length - 1].af;
-          let bestI = 0, bestCost = 1e9;
-          for (let i = 0; i < pool.length; i++) {
-            const c = pool[i].af;
-            const cost = camelotDistance(cur, c) * 14 + Math.abs(c.bpm - cur.bpm) * 0.45 + Math.abs(c.energy - cur.energy) * 8;
-            if (cost < bestCost) { bestCost = cost; bestI = i; }
-          }
-          ordered.push(pool.splice(bestI, 1)[0]);
-        }
+        const ordered = buildHarmonicOrder(pool, {
+          anchorAf,
+          lastOrderSig: lastHarmonicOrderSig,
+          lastFirstUri: lastHarmonicFirstUri,
+          lastTransitions: lastHarmonicTransitions,
+        });
+        lastHarmonicOrderSig = ordered.map((x) => x.uri).join("|");
+        lastHarmonicFirstUri = ordered[0]?.uri || "";
+        const nextEdges = new Set();
+        for (let i = 0; i < ordered.length - 1; i++) nextEdges.add(`${ordered[i].uri}>${ordered[i + 1].uri}`);
+        lastHarmonicTransitions = nextEdges;
+
         if (Spicetify.Platform?.PlayerAPI?.clearQueue) await Spicetify.Platform.PlayerAPI.clearQueue();
         await Spicetify.addToQueue(ordered.map((x) => ({ uri: x.uri })));
-        Spicetify.showNotification?.(`DJ-Set Sort: ${ordered.length} tracks ordered harmonically (Camelot + BPM)`);
+        state.taurusQueueOwner = "harmonic";
+        Spicetify.showNotification?.(`Harmonic Sort: ${ordered.length} tracks ordered smoothly (Camelot + BPM)`);
+        return true;
       } catch {
-        Spicetify.showNotification?.("Audio Features API unavailable in this Spotify session", true);
+        if (!opts.silentIfShort) Spicetify.showNotification?.("Audio Features API unavailable in this Spotify session", true);
+        return false;
       }
+    }
+
+    async function setHarmonicQueueSortEnabled(enabled) {
+      const on = Boolean(enabled);
+      local.harmonicQueueSortEnabled = on;
+      if (on) {
+        local.trueShuffleEnabled = false;
+        lastHarmonicContextUri = Spicetify.Player?.data?.context?.uri || "";
+        saveLocalPrefs();
+        await sortQueueHarmonically({ force: true, silentIfShort: true });
+      } else {
+        if (autoHarmonicTimer) { clearTimeout(autoHarmonicTimer); autoHarmonicTimer = 0; }
+        lastHarmonicContextUri = "";
+        saveLocalPrefs();
+        if (state.taurusQueueOwner === "harmonic") {
+          await clearTaurusQueue("Harmonic Queue Sort disabled — restored normal queue");
+        } else {
+          Spicetify.showNotification?.("Harmonic Queue Sort disabled");
+        }
+      }
+      safeRenderPanel();
+    }
+
+    function onContextChange(contextUri) {
+      if (!local.harmonicQueueSortEnabled || !contextUri || contextUri === lastHarmonicContextUri) return;
+      lastHarmonicContextUri = contextUri;
+      if (autoHarmonicTimer) clearTimeout(autoHarmonicTimer);
+      autoHarmonicTimer = setTimeout(() => {
+        autoHarmonicTimer = 0;
+        if (local.harmonicQueueSortEnabled) sortQueueHarmonically({ auto: true, silentIfShort: true });
+      }, 550);
     }
 
     async function runSmartPlaylistRules({ minRating = 0, tag = "", minDur = 0, maxDur = 0, onlyLossless = false, name = "Taurus Smart Mix" }) {
@@ -584,7 +712,8 @@
     }
 
     return {
-      sortQueueHarmonically, runSmartPlaylistRules, fixGhostTracks, openPlaylistSetOpsModal,
+      buildHarmonicOrder, sortQueueHarmonically, setHarmonicQueueSortEnabled, onContextChange,
+      runSmartPlaylistRules, fixGhostTracks, openPlaylistSetOpsModal,
       openUniversalImporterModal, fetchCleanNewReleases, getCachedReleases: () => cachedReleases,
       renderHeatmapSvg, setTrackRating, editTrackNote, openTheaterPopout, closeTheaterPopout,
       drawTheaterViz, isTheaterOpen: () => Boolean(theaterWin && !theaterWin.closed),

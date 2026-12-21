@@ -24,8 +24,18 @@
     }
   }
 
+  function isThemesDisabled() {
+    return document.documentElement?.classList?.contains("taurus-themes-off");
+  }
+
   function renderBlurredBackdrop(url) {
-    if (!isSafeCoverUrl(url) || url === lastSource) return;
+    if (!isSafeCoverUrl(url)) return;
+    if (isThemesDisabled()) {
+      pendingUrl = url;
+      if (document.body) document.body.style.removeProperty("--taurus-cover-url");
+      return;
+    }
+    if (url === lastSource) return;
     if (document.hidden) {
       pendingUrl = url;
       return;
@@ -73,7 +83,15 @@
     resolveCover();
     Spicetify.Player.addEventListener("songchange", resolveCover);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && pendingUrl) renderBlurredBackdrop(pendingUrl);
+      if (!document.hidden && !isThemesDisabled() && pendingUrl) renderBlurredBackdrop(pendingUrl);
+    });
+    window.addEventListener("taurus-themes-toggle", (ev) => {
+      if (ev?.detail?.enabled === false) {
+        if (document.body) document.body.style.removeProperty("--taurus-cover-url");
+      } else {
+        lastSource = "";
+        resolveCover();
+      }
     });
   }
   init();

@@ -87,6 +87,7 @@
 
     function shouldShowAnimatedBackdrop() {
       return Boolean(
+        local.uiThemesEnabled !== false &&
         local.animatedWallpaper && !local.webglMesh && !isGamingPaused() && !fullscreenView.isOpen() &&
         (activeLowTallVideo || activeLowSqVideo || activeTallVideo || activeSquareVideo) &&
         local.themePreset !== "amoled" && local.themePreset !== "appleLight" && local.themePreset !== "spotifyClean"
@@ -622,6 +623,7 @@
 
     function wantEnabled() {
       return Boolean(
+        local.uiThemesEnabled !== false &&
         local.webglMesh && !coverEngine.isGamingPaused() &&
         local.themePreset !== "amoled" && local.themePreset !== "appleLight" && local.themePreset !== "spotifyClean"
       );

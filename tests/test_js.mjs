@@ -198,6 +198,9 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
   const instrumented = src.slice(0, probeIdx) + `
     globalThis.__smoke = {
       exports: { losslessMgr, djTools, playStats, ambientEngine, sponsorBlock, coverEngine, lyricsEngine, visualizer, fullscreenView, floatingPipBar, webglBackdrop, webJamBridge, studioPro, librarySocial },
+      local,
+      state,
+      applyUiTweaks,
       renderAllTabs(connected) {
         state.connected = connected;
         state.telemetry = connected ? { sampleRate: 48000, channels: 2, bitsPerSample: 32, callbackCount: 12, lastProcessUs: 90, hookInstalled: true, exclusiveActive: false } : {};
@@ -219,12 +222,21 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
     };
   ` + src.slice(probeIdx);
 
+  const uiStyleSink = fakeEl("style");
+  const htmlClasses = new Set();
+  const fakeHtml = fakeEl("html");
+  fakeHtml.classList = {
+    add: (c) => htmlClasses.add(c),
+    remove: (c) => htmlClasses.delete(c),
+    toggle: (c, force) => { if (force === undefined) { if (htmlClasses.has(c)) htmlClasses.delete(c); else htmlClasses.add(c); } else if (force) htmlClasses.add(c); else htmlClasses.delete(c); },
+    contains: (c) => htmlClasses.has(c),
+  };
   const uiSandbox = {
     console, Math, Date, JSON, Object, Array, String, Number, Boolean, RegExp, Map, Set, Promise, Error,
     Float32Array, URL, URLSearchParams, encodeURIComponent, decodeURIComponent, parseInt, parseFloat, isFinite, isNaN,
     setTimeout: () => 1, clearTimeout: noop, setInterval: () => 1, clearInterval: noop,
     requestAnimationFrame: () => 1, cancelAnimationFrame: noop,
-    addEventListener: noop, removeEventListener: noop,
+    addEventListener: noop, removeEventListener: noop, dispatchEvent: noop,
     MutationObserver: class { observe() {} disconnect() {} },
     IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
     AbortController,
@@ -236,8 +248,10 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
     localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
     navigator: { clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") }, mediaDevices: {} },
     document: {
-      head: fakeEl("head"), body: fakeEl("body"), documentElement: fakeEl("html"),
-      createElement: (t) => fakeEl(t), getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+      head: fakeEl("head"), body: fakeEl("body"), documentElement: fakeHtml,
+      createElement: (t) => fakeEl(t),
+      getElementById: (id) => (id === "taurus-ui-tweaks-style" ? uiStyleSink : null),
+      querySelector: () => null, querySelectorAll: () => [],
       addEventListener: noop, removeEventListener: noop, activeElement: null,
     },
     Spicetify: {
@@ -261,6 +275,60 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
   }
   uiSandbox.__smoke.renderAllTabs(false);
   uiSandbox.__smoke.renderAllTabs(true);
+
+  // 8. Harmonic Queue Sort non-repeating progression & deduplication checks
+  const { librarySocial: ls, djTools: dj } = uiSandbox.__smoke.exports;
+  const samplePool = [
+    { uri: "spotify:track:1", af: { bpm: 120, num: 8, mode: "A", energy: 0.6 } },
+    { uri: "spotify:track:2", af: { bpm: 122, num: 9, mode: "A", energy: 0.65 } },
+    { uri: "spotify:track:3", af: { bpm: 124, num: 9, mode: "B", energy: 0.7 } },
+    { uri: "spotify:track:4", af: { bpm: 118, num: 7, mode: "A", energy: 0.55 } },
+    { uri: "spotify:track:5", af: { bpm: 126, num: 10, mode: "A", energy: 0.75 } },
+    { uri: "spotify:track:6", af: { bpm: 121, num: 8, mode: "B", energy: 0.62 } },
+    { uri: "spotify:track:2", af: { bpm: 122, num: 9, mode: "A", energy: 0.65 } }, // duplicate
+  ];
+  let seed = 42;
+  const seededRng = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const run1 = ls.buildHarmonicOrder(samplePool, { anchorAf: { bpm: 120, num: 8, mode: "A", energy: 0.6 }, rng: seededRng });
+  assert.equal(run1.length, 6, "buildHarmonicOrder must deduplicate tracks");
+  const sig1 = run1.map((x) => x.uri).join("|");
+  const edges1 = new Set();
+  for (let i = 0; i < run1.length - 1; i++) edges1.add(`${run1[i].uri}>${run1[i + 1].uri}`);
+  const run2 = ls.buildHarmonicOrder(samplePool, {
+    anchorAf: { bpm: 120, num: 8, mode: "A", energy: 0.6 },
+    lastOrderSig: sig1,
+    lastFirstUri: run1[0].uri,
+    lastTransitions: edges1,
+    rng: seededRng,
+  });
+  assert.equal(run2.length, 6);
+  assert.notEqual(run2.map((x) => x.uri).join("|"), sig1, "Consecutive Harmonic Queue Sort runs must not repeat identical order");
+
+  // 9. UI Themes master toggle + Harmonic/True Shuffle defaults & mutual exclusion
+  assert.equal(uiSandbox.__smoke.local.uiThemesEnabled, true);
+  assert.equal(uiSandbox.__smoke.local.harmonicQueueSortEnabled, false);
+  assert.equal(uiSandbox.__smoke.local.trueShuffleEnabled, false);
+  uiSandbox.__smoke.local.themePreset = "appleLight";
+  uiSandbox.__smoke.local.uiThemesEnabled = false;
+  uiSandbox.__smoke.applyUiTweaks();
+  assert.equal(htmlClasses.has("taurus-themes-off"), true, "Disabling UI Themes must set html.taurus-themes-off");
+  assert.ok(uiStyleSink.textContent.includes("--spice-main: #121212"), "Disabling UI Themes must restore stock Spotify palette");
+  assert.equal(uiStyleSink.textContent.includes("#f5f5f7"), false, "Disabling UI Themes must omit Apple Light theme CSS");
+  uiSandbox.__smoke.renderAllTabs(true);
+
+  uiSandbox.__smoke.local.uiThemesEnabled = true;
+  uiSandbox.__smoke.applyUiTweaks();
+  assert.equal(htmlClasses.has("taurus-themes-off"), false, "Re-enabling UI Themes must remove html.taurus-themes-off");
+  assert.ok(uiStyleSink.textContent.includes("#f5f5f7"), "Re-enabling UI Themes must restore selected preset CSS");
+
+  await ls.setHarmonicQueueSortEnabled(true);
+  assert.equal(uiSandbox.__smoke.local.harmonicQueueSortEnabled, true);
+  assert.equal(uiSandbox.__smoke.local.trueShuffleEnabled, false);
+  await dj.setTrueShuffleEnabled(true);
+  assert.equal(uiSandbox.__smoke.local.trueShuffleEnabled, true);
+  assert.equal(uiSandbox.__smoke.local.harmonicQueueSortEnabled, false);
+  await dj.setTrueShuffleEnabled(false);
+  assert.equal(uiSandbox.__smoke.local.trueShuffleEnabled, false);
 }
 
 console.log("ALL TAURUS SUITE v4.1 FRONTEND JS UNIT & REGRESSION TESTS PASSED");

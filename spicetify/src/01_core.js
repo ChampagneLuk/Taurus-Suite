@@ -162,6 +162,9 @@
   function makeDefaultLocalPrefs() {
     return {
       perfMode: false,
+      uiThemesEnabled: true,
+      harmonicQueueSortEnabled: false,
+      trueShuffleEnabled: false,
       visualizer: false,
       vizMode: "bars", // bars | mirror | scope | vu | vector | waterfall
       webglMesh: false,
@@ -249,6 +252,9 @@
       sleepMinutes: 0,
       stopAfterTrack: false,
       sleepFadeSec: Math.max(5, Math.min(120, Number(saved.sleepFadeSec) || 30)),
+      uiThemesEnabled: typeof saved.uiThemesEnabled === "boolean" ? saved.uiThemesEnabled : base.uiThemesEnabled,
+      harmonicQueueSortEnabled: Boolean(saved.harmonicQueueSortEnabled),
+      trueShuffleEnabled: Boolean(saved.trueShuffleEnabled) && !saved.harmonicQueueSortEnabled,
       customFont: ALLOWED_FONTS.has(saved.customFont || "") ? (saved.customFont || "") : "",
       slskMaxGb: typeof saved.slskMaxGb === "number" && saved.slskMaxGb !== 10 ? saved.slskMaxGb : 0,
       themeStudio: { ...base.themeStudio, ...(saved.themeStudio || {}) },
@@ -367,7 +373,22 @@
     motion: { squareMp4: "", tallMp4: "", hudStripUrl: "", hdCover: "", source: "" },
     customArt: {},
     pipeline: null,
+    taurusQueueOwner: "",
   };
+
+  async function clearTaurusQueue(notice = "", force = false) {
+    if (!force && !state.taurusQueueOwner) return false;
+    state.taurusQueueOwner = "";
+    try {
+      if (Spicetify.Platform?.PlayerAPI?.clearQueue) {
+        await Spicetify.Platform.PlayerAPI.clearQueue();
+      }
+      if (notice) Spicetify.showNotification?.(notice);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   let activeTab = "reverb";
   let isOpen = false;
@@ -534,6 +555,7 @@
 
   // ---- Themes, Theme Studio, Layout Presets, Performance Mode, Modular Bloat Cleaner ----
   function buildThemeStudioCss() {
+    if (local.uiThemesEnabled === false) return "";
     const ts = local.themeStudio;
     if (!ts || !ts.enabled) return "";
     const blur = Math.max(0, Math.min(48, Number(ts.blurPx) || 22));
@@ -571,12 +593,59 @@
       el.id = UI_STYLE_ID;
       document.head.appendChild(el);
     }
+    const themesOn = local.uiThemesEnabled !== false;
+    try {
+      document.documentElement?.classList?.toggle?.("taurus-themes-off", !themesOn);
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("taurus-themes-toggle", { detail: { enabled: themesOn } }));
+      }
+    } catch {}
     const rules = [
       // Power-saver: halt all animations, transitions & GPU blurs while minimized/hidden
       `html.taurus-hidden *, html.taurus-hidden *::before, html.taurus-hidden *::after { animation-play-state: paused !important; transition: none !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }`,
     ];
 
-    if (local.themePreset === "amoled") {
+    if (!themesOn) {
+      // Restore native Spotify dark palette even when TaurusGlass color.ini is loaded by Spicetify
+      rules.push(`
+        html.taurus-themes-off, :root.taurus-themes-off {
+          --spice-text: #ffffff !important;
+          --spice-subtext: #b3b3b3 !important;
+          --spice-main: #121212 !important;
+          --spice-main-elevated: #242424 !important;
+          --spice-highlight: #1a1a1a !important;
+          --spice-highlight-elevated: #2a2a2a !important;
+          --spice-sidebar: #000000 !important;
+          --spice-player: #181818 !important;
+          --spice-card: #282828 !important;
+          --spice-shadow: #000000 !important;
+          --spice-selected-row: #ffffff !important;
+          --spice-button: #1db954 !important;
+          --spice-button-active: #1ed760 !important;
+          --spice-button-disabled: #535353 !important;
+          --spice-tab-active: #333333 !important;
+          --spice-misc: #7f7f7f !important;
+          --spice-rgb-text: 255,255,255 !important;
+          --spice-rgb-subtext: 179,179,179 !important;
+          --spice-rgb-main: 18,18,18 !important;
+          --spice-rgb-main-elevated: 36,36,36 !important;
+          --spice-rgb-highlight: 26,26,26 !important;
+          --spice-rgb-highlight-elevated: 42,42,42 !important;
+          --spice-rgb-sidebar: 0,0,0 !important;
+          --spice-rgb-player: 24,24,24 !important;
+          --spice-rgb-card: 40,40,40 !important;
+          --spice-rgb-button: 29,185,84 !important;
+          --spice-rgb-button-active: 30,215,96 !important;
+          --spice-rgb-tab-active: 51,51,51 !important;
+        }
+        html.taurus-themes-off body::before,
+        html.taurus-themes-off #${BG_VIDEO_ID},
+        html.taurus-themes-off #${WEBGL_BG_ID} {
+          display: none !important;
+          opacity: 0 !important;
+        }
+      `);
+    } else if (local.themePreset === "amoled") {
       rules.push(`
         :root, body, .Root__main-view, .Root__nav-bar, .Root__right-sidebar, .main-view-container {
           --taurus-glass-bg:#000000 !important; --taurus-glass-card:#0b0b0d !important; --taurus-glass-border:rgba(255,255,255,0.08) !important;
@@ -659,39 +728,41 @@
       rules.push(`:root { --taurus-glass-bg:rgba(12,14,20,0.62) !important; }`);
     }
 
-    if (local.layoutPreset === "appleMusic") {
-      rules.push(`
-        .Root__now-playing-bar { margin:8px 16px 10px !important; border-radius:18px !important; border:1px solid rgba(255,255,255,0.12) !important; }
-        .main-card-card, [data-testid="card"] { border-radius:16px !important; }
-      `);
-    } else if (local.layoutPreset === "tidal") {
-      rules.push(`
-        :root { --spice-button:#00ffff !important; --text-bright-accent:#00ffff !important; --taurus-glass-bg:rgba(8,10,14,0.92) !important; }
-        .main-card-card, [data-testid="card"], .Root__now-playing-bar { border-radius:4px !important; }
-        .main-trackList-trackListRow { border-bottom:1px solid rgba(255,255,255,0.04) !important; }
-      `);
-    } else if (local.layoutPreset === "compact") {
-      rules.push(`
-        .main-trackList-trackListRow { height:40px !important; }
-        .Root__now-playing-bar { height:68px !important; padding:0 10px !important; }
-        .main-card-card { padding:8px !important; }
-      `);
-    } else if (local.layoutPreset === "winamp") {
-      rules.push(`
-        :root { --spice-button:#00ff66 !important; --text-bright-accent:#00ff66 !important; --taurus-glass-bg:#1a1d24 !important; --taurus-glass-card:#232730 !important; }
-        .Root__now-playing-bar { border:2px outset #4a5263 !important; background:linear-gradient(180deg,#2c313d,#181b22) !important; font-family:Consolas,monospace !important; }
-        .main-card-card, [data-testid="card"] { border-radius:2px !important; border:1px solid #3f4758 !important; }
-      `);
-    }
+    if (themesOn) {
+      if (local.layoutPreset === "appleMusic") {
+        rules.push(`
+          .Root__now-playing-bar { margin:8px 16px 10px !important; border-radius:18px !important; border:1px solid rgba(255,255,255,0.12) !important; }
+          .main-card-card, [data-testid="card"] { border-radius:16px !important; }
+        `);
+      } else if (local.layoutPreset === "tidal") {
+        rules.push(`
+          :root { --spice-button:#00ffff !important; --text-bright-accent:#00ffff !important; --taurus-glass-bg:rgba(8,10,14,0.92) !important; }
+          .main-card-card, [data-testid="card"], .Root__now-playing-bar { border-radius:4px !important; }
+          .main-trackList-trackListRow { border-bottom:1px solid rgba(255,255,255,0.04) !important; }
+        `);
+      } else if (local.layoutPreset === "compact") {
+        rules.push(`
+          .main-trackList-trackListRow { height:40px !important; }
+          .Root__now-playing-bar { height:68px !important; padding:0 10px !important; }
+          .main-card-card { padding:8px !important; }
+        `);
+      } else if (local.layoutPreset === "winamp") {
+        rules.push(`
+          :root { --spice-button:#00ff66 !important; --text-bright-accent:#00ff66 !important; --taurus-glass-bg:#1a1d24 !important; --taurus-glass-card:#232730 !important; }
+          .Root__now-playing-bar { border:2px outset #4a5263 !important; background:linear-gradient(180deg,#2c313d,#181b22) !important; font-family:Consolas,monospace !important; }
+          .main-card-card, [data-testid="card"] { border-radius:2px !important; border:1px solid #3f4758 !important; }
+        `);
+      }
 
-    const tsCss = buildThemeStudioCss();
-    if (tsCss) rules.push(tsCss);
+      const tsCss = buildThemeStudioCss();
+      if (tsCss) rules.push(tsCss);
 
-    if (local.customFont && ALLOWED_FONTS.has(local.customFont)) {
-      rules.push(`body, button, input, select { font-family: "${local.customFont}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important; }`);
-    }
-    if (!local.glassBackdrop && local.themePreset === "taurusGlass") {
-      rules.push(`body::before { opacity:0 !important; } .Root__now-playing-bar { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; background:#121212 !important; }`);
+      if (local.customFont && ALLOWED_FONTS.has(local.customFont)) {
+        rules.push(`body, button, input, select { font-family: "${local.customFont}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important; }`);
+      }
+      if (!local.glassBackdrop && local.themePreset === "taurusGlass") {
+        rules.push(`body::before { opacity:0 !important; } .Root__now-playing-bar { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; background:#121212 !important; }`);
+      }
     }
     if (local.perfMode) {
       rules.push(`
