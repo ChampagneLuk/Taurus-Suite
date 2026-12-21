@@ -978,7 +978,11 @@
         };
         fi.click();
       };
-      motBtns.append(bPip, bFs, bCf, bTh, bL1); cMot.appendChild(motBtns); body.appendChild(cMot);
+      motBtns.append(bPip, bFs, bCf, bTh, bL1);
+      const bRetryArt = document.createElement("button"); bRetryArt.className = "ts-btn"; bRetryArt.textContent = "Retry Animated Artwork";
+      bRetryArt.onclick = () => coverEngine.retryMotionLookup();
+      motBtns.appendChild(bRetryArt);
+      cMot.appendChild(motBtns); body.appendChild(cMot);
 
       const cLy = document.createElement("div"); cLy.className = "ts-card";
       cLy.append(

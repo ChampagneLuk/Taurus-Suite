@@ -1364,16 +1364,65 @@ SAFARI_UA = (
 )
 
 
+class _AppleRateLimited(Exception):
+    pass
+
+
 class AppleMotionResolver:
     APPLE_HOSTS = (".apple.com", ".mzstatic.com")
+    CACHE_SCHEMA = 2
+    HIT_TTL = 7 * 86400
+    MISS_TTL = 3 * 86400
+    MIN_CALL_GAP = 0.45
+    COOLDOWN_BASE = 60.0
+    COOLDOWN_MAX = 900.0
 
     def __init__(self):
         self._lock = threading.Lock()
         self._token_fetch_lock = threading.Lock()
+        self._rate_lock = threading.Lock()
         self._token = ""
         self._token_exp = 0.0
         self._cache = {}
         self._disk_loaded = False
+        self._last_call = 0.0
+        self._cooldown_until = 0.0
+        self._cooldown_streak = 0
+
+    @classmethod
+    def _entry_ttl(cls, v: dict) -> float:
+        # Only definitive Apple answers are cacheable; transient failures must never pin a "no motion" verdict.
+        if v.get("squareMp4") or v.get("tallMp4"):
+            return cls.HIT_TTL
+        if v.get("v") == cls.CACHE_SCHEMA and v.get("apple") == "miss":
+            return cls.MISS_TTL
+        return 0.0
+
+    def cooldown_remaining(self) -> float:
+        with self._rate_lock:
+            return max(0.0, self._cooldown_until - time.time())
+
+    def _note_rate_limited(self, retry_after: float = 0.0):
+        with self._rate_lock:
+            self._cooldown_streak = min(self._cooldown_streak + 1, 6)
+            backoff = min(self.COOLDOWN_MAX, self.COOLDOWN_BASE * (2 ** (self._cooldown_streak - 1)))
+            wait = max(backoff, min(self.COOLDOWN_MAX, retry_after or 0.0))
+            self._cooldown_until = max(self._cooldown_until, time.time() + wait)
+
+    def _note_success(self):
+        with self._rate_lock:
+            self._cooldown_streak = 0
+            self._cooldown_until = 0.0
+
+    def _throttle(self):
+        with self._rate_lock:
+            now = time.time()
+            if now < self._cooldown_until:
+                raise _AppleRateLimited()
+            wait = self._last_call + self.MIN_CALL_GAP - now
+            self._last_call = max(now, self._last_call + self.MIN_CALL_GAP)
+        if wait > 0:
+            time.sleep(wait)
 
     def _cache_path(self):
         return os.path.join(get_config_dir(), "motion_cache.json")
@@ -1408,9 +1457,7 @@ class AppleMotionResolver:
                     if not isinstance(v, dict):
                         continue
                     age = now - float(v.get("at") or 0)
-                    has_hit = bool(v.get("squareMp4") or v.get("tallMp4") or v.get("hdCover"))
-                    ttl = 7 * 86400 if has_hit else 600
-                    if age < ttl:
+                    if age < self._entry_ttl(v):
                         loaded_cache[k] = v
         except Exception:
             pass
@@ -1425,7 +1472,7 @@ class AppleMotionResolver:
     def _save_cache(self):
         try:
             with self._lock:
-                snap = dict(self._cache)
+                snap = {k: v for k, v in self._cache.items() if self._entry_ttl(v) > 0}
             _write_json_atomic(self._cache_path(), snap)
         except Exception:
             pass
@@ -1559,98 +1606,267 @@ class AppleMotionResolver:
             out["hudStripUrl"] = ""
         return out
 
-    def resolve(self, artist: str, album: str, title: str, prefetch: bool = False) -> dict:
+    def _apple_search(self, storefront: str, term: str, tok: str) -> list:
         import urllib.error
         import urllib.request
 
+        self._throttle()
+        qs = urllib.parse.urlencode({"term": term, "types": "albums", "limit": "10", "extend": "editorialVideo"})
+        u = f"https://amp-api.music.apple.com/v1/catalog/{storefront}/search?{qs}"
+        req = urllib.request.Request(
+            u,
+            headers={
+                "Authorization": "Bearer " + tok,
+                "Origin": "https://music.apple.com",
+                "Referer": "https://music.apple.com/",
+                "User-Agent": SAFARI_UA,
+            },
+        )
+        try:
+            with _safe_urlopen(req, allowed_suffixes=self.APPLE_HOSTS, timeout=7) as resp:
+                data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                ra = 0.0
+                try:
+                    ra = float(e.headers.get("Retry-After") or 0)
+                except Exception:
+                    ra = 0.0
+                self._note_rate_limited(ra)
+                raise _AppleRateLimited() from None
+            raise
+        self._note_success()
+        return data.get("results", {}).get("albums", {}).get("data", []) or []
+
+    @staticmethod
+    def _extract_web_motion_from_html(html: str):
+        m = re.search(r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', html or "", re.S)
+        if not m:
+            return "", "", "", False
+        try:
+            data = json.loads(m.group(1))
+        except Exception:
+            return "", "", "", False
+        # Scope strictly to the hero album lockup (sections[0].items[:2]) so recommended albums below never bleed in.
+        items = []
+        if isinstance(data, dict):
+            for entry in data.get("data") or []:
+                secs = (entry.get("data") or {}).get("sections") or []
+                if secs:
+                    items.extend((secs[0].get("items") or [])[:2])
+        sq_m3u8, tl_m3u8, hd_cov = "", "", ""
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            va = (item.get("videoArtwork") or {}).get("dictionary") or {}
+            tva = (item.get("tallVideoArtwork") or {}).get("dictionary") or {}
+            for k in ("motionSquareVideo1x1", "motionDetailSquare", "motionSquareVideo"):
+                v = (va.get(k) or {}).get("video")
+                if v and not sq_m3u8:
+                    sq_m3u8 = v
+            for k in ("motionTallVideo3x4", "motionDetailTall", "motionDetailTall1x1"):
+                v = (tva.get(k) or {}).get("video")
+                if v and not tl_m3u8:
+                    tl_m3u8 = v
+            art = (item.get("artwork") or {}).get("dictionary") or {}
+            if art.get("url") and not hd_cov:
+                hd_cov = art["url"].replace("{w}", "1400").replace("{h}", "1400").replace("{f}", "jpg")
+            if sq_m3u8 or tl_m3u8:
+                break
+        return sq_m3u8, tl_m3u8, hd_cov, True
+
+    def _itunes_search(self, term: str, entity: str = "album", country: str = "us", limit: int = 8) -> list:
+        qs = urllib.parse.urlencode({"term": term, "entity": entity, "limit": str(limit), "country": country})
+        u = f"https://itunes.apple.com/search?{qs}"
+        with _safe_urlopen(u, allowed_suffixes=self.APPLE_HOSTS, timeout=7) as resp:
+            data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+        return data.get("results") or []
+
+    def _fetch_apple_web_html(self, album_url: str) -> str:
+        import urllib.request
+
+        if not self._is_safe_https_apple(album_url):
+            return ""
+        req = urllib.request.Request(
+            album_url,
+            headers={"User-Agent": SAFARI_UA, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        with _safe_urlopen(req, allowed_suffixes=self.APPLE_HOSTS, timeout=8) as resp:
+            return resp.read(3 * 1024 * 1024).decode("utf-8", "ignore")
+
+    def _resolve_via_apple_web(
+        self,
+        lead_artist: str,
+        wanted_a: str,
+        wanted_alb: str,
+        wanted_title: str,
+        clean_album: str,
+        title: str,
+        alb_matches,
+        res: dict,
+    ) -> str:
+        """Public iTunes Search + music.apple.com serialized-server-data fallback (no Bearer token / amp-api quota)."""
+        candidates = []
+        seen_ids = set()
+        had_error = False
+        itunes_ok = False
+        bad_comp_re = re.compile(r"\b(karaoke|lullaby|tribute|rendition|instrumental version|hits of|made famous)\b", re.I)
+
+        def add_cand(entry: dict, priority: int):
+            cid = str(entry.get("collectionId") or "")
+            raw_url = (entry.get("collectionViewUrl") or "").split("?")[0]
+            if not cid or cid in seen_ids or not self._is_safe_https_apple(raw_url):
+                return
+            seen_ids.add(cid)
+            art100 = entry.get("artworkUrl100") or ""
+            cov = re.sub(r"/\d+x\d+bb\.[a-z]+$", "/1400x1400bb.jpg", art100) if art100 else ""
+            candidates.append((priority, cid, raw_url, cov))
+
+        album_term = f"{lead_artist} {clean_album or title}".strip()
+        if album_term:
+            try:
+                rows = self._itunes_search(album_term, entity="album", country="us", limit=8)
+                itunes_ok = True
+                for entry in rows:
+                    ea = self._plain(entry.get("artistName") or "")
+                    en = self._plain(entry.get("collectionName") or "")
+                    if wanted_a and ea and (wanted_a not in ea and ea not in wanted_a):
+                        continue
+                    if not alb_matches(en):
+                        continue
+                    add_cand(entry, 0 if en == wanted_alb else 1)
+            except Exception:
+                had_error = True
+
+        # Song lookup uncovers the parent studio album when a track is played as a Single or alternate edition.
+        if title and (not candidates or wanted_alb == wanted_title or "single" in (clean_album or "").lower()):
+            song_term = f"{lead_artist} {title}".strip()
+            if song_term:
+                try:
+                    rows = self._itunes_search(song_term, entity="song", country="us", limit=8)
+                    itunes_ok = True
+                    for entry in rows:
+                        ea = self._plain(entry.get("artistName") or "")
+                        et = self._plain(entry.get("trackName") or "")
+                        raw_col = entry.get("collectionName") or ""
+                        en = self._plain(raw_col)
+                        if wanted_a and ea and (wanted_a not in ea and ea not in wanted_a):
+                            continue
+                        if wanted_title and et and (wanted_title not in et and et not in wanted_title):
+                            continue
+                        if bad_comp_re.search(raw_col):
+                            continue
+                        is_single = ("single" in raw_col.lower()) or (en == wanted_title)
+                        prio = 0 if (wanted_alb and en == wanted_alb) else (3 if is_single else 2)
+                        add_cand(entry, prio)
+                except Exception:
+                    had_error = True
+
+        candidates.sort(key=lambda x: x[0])
+        pages_checked = 0
+        for _prio, _cid, alb_url, cov in candidates[:3]:
+            if cov and not res["hdCover"]:
+                res["hdCover"] = cov
+            try:
+                html = self._fetch_apple_web_html(alb_url)
+            except Exception:
+                had_error = True
+                continue
+            sq_m3u8, tl_m3u8, hd_cov, parsed_ok = self._extract_web_motion_from_html(html)
+            if not parsed_ok:
+                had_error = True
+                continue
+            pages_checked += 1
+            if hd_cov and not res["hdCover"]:
+                res["hdCover"] = hd_cov
+            if sq_m3u8 or tl_m3u8:
+                if sq_m3u8:
+                    res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 2160)
+                if tl_m3u8:
+                    res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 2160)
+                if not res["tallMp4"]:
+                    res["tallMp4"] = res["squareMp4"]
+                if not res["squareMp4"]:
+                    res["squareMp4"] = res["tallMp4"]
+                if res["squareMp4"] or res["tallMp4"]:
+                    res["source"] = "Apple Music"
+                    return "hit"
+                had_error = True
+
+        if pages_checked > 0 and not had_error:
+            return "miss"
+        if itunes_ok and not candidates and not had_error:
+            return "miss"
+        return "error"
+
+    def resolve(self, artist: str, album: str, title: str, prefetch: bool = False, refresh: bool = False) -> dict:
+        import urllib.error
+
         self._ensure_disk_loaded()
         key = f"{self._plain(artist)}||{self._plain(album or title)}"
+        now = time.time()
         with self._lock:
             hit = self._cache.get(key)
-        if hit:
-            has_hit = bool(hit.get("squareMp4") or hit.get("tallMp4") or hit.get("hdCover"))
-            if time.time() - float(hit.get("at") or 0) < (7 * 86400 if has_hit else 600):
+        if hit and not refresh:
+            age = now - float(hit.get("at") or 0)
+            if age < self._entry_ttl(hit):
                 return self._decorate_webm(hit, prewarm_hud=prefetch)
+            # Short-lived memory entry for an incomplete lookup (keeps Deezer cover, avoids re-hitting Apple)
+            if hit.get("apple") == "error" and now < float(hit.get("retryAt") or 0):
+                out = dict(hit)
+                out["retryAfterSec"] = max(1, int(float(hit.get("retryAt") or now) - now))
+                return self._decorate_webm(out, prewarm_hud=False)
 
-        res = {"squareMp4": "", "tallMp4": "", "hdCover": "", "source": "", "at": time.time()}
-        tok = self._get_token()
-        retried_auth = False
-        had_net_error = (not tok) and bool(artist or album or title)
-        if tok and (artist or album or title):
-            lead_artist = (artist or "").split(",")[0].strip()
-            wanted_a = self._plain(lead_artist)
-            wanted_alb = self._plain(album or title)
-            wanted_title = self._plain(title)
-            queries = [f"{lead_artist} {re.sub(r'[(\\[][^)\\]]*[)\\]]', '', album or '').strip()}".strip()]
+        res = {
+            "squareMp4": "", "tallMp4": "", "hdCover": "", "source": "", "at": now,
+            "v": self.CACHE_SCHEMA, "apple": "error", "incomplete": True, "retryAfterSec": 0,
+        }
+        if not (artist or album or title):
+            res.update(apple="miss", incomplete=False)
+            return self._decorate_webm(res, prewarm_hud=False)
+
+        lead_artist = (artist or "").split(",")[0].strip()
+        wanted_a = self._plain(lead_artist)
+        wanted_alb = self._plain(album or title)
+        wanted_title = self._plain(title)
+        clean_album = re.sub(r"[(\[][^)\]]*[)\]]", "", album or "").strip()
+
+        def alb_matches(en: str) -> bool:
+            if not en:
+                return False
+            for target in (wanted_alb, wanted_title):
+                if not target:
+                    continue
+                if en == target:
+                    return True
+                if len(target) >= 3 and len(en) >= 3 and (target in en or en in target):
+                    return True
+            return False
+
+        apple_errors = 0
+        apple_completed = 0
+        album_seen = False
+        rate_limited = self.cooldown_remaining() > 0
+        tok = "" if rate_limited else self._get_token()
+        if tok and not rate_limited:
+            queries = [f"{lead_artist} {clean_album or title}".strip()]
             if title and wanted_title != wanted_alb:
                 queries.append(f"{lead_artist} {title}".strip())
 
-            def alb_matches(en: str) -> bool:
-                if not en:
-                    return False
-                for target in (wanted_alb, wanted_title):
-                    if not target:
-                        continue
-                    if en == target:
-                        return True
-                    if len(target) >= 3 and len(en) >= 3 and (target in en or en in target):
-                        return True
-                return False
-
+            retried_auth = False
             for storefront in ("us", "mx"):
+                if album_seen or rate_limited:
+                    break  # Definitive answer from the first storefront; no need to spend more requests.
                 for q in queries:
                     if not q:
                         continue
+                    albs = None
                     for _attempt in range(2):
                         try:
-                            qs = urllib.parse.urlencode({"term": q, "types": "albums", "limit": "10", "extend": "editorialVideo"})
-                            u = f"https://amp-api.music.apple.com/v1/catalog/{storefront}/search?{qs}"
-                            req = urllib.request.Request(
-                                u, headers={"Authorization": "Bearer " + tok, "Origin": "https://music.apple.com", "User-Agent": SAFARI_UA}
-                            )
-                            with _safe_urlopen(req, allowed_suffixes=self.APPLE_HOSTS, timeout=7) as resp:
-                                data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
-                            albs = data.get("results", {}).get("albums", {}).get("data", [])
-                            chosen = None
-                            for entry in albs:
-                                attr = entry.get("attributes") or {}
-                                ea = self._plain(attr.get("artistName") or "")
-                                en = self._plain(attr.get("name") or "")
-                                if wanted_a and ea and (wanted_a not in ea and ea not in wanted_a):
-                                    continue
-                                if not res["hdCover"] and attr.get("artwork", {}).get("url") and alb_matches(en):
-                                    res["hdCover"] = attr["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
-                                ev = attr.get("editorialVideo") or {}
-                                if ev and alb_matches(en):
-                                    chosen = attr
-                                    if en == wanted_alb:
-                                        break
-                            if chosen:
-                                ev = chosen.get("editorialVideo") or {}
-                                sq_m3u8 = (
-                                    ev.get("motionSquareVideo1x1")
-                                    or ev.get("motionDetailSquare")
-                                    or ev.get("motionSquareVideo")
-                                    or {}
-                                ).get("video") or ""
-                                tl_m3u8 = (
-                                    ev.get("motionTallVideo3x4")
-                                    or ev.get("motionDetailTall")
-                                    or ev.get("motionDetailTall1x1")
-                                    or {}
-                                ).get("video") or ""
-                                if sq_m3u8:
-                                    res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 2160)
-                                if tl_m3u8:
-                                    res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 2160)
-                                if not res["tallMp4"]:
-                                    res["tallMp4"] = res["squareMp4"]
-                                if not res["squareMp4"]:
-                                    res["squareMp4"] = res["tallMp4"]
-                                if chosen.get("artwork", {}).get("url"):
-                                    res["hdCover"] = chosen["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
-                                if res["squareMp4"] or res["tallMp4"]:
-                                    res["source"] = "Apple Music"
+                            albs = self._apple_search(storefront, q, tok)
+                            break
+                        except _AppleRateLimited:
+                            rate_limited = True
                             break
                         except urllib.error.HTTPError as e:
                             if e.code == 401 and not retried_auth:
@@ -1658,15 +1874,83 @@ class AppleMotionResolver:
                                 tok = self._get_token(force_refresh=True)
                                 if tok:
                                     continue
-                            had_net_error = True
                             break
                         except Exception:
-                            had_net_error = True
                             break
-                    if res["squareMp4"] or res["tallMp4"]:
+                    if rate_limited:
+                        apple_errors += 1
+                        break
+                    if albs is None:
+                        apple_errors += 1
+                        continue
+                    apple_completed += 1
+                    chosen = None
+                    for entry in albs:
+                        attr = entry.get("attributes") or {}
+                        ea = self._plain(attr.get("artistName") or "")
+                        en = self._plain(attr.get("name") or "")
+                        if wanted_a and ea and (wanted_a not in ea and ea not in wanted_a):
+                            continue
+                        if not alb_matches(en):
+                            continue
+                        album_seen = True
+                        if not res["hdCover"] and attr.get("artwork", {}).get("url"):
+                            res["hdCover"] = attr["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
+                        if attr.get("editorialVideo"):
+                            chosen = attr
+                            if en == wanted_alb:
+                                break
+                    if chosen:
+                        ev = chosen.get("editorialVideo") or {}
+                        sq_m3u8 = (
+                            ev.get("motionSquareVideo1x1")
+                            or ev.get("motionDetailSquare")
+                            or ev.get("motionSquareVideo")
+                            or {}
+                        ).get("video") or ""
+                        tl_m3u8 = (
+                            ev.get("motionTallVideo3x4")
+                            or ev.get("motionDetailTall")
+                            or ev.get("motionDetailTall1x1")
+                            or {}
+                        ).get("video") or ""
+                        if sq_m3u8:
+                            res["squareMp4"] = self._pick_mp4_from_m3u8(sq_m3u8, 2160)
+                        if tl_m3u8:
+                            res["tallMp4"] = self._pick_mp4_from_m3u8(tl_m3u8, 2160)
+                        if not res["tallMp4"]:
+                            res["tallMp4"] = res["squareMp4"]
+                        if not res["squareMp4"]:
+                            res["squareMp4"] = res["tallMp4"]
+                        if chosen.get("artwork", {}).get("url"):
+                            res["hdCover"] = chosen["artwork"]["url"].replace("{w}", "1400").replace("{h}", "1400")
+                        if res["squareMp4"] or res["tallMp4"]:
+                            res["source"] = "Apple Music"
+                        else:
+                            apple_errors += 1  # editorialVideo exists but HLS manifest fetch failed: retry later
+                    if res["squareMp4"] or res["tallMp4"] or album_seen:
                         break
                 if res["squareMp4"] or res["tallMp4"]:
                     break
+        else:
+            apple_errors += 1
+
+        # Tier 2 fallback: public iTunes Search + music.apple.com serialized-server-data.
+        # Runs whenever amp-api was 429/unavailable, missed the album, or the track was played as a Single.
+        web_status = ""
+        looks_single = bool(title) and (wanted_alb == wanted_title or "single" in (album or "").lower())
+        if not (res["squareMp4"] or res["tallMp4"]) and (apple_errors > 0 or apple_completed == 0 or not album_seen or looks_single):
+            web_status = self._resolve_via_apple_web(
+                lead_artist, wanted_a, wanted_alb, wanted_title, clean_album, title, alb_matches, res
+            )
+
+        if res["squareMp4"] or res["tallMp4"]:
+            res.update(apple="hit", incomplete=False, retryAfterSec=0)
+        elif web_status == "miss" or (apple_errors == 0 and apple_completed > 0 and web_status != "error"):
+            res.update(apple="miss", incomplete=False, retryAfterSec=0)
+        else:
+            cd = self.cooldown_remaining()
+            res.update(apple="error", incomplete=True, retryAfterSec=int(cd) if cd > 0 else 45)
 
         if not res["hdCover"] and (artist or title):
             try:
@@ -1679,16 +1963,17 @@ class AppleMotionResolver:
             except Exception:
                 pass
 
-        # Avoid poisoning the 7-day disk cache on transient network errors when nothing was resolved.
-        if not had_net_error or res["squareMp4"] or res["tallMp4"] or res["hdCover"]:
-            with self._lock:
-                self._cache[key] = res
-                if len(self._cache) > 500:
-                    oldest = sorted(self._cache.items(), key=lambda kv: kv[1].get("at", 0))[:100]
-                    for ok_k, _ in oldest:
-                        self._cache.pop(ok_k, None)
+        if res["apple"] == "error":
+            res["retryAt"] = time.time() + max(15, res["retryAfterSec"])
+        with self._lock:
+            self._cache[key] = res
+            if len(self._cache) > 500:
+                oldest = sorted(self._cache.items(), key=lambda kv: kv[1].get("at", 0))[:100]
+                for ok_k, _ in oldest:
+                    self._cache.pop(ok_k, None)
+        if res["apple"] != "error":
             self._save_cache()
-        return self._decorate_webm(res, prewarm_hud=prefetch)
+        return self._decorate_webm(res, prewarm_hud=prefetch and res["apple"] == "hit")
 
 
 class MotionWebmCache:
@@ -4491,7 +4776,13 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             album = (qs.get("album") or [""])[0]
             title = (qs.get("title") or [""])[0]
             prefetch = (qs.get("prefetch") or ["0"])[0] in ("1", "true", "yes")
-            self._send_json(200, MOTION_RESOLVER.resolve(artist, album, title, prefetch=prefetch), allowed)
+            refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            # Prefetch never spends Apple quota while a 429 cooldown is active.
+            if prefetch and MOTION_RESOLVER.cooldown_remaining() > 0:
+                self._send_json(200, {"squareMp4": "", "tallMp4": "", "hdCover": "", "source": "", "apple": "error",
+                                      "incomplete": True, "retryAfterSec": int(MOTION_RESOLVER.cooldown_remaining())}, allowed)
+            else:
+                self._send_json(200, MOTION_RESOLVER.resolve(artist, album, title, prefetch=prefetch, refresh=refresh), allowed)
         elif parsed.path == "/artwork/video":
             url = (qs.get("url") or [""])[0]
             size = _safe_int((qs.get("size") or ["1080"])[0], 1080)

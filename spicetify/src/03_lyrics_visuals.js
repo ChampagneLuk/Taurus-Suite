@@ -7,6 +7,8 @@
     const prefetchedKeys = new Set();
     let dominantRgb = [30, 215, 96];
     let lastMotionKey = "", activeTrackCoverSuffix = "";
+    let motionLookupState = "idle"; // idle | pending | done | ratelimited | offline
+    let motionRetryAt = 0, motionRetryTimer = null;
     let activeSquareVideo = "", activeTallVideo = "", activeLowSqVideo = "", activeLowTallVideo = "";
     let activeHudStripUrl = "", activeHdCover = "", activeSource = "";
     let bgWrapEl = null, bgStyleInjected = false, coverObserver = null, coverIntObs = null;
@@ -372,7 +374,7 @@
       return best;
     }
 
-    async function loadMotionForTrack(tr) {
+    async function loadMotionForTrack(tr, opts = {}) {
       ensureCoverObserver();
       if (!tr || !tr.rawTitle || tr.isEpisode) {
         lastMotionKey = ""; activeTrackCoverSuffix = "";
@@ -384,6 +386,7 @@
       }
 
       const key = `${tr.artist}::${tr.album || tr.rawTitle}`;
+      if (key !== lastMotionKey && motionRetryTimer) { clearTimeout(motionRetryTimer); motionRetryTimer = null; motionRetryAt = 0; }
       lastMotionKey = key;
       activeTrackCoverSuffix = extractSpotifyImgSuffix(tr.cover);
 
@@ -421,24 +424,44 @@
         src = (aSq || aTl) ? (c.source || "Apple Music") : (canvasHi ? "Spotify Canvas" : "");
       };
 
-      if (motionCache.has(key)) {
+      if (motionCache.has(key) && !opts.refresh) {
         applyCachedRecord(motionCache.get(key));
+        motionLookupState = "done";
       } else {
+        motionLookupState = "pending";
         activeSquareVideo = sq; activeTallVideo = tl; activeLowSqVideo = loSq; activeLowTallVideo = loTl;
         activeHudStripUrl = hudStrip; activeHdCover = hd; activeSource = src;
         state.motion = { squareMp4: sq, tallMp4: tl, lowSq: loSq, lowTall: loTl, hudStripUrl: hudStrip, hdCover: hd, source: src };
-        applyAnimatedBackdrop(); applyAppCoverVideos(); webJamBridge.pushTrackState(true);
+        applyAnimatedBackdrop(); applyAppCoverVideos(); webJamBridge.pushTrackState(true); updateLivePanelIndicators();
+
+        // Short debounce on uncached track switches so rapid skipping does not spam Apple Music APIs.
+        if (!opts.refresh) {
+          await new Promise((r) => setTimeout(r, 320));
+          if (lastMotionKey !== key) return;
+        }
 
         try {
           const qs = new URLSearchParams({ artist: (tr.artist || "").split(",")[0].trim(), album: tr.album || "", title: tr.rawTitle || "" });
+          if (opts.refresh) qs.set("refresh", "1");
           const res = await fetch(`${SLSK_API}/artwork/motion?${qs.toString()}`, { cache: "no-store" });
+          if (lastMotionKey !== key) return;
           if (res.ok) {
             const d = await res.json();
-            lruSet(motionCache, key, d, 120);
             if (lastMotionKey !== key) return;
+            if (d && d.incomplete && !d.squareMp4 && !d.tallMp4) {
+              // Apple lookup did not complete (429 / network): never treat as "no animated artwork"; retry automatically.
+              motionLookupState = "ratelimited";
+              scheduleMotionRetry(key, Number(d.retryAfterSec) || 45);
+            } else {
+              lruSet(motionCache, key, d, 120);
+              motionLookupState = "done";
+            }
             applyCachedRecord(d);
+          } else {
+            motionLookupState = "offline";
           }
         } catch {
+          motionLookupState = "offline";
           const itunesCov = await getHdCover(tr);
           if (lastMotionKey !== key) return;
           hd = itunesCov || tr.cover || "";
@@ -453,13 +476,33 @@
       webJamBridge.pushTrackState(true); updateLivePanelIndicators(); scheduleQueuePrefetch();
     }
 
+    function scheduleMotionRetry(key, delaySec) {
+      if (motionRetryTimer) clearTimeout(motionRetryTimer);
+      const sec = Math.max(15, Math.min(900, Math.round(delaySec)));
+      motionRetryAt = Date.now() + sec * 1000;
+      motionRetryTimer = setTimeout(() => {
+        motionRetryTimer = null; motionRetryAt = 0;
+        const cur = getCurrentTrack();
+        if (cur && lastMotionKey === key && `${cur.artist}::${cur.album || cur.rawTitle}` === key) loadMotionForTrack(cur);
+      }, sec * 1000);
+    }
+
+    function retryMotionLookup() {
+      const cur = getCurrentTrack();
+      if (!cur) return;
+      const key = `${cur.artist}::${cur.album || cur.rawTitle}`;
+      motionCache.delete(key);
+      if (motionRetryTimer) { clearTimeout(motionRetryTimer); motionRetryTimer = null; motionRetryAt = 0; }
+      loadMotionForTrack(cur, { refresh: true });
+    }
+
     let prefetchTimer = null;
     function scheduleQueuePrefetch() {
       if ((!local.animatedArtwork && !local.animatedWallpaper) || isGamingPaused()) return;
       if (prefetchTimer) clearTimeout(prefetchTimer);
       prefetchTimer = setTimeout(() => {
         prefetchTimer = null;
-        const upcoming = (window.Spicetify?.Queue?.nextTracks || []).slice(0, 2);
+        const upcoming = (window.Spicetify?.Queue?.nextTracks || []).slice(0, 1);
         upcoming.forEach((entry, idx) => {
           const meta = entry?.contextTrack?.metadata || {};
           const artist = (meta.artist_name || "").split(",")[0].trim();
@@ -472,11 +515,11 @@
             const qs = new URLSearchParams({ artist, album, title, prefetch: "1" });
             fetch(`${SLSK_API}/artwork/motion?${qs.toString()}`, { cache: "no-store" })
               .then((r) => (r.ok ? r.json() : null))
-              .then((d) => { if (d) lruSet(motionCache, `${meta.artist_name || artist}::${album || title}`, d, 120); })
+              .then((d) => { if (d && !d.incomplete) lruSet(motionCache, `${meta.artist_name || artist}::${album || title}`, d, 120); })
               .catch(() => {});
           }, idx * 1400);
         });
-      }, 1500);
+      }, 2400);
     }
 
     function syncVisuals() {
@@ -536,13 +579,19 @@
       if (activeSquareVideo || activeTallVideo) {
         return `Active: ${activeSource || "Apple Music"} Animated Artwork (${CAN_PLAY_H264 ? "H.264" : "VP8 WebM"})`;
       }
+      if (motionLookupState === "pending") return "Looking up animated artwork (Apple Music)...";
+      if (motionLookupState === "ratelimited") {
+        const s = motionRetryAt ? Math.max(0, Math.round((motionRetryAt - Date.now()) / 1000)) : 0;
+        return `Apple Music is rate-limiting lookups — static cover for now, auto-retry${s ? ` in ${s}s` : ""}`;
+      }
+      if (motionLookupState === "offline") return "Artwork helper offline — showing static cover";
       if (lastMotionKey) return "Static HD cover (no animated artwork published for this album)";
       return "Waiting for track...";
     }
 
     return {
       getHdCover, loadMotionForTrack, syncVisuals, syncPlaybackMediaState, applyAppCoverVideos, applyAnimatedBackdrop,
-      refreshCustomArtIndex, extractColorAndPushRgb, pushRgbColor, syncRgbConfig, getMotionStatusText,
+      refreshCustomArtIndex, extractColorAndPushRgb, pushRgbColor, syncRgbConfig, getMotionStatusText, retryMotionLookup,
       isGamingPaused, getRgb: () => dominantRgb,
       getMotion: () => ({ squareMp4: activeSquareVideo, tallMp4: activeTallVideo, lowSq: activeLowSqVideo, lowTall: activeLowTallVideo, hudStripUrl: activeHudStripUrl, hdCover: activeHdCover, source: activeSource }),
     };
