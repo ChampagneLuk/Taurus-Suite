@@ -716,8 +716,8 @@ SpectrumSnapshot ComputeLiveSpectrum(bool needChroma) {
     static SpectrumSnapshot s_cached{};
     static uint32_t s_cachedW = 0xFFFFFFFFu;
     static bool s_cachedHasChroma = false;
-    static alignas(16) float s_cRe[kChromaFftSize]{};
-    static alignas(16) float s_cIm[kChromaFftSize]{};
+    alignas(16) static float s_cRe[kChromaFftSize]{};
+    alignas(16) static float s_cIm[kChromaFftSize]{};
 
     uint64_t nowMs = MonotonicMillis();
     uint64_t lastMs = g_specLastTick.load(std::memory_order_relaxed);
