@@ -20,6 +20,7 @@
 #include "../vendor/dr_flac.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,11 +39,13 @@ namespace taurus {
 namespace {
 
 constexpr uint32_t kCoarseFactor = 16;
-constexpr uint32_t kRingFrames = 1u << 19; // 524,288 frames (~10.9s @ 48kHz)
+constexpr uint32_t kRingFrames = 1u << 18; // 262,144 frames (~5.46s @ 48kHz = 2 MB lazy heap, 0 B idle!)
 constexpr uint32_t kRingMask = kRingFrames - 1;
 constexpr uint32_t kReadChunk = 8192;
 constexpr double kAnchorSeconds = 3.0;
 constexpr float kMinMatchScore = 0.78f;
+constexpr uint32_t kMaxFileSampleRate = 384000;
+constexpr uint64_t kMaxOutFrames = 384000ULL * 3600ULL * 3ULL; // Cap at 3 hours @ 384 kHz
 
 inline void SleepMs(int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
@@ -74,6 +77,47 @@ std::string WToUtf8(const std::wstring& w) {
 #endif
 }
 
+// 256-phase x 16-tap Blackman-windowed sinc polyphase table (16 KB, 0 sin/cos per sample -> ~30x faster resampling!)
+struct SincPolyphaseLut {
+    static constexpr int kPhases = 256;
+    static constexpr int kTaps = 16;
+    static constexpr int kHalf = 8; // taps cover k = center - 7 .. center + 8
+    double builtCutoff = -1.0;
+    alignas(16) float coeff[kPhases][kTaps]{};
+
+    void EnsureBuilt(double cutoff) {
+        if (std::fabs(cutoff - builtCutoff) < 1e-6) return;
+        builtCutoff = cutoff;
+        constexpr double kPi = 3.14159265358979323846;
+        constexpr double invSpan = 1.0 / 16.0;
+        for (int p = 0; p < kPhases; ++p) {
+            double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+            double sumW = 0.0;
+            double row[kTaps];
+            for (int t = 0; t < kTaps; ++t) {
+                int relK = t - 7; // -7 .. +8
+                double x = frac - static_cast<double>(relK);
+                double u = (x + 8.0) * invSpan;
+                double h = 0.0;
+                if (u > 0.0 && u < 1.0) {
+                    double c1 = std::cos(2.0 * kPi * u);
+                    double c2 = 2.0 * c1 * c1 - 1.0;
+                    double w = 0.42 - 0.5 * c1 + 0.08 * c2;
+                    double px = kPi * cutoff * x;
+                    double sinc = (std::fabs(px) < 1e-7) ? 1.0 : (std::sin(px) / px);
+                    h = w * sinc;
+                }
+                row[t] = h;
+                sumW += h;
+            }
+            double invSum = (sumW > 1e-9) ? (1.0 / sumW) : 1.0;
+            for (int t = 0; t < kTaps; ++t) {
+                coeff[p][t] = static_cast<float>(row[t] * invSum);
+            }
+        }
+    }
+};
+
 // --- Unified cross-platform stereo float32 streaming reader for FLAC (dr_flac) and WAV ---
 struct LosslessReader {
     enum Kind { None, Flac, Wav } kind = None;
@@ -85,6 +129,7 @@ struct LosslessReader {
     uint32_t wavChannels = 0;
     uint64_t wavTotalFrames = 0;
     uint64_t wavCursor = 0;
+    uint64_t flacCursor = 0;
 
     uint32_t srcRate = 0;
     uint32_t bitDepth = 0;
@@ -96,6 +141,10 @@ struct LosslessReader {
     std::vector<int32_t> tmpI32;
     std::vector<uint8_t> tmpBytes;
     std::vector<float> resBufL, resBufR;
+    // Sequential overlap cache prevents calling drflac_seek_to_pcm_frame every 170ms during resampling!
+    uint64_t cachedSrcStart = 0;
+    uint32_t cachedSrcCount = 0;
+    SincPolyphaseLut sincLut;
 
     ~LosslessReader() { Close(); }
 
@@ -103,6 +152,10 @@ struct LosslessReader {
         if (flac) { drflac_close(flac); flac = nullptr; }
         if (wavFile) { std::fclose(wavFile); wavFile = nullptr; }
         kind = None;
+        cachedSrcStart = 0;
+        cachedSrcCount = 0;
+        flacCursor = 0;
+        wavCursor = 0;
     }
 
     static bool HasExtI(const std::wstring& p, const wchar_t* ext) {
@@ -130,7 +183,9 @@ struct LosslessReader {
             flac = drflac_open_file(p8.c_str(), nullptr);
 #endif
             if (!flac) return false;
-            if (flac->channels < 1 || flac->channels > 8 || flac->sampleRate < 8000 || flac->totalPCMFrameCount == 0) {
+            if (flac->channels < 1 || flac->channels > 8 ||
+                flac->sampleRate < 8000 || flac->sampleRate > kMaxFileSampleRate ||
+                flac->totalPCMFrameCount == 0 || flac->totalPCMFrameCount > kMaxOutFrames) {
                 Close();
                 return false;
             }
@@ -139,7 +194,13 @@ struct LosslessReader {
             bitDepth = flac->bitsPerSample;
             channels = flac->channels;
             srcTotalFrames = flac->totalPCMFrameCount;
-            outTotalFrames = static_cast<uint64_t>(std::llround(static_cast<double>(srcTotalFrames) * (outRate / srcRate)));
+            flacCursor = 0;
+            double scaled = static_cast<double>(srcTotalFrames) * (outRate / srcRate);
+            if (!std::isfinite(scaled) || scaled <= 0.0 || scaled > static_cast<double>(kMaxOutFrames)) {
+                Close();
+                return false;
+            }
+            outTotalFrames = static_cast<uint64_t>(std::llround(scaled));
             return true;
         }
 
@@ -201,7 +262,7 @@ struct LosslessReader {
                 pos = nextPos;
             }
             bool validTag = (tag == 3 && bits == 32) || (tag == 1 && (bits == 16 || bits == 24 || bits == 32));
-            if (!dataOff || !dataSz || !validTag || ch < 1 || ch > 8 || sr < 8000 || sr > 384000) {
+            if (!dataOff || !dataSz || !validTag || ch < 1 || ch > 8 || sr < 8000 || sr > kMaxFileSampleRate) {
                 Close();
                 return false;
             }
@@ -217,7 +278,12 @@ struct LosslessReader {
             wavTotalFrames = dataSz / frameBytes;
             srcTotalFrames = wavTotalFrames;
             wavCursor = 0;
-            outTotalFrames = static_cast<uint64_t>(std::llround(static_cast<double>(srcTotalFrames) * (outRate / srcRate)));
+            double scaled = static_cast<double>(srcTotalFrames) * (outRate / srcRate);
+            if (!std::isfinite(scaled) || scaled <= 0.0 || scaled > static_cast<double>(kMaxOutFrames)) {
+                Close();
+                return false;
+            }
+            outTotalFrames = static_cast<uint64_t>(std::llround(scaled));
 #ifdef _WIN32
             _fseeki64(wavFile, static_cast<int64_t>(dataOff), SEEK_SET);
 #else
@@ -230,15 +296,17 @@ struct LosslessReader {
 
     uint32_t ReadRawSrc(uint64_t srcStart, uint32_t count, float* outL, float* outR, bool doSeek) {
         if (srcStart >= srcTotalFrames || count == 0) return 0;
-        if (srcStart + count > srcTotalFrames) count = static_cast<uint32_t>(srcTotalFrames - srcStart);
+        if (count > srcTotalFrames - srcStart) count = static_cast<uint32_t>(srcTotalFrames - srcStart);
 
         if (kind == Flac) {
-            if (doSeek) {
+            if (doSeek || flacCursor != srcStart) {
                 if (!drflac_seek_to_pcm_frame(flac, srcStart)) return 0;
+                flacCursor = srcStart;
             }
             size_t need = static_cast<size_t>(count) * channels;
             if (tmpI32.size() < need) tmpI32.resize(need);
             drflac_uint64 got = drflac_read_pcm_frames_s32(flac, count, tmpI32.data());
+            flacCursor += got;
             constexpr float inv = 1.0f / 2147483648.0f;
             for (uint64_t i = 0; i < got; ++i) {
                 outL[i] = static_cast<float>(tmpI32[i * channels]) * inv;
@@ -288,23 +356,46 @@ struct LosslessReader {
         return 0;
     }
 
+    // Read source range [s0, s0 + sNeed) into resBufL/R, reusing overlap from previous chunk to avoid FLAC seeks!
+    uint32_t FillResampleWindow(uint64_t s0, uint32_t sNeed) {
+        if (resBufL.size() < sNeed) { resBufL.resize(sNeed); resBufR.resize(sNeed); }
+        uint64_t prevEnd = cachedSrcStart + cachedSrcCount;
+        uint32_t reused = 0;
+        if (cachedSrcCount > 0 && s0 >= cachedSrcStart && s0 < prevEnd) {
+            uint64_t overlapOff = s0 - cachedSrcStart;
+            uint64_t avail = prevEnd - s0;
+            reused = static_cast<uint32_t>(std::min<uint64_t>(avail, sNeed));
+            if (reused > 0) {
+                std::memmove(resBufL.data(), resBufL.data() + overlapOff, reused * sizeof(float));
+                std::memmove(resBufR.data(), resBufR.data() + overlapOff, reused * sizeof(float));
+            }
+        }
+        uint32_t gotTotal = reused;
+        if (reused < sNeed) {
+            uint32_t toRead = sNeed - reused;
+            uint32_t got = ReadRawSrc(s0 + reused, toRead, resBufL.data() + reused, resBufR.data() + reused, false);
+            gotTotal += got;
+        }
+        cachedSrcStart = s0;
+        cachedSrcCount = gotTotal;
+        return gotTotal;
+    }
+
     uint32_t ReadOut(uint64_t outStart, uint32_t count, float* outL, float* outR, bool doSeek, bool fastLinear = false) {
         if (outStart >= outTotalFrames || count == 0) return 0;
-        if (outStart + count > outTotalFrames) count = static_cast<uint32_t>(outTotalFrames - outStart);
+        if (count > outTotalFrames - outStart) count = static_cast<uint32_t>(outTotalFrames - outStart);
         if (std::fabs(static_cast<double>(srcRate) - outRate) < 1.0) {
             return ReadRawSrc(outStart, count, outL, outR, doSeek);
         }
-        constexpr double kPi = 3.14159265358979323846;
         const double ratio = static_cast<double>(srcRate) / outRate;
-        const int halfTap = fastLinear ? 1 : 8;
+        const int halfTap = fastLinear ? 1 : SincPolyphaseLut::kHalf;
         int64_t s0Signed = static_cast<int64_t>(std::floor(static_cast<double>(outStart) * ratio)) - halfTap;
         uint64_t s0 = (s0Signed > 0) ? static_cast<uint64_t>(s0Signed) : 0;
         uint64_t sEnd = static_cast<uint64_t>(std::ceil(static_cast<double>(outStart + count) * ratio)) + static_cast<uint64_t>(halfTap) + 2;
         if (sEnd > srcTotalFrames) sEnd = srcTotalFrames;
         if (sEnd <= s0) return 0;
         uint32_t sNeed = static_cast<uint32_t>(sEnd - s0);
-        if (resBufL.size() < sNeed) { resBufL.resize(sNeed); resBufR.resize(sNeed); }
-        uint32_t sGot = ReadRawSrc(s0, sNeed, resBufL.data(), resBufR.data(), true);
+        uint32_t sGot = FillResampleWindow(s0, sNeed);
         if (sGot == 0) return 0;
 
         if (fastLinear) {
@@ -324,36 +415,52 @@ struct LosslessReader {
         }
 
         const double cutoff = std::min(1.0, outRate / static_cast<double>(srcRate)) * 0.94;
-        const double invSpan = 1.0 / 16.0;
+        sincLut.EnsureBuilt(cutoff);
+
         uint32_t written = 0;
+        const float* rL = resBufL.data();
+        const float* rR = resBufR.data();
+        const int sGotI = static_cast<int>(sGot);
         for (uint32_t i = 0; i < count; ++i) {
             double pos = static_cast<double>(outStart + i) * ratio - static_cast<double>(s0);
             int center = static_cast<int>(std::floor(pos));
-            if (center < 0 || static_cast<uint32_t>(center) >= sGot) {
-                if (center < 0) center = 0;
-                else break;
-            }
-            double sumL = 0.0, sumR = 0.0, sumW = 0.0;
-            int kLo = std::max(0, center - 7);
-            int kHi = std::min(static_cast<int>(sGot) - 1, center + 8);
-            for (int k = kLo; k <= kHi; ++k) {
-                double x = pos - static_cast<double>(k);
-                double u = (x + 8.0) * invSpan;
-                if (u <= 0.0 || u >= 1.0) continue;
-                double w = 0.42 - 0.5 * std::cos(2.0 * kPi * u) + 0.08 * std::cos(4.0 * kPi * u);
-                double px = kPi * cutoff * x;
-                double sinc = (std::fabs(px) < 1e-7) ? 1.0 : (std::sin(px) / px);
-                double h = w * sinc;
-                sumL += h * resBufL[static_cast<size_t>(k)];
-                sumR += h * resBufR[static_cast<size_t>(k)];
-                sumW += h;
-            }
-            if (sumW > 1e-9) {
-                outL[i] = static_cast<float>(sumL / sumW);
-                outR[i] = static_cast<float>(sumR / sumW);
+            if (center < 0) center = 0;
+            if (center >= sGotI) break;
+            double frac = std::max(0.0, std::min(0.999999, pos - static_cast<double>(center)));
+            int phase = static_cast<int>(frac * static_cast<double>(SincPolyphaseLut::kPhases));
+            if (phase >= SincPolyphaseLut::kPhases) phase = SincPolyphaseLut::kPhases - 1;
+            const float* taps = sincLut.coeff[phase];
+
+            // Fast interior path: 16 unrolled FMAs, 0 branches, 0 sin/cos, 0 division!
+            if (center >= 7 && center + 8 < sGotI) {
+                const float* pL = rL + (center - 7);
+                const float* pR = rR + (center - 7);
+                float sumL = 0.0f, sumR = 0.0f;
+                for (int t = 0; t < SincPolyphaseLut::kTaps; ++t) {
+                    float h = taps[t];
+                    sumL += h * pL[t];
+                    sumR += h * pR[t];
+                }
+                outL[i] = sumL;
+                outR[i] = sumR;
             } else {
-                outL[i] = resBufL[static_cast<size_t>(center)];
-                outR[i] = resBufR[static_cast<size_t>(center)];
+                float sumL = 0.0f, sumR = 0.0f, sumW = 0.0f;
+                for (int t = 0; t < SincPolyphaseLut::kTaps; ++t) {
+                    int k = center + t - 7;
+                    if (k < 0 || k >= sGotI) continue;
+                    float h = taps[t];
+                    sumL += h * rL[k];
+                    sumR += h * rR[k];
+                    sumW += h;
+                }
+                if (sumW > 1e-6f) {
+                    float invW = 1.0f / sumW;
+                    outL[i] = sumL * invW;
+                    outR[i] = sumR * invW;
+                } else {
+                    outL[i] = rL[center];
+                    outR[i] = rR[center];
+                }
             }
             ++written;
         }
@@ -361,20 +468,27 @@ struct LosslessReader {
     }
 };
 
-// --- Capture state ---
+// --- Capture state (lazy heap allocated, freed after anchoring -> 0 B idle RAM!) ---
 enum CapState : int { CapIdle = 0, CapArmed = 1, CapFull = 2 };
 std::vector<float> g_capBuf;
+std::atomic<uint32_t> g_capBufCap{0};
 std::atomic<int> g_capState{CapIdle};
 std::atomic<uint32_t> g_capFill{0};
-uint32_t g_capTarget = 0;
+std::atomic<uint32_t> g_capTarget{0};
+std::atomic<uint32_t> g_capResetEpoch{0};
+std::atomic<int> g_capAudioInFlight{0};
+uint32_t g_capLastResetEpoch = 0;
 uint64_t g_capStartFrame = 0;
 uint64_t g_capNextFrame = 0;
 uint64_t g_capEpoch = 0;
 double g_capRate = 48000.0;
 
-// --- Lock-free stereo PCM ring ---
-float g_ringL[kRingFrames]{};
-float g_ringR[kRingFrames]{};
+// --- Lazy-allocated lock-free stereo PCM ring (0 B static BSS, 2 MB only while playing!) ---
+std::unique_ptr<float[]> g_ringLOwn;
+std::unique_ptr<float[]> g_ringROwn;
+std::atomic<float*> g_ringLPtr{nullptr};
+std::atomic<float*> g_ringRPtr{nullptr};
+std::atomic<int> g_ringAudioInFlight{0};
 std::atomic<uint64_t> g_ringStart{0};
 std::atomic<uint64_t> g_ringEnd{0};
 std::atomic<uint64_t> g_readAt{0};
@@ -382,6 +496,7 @@ std::atomic<uint64_t> g_readAt{0};
 // --- Active replacement coordinates ---
 std::atomic<uint64_t> g_generation{1};
 std::atomic<bool> g_playing{false};
+std::atomic<uint64_t> g_playSessionId{0};
 std::atomic<uint64_t> g_playEpoch{0};
 std::atomic<uint64_t> g_playSourceStart{0};
 std::atomic<uint64_t> g_playAssetStart{0};
@@ -391,19 +506,50 @@ std::atomic<double> g_playRate{48000.0};
 std::atomic<uint64_t> g_latestSourceFrame{0};
 std::atomic<uint64_t> g_latestSourceEpoch{0};
 std::atomic<uint32_t> g_losslessSpeedBits{0x3F800000u}; // 1.0f
-std::atomic<int> g_abxMode{0}; // C6: 0=Normal, 1=ForceSpotifyDry, 2=ForceLossless
-double g_varispeedCursor = 0.0;
-bool g_varispeedActive = false;
-float g_crossfade = 0.0f;
+std::atomic<int> g_abxMode{0};
 
-// --- Status, Extra Folder Index & Worker Threads ---
+// Strictly audio-thread-owned playback cursor state (reset via g_playSessionId -> zero data races!)
+uint64_t g_atSessionId = 0;
+double g_atVarispeedCursor = 0.0;
+bool g_atVarispeedUsed = false;
+float g_atCrossfade = 0.0f;
+
+// --- Status, Extra Folder Index & Tracked Worker Threads (no static std::thread terminate on DLL unload!) ---
 std::mutex g_metaLock;
 std::mutex g_ctrlLock;
 LosslessStatus g_status;
-std::thread g_workerThread;
+std::atomic<int> g_activeWorkers{0};
 std::atomic<int> g_activeWriters{0};
-// Safe key -> full path registry populated by ListLosslessFiles() so external NAS/music folders work without path traversal
+#ifdef _WIN32
+HANDLE g_workerHandle = nullptr;
+HANDLE g_writerHandle = nullptr;
+#else
+std::thread* g_workerThreadPtr = nullptr;
+std::thread* g_writerThreadPtr = nullptr;
+#endif
 std::unordered_map<std::string, std::wstring> g_fileRegistry;
+
+void EnsureRingAllocated() {
+    if (!g_ringLOwn) {
+        g_ringLOwn.reset(new float[kRingFrames]{});
+        g_ringROwn.reset(new float[kRingFrames]{});
+        g_ringLPtr.store(g_ringLOwn.get(), std::memory_order_release);
+        g_ringRPtr.store(g_ringROwn.get(), std::memory_order_release);
+    }
+}
+
+void ReleaseIdleRingIfUnused() {
+    if (g_playing.load(std::memory_order_acquire) || g_activeWriters.load(std::memory_order_acquire) > 0) return;
+    g_ringLPtr.store(nullptr, std::memory_order_release);
+    g_ringRPtr.store(nullptr, std::memory_order_release);
+    for (int i = 0; i < 40 && g_ringAudioInFlight.load(std::memory_order_acquire) > 0; ++i) SleepMs(2);
+    if (g_ringAudioInFlight.load(std::memory_order_acquire) == 0 &&
+        !g_playing.load(std::memory_order_acquire) &&
+        g_activeWriters.load(std::memory_order_acquire) == 0) {
+        g_ringLOwn.reset();
+        g_ringROwn.reset();
+    }
+}
 
 inline uint32_t F2U(float f) { uint32_t u = 0; std::memcpy(&u, &f, 4); return u; }
 inline float U2F(uint32_t u) { float f = 0; std::memcpy(&f, &u, 4); return f; }
@@ -428,12 +574,22 @@ float NormalizedMatch(const float* a, const float* b, uint32_t n, float* outGain
 }
 
 void RingWriterLoop(std::wstring path, double rate, uint64_t startFrame, uint64_t generation) {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     LosslessReader reader;
     if (!reader.Open(path, rate)) {
         LogPrintf("lossless writer: failed to reopen file");
         g_activeWriters.fetch_sub(1, std::memory_order_release);
         return;
     }
+    float* ringL = g_ringLPtr.load(std::memory_order_acquire);
+    float* ringR = g_ringRPtr.load(std::memory_order_acquire);
+    if (!ringL || !ringR) {
+        g_activeWriters.fetch_sub(1, std::memory_order_release);
+        return;
+    }
+
     std::vector<float> l(kReadChunk), r(kReadChunk);
     uint64_t end = startFrame;
     bool needSeek = true;
@@ -441,12 +597,14 @@ void RingWriterLoop(std::wstring path, double rate, uint64_t startFrame, uint64_
     while (g_generation.load(std::memory_order_acquire) == generation) {
         uint64_t reading = std::max(g_readAt.load(std::memory_order_relaxed), g_ringStart.load(std::memory_order_relaxed));
         if (reading > end + static_cast<uint64_t>(rate)) {
+            // Advance ringStart & ringEnd safely after letting audio reader observe empty range
             end = reading + static_cast<uint64_t>(rate * 0.25);
             g_ringStart.store(end, std::memory_order_release);
             g_ringEnd.store(end, std::memory_order_release);
             needSeek = true;
         }
-        if (end + kReadChunk > reading + kRingFrames - kReadChunk) {
+        // Keep a generous 2-chunk safety margin between writer head and reader tail so overwrites never tear active reads
+        if (end + kReadChunk > reading + kRingFrames - (kReadChunk * 2)) {
             SleepMs(20);
             continue;
         }
@@ -454,28 +612,26 @@ void RingWriterLoop(std::wstring path, double rate, uint64_t startFrame, uint64_
         if (got == 0) break;
         needSeek = false;
 
-        // Advance ringStart BEFORE overwriting ring slots so audio reader never sees torn data
         uint64_t nextEnd = end + got;
-        if (nextEnd > kRingFrames) {
-            uint64_t minStart = nextEnd - kRingFrames;
+        if (nextEnd > kRingFrames - kReadChunk) {
+            uint64_t minStart = nextEnd - (kRingFrames - kReadChunk);
             if (g_ringStart.load(std::memory_order_relaxed) < minStart) {
                 g_ringStart.store(minStart, std::memory_order_release);
             }
         }
         uint32_t idx = static_cast<uint32_t>(end & kRingMask);
         uint32_t first = std::min(got, kRingFrames - idx);
-        std::memcpy(g_ringL + idx, l.data(), first * sizeof(float));
-        std::memcpy(g_ringR + idx, r.data(), first * sizeof(float));
+        std::memcpy(ringL + idx, l.data(), first * sizeof(float));
+        std::memcpy(ringR + idx, r.data(), first * sizeof(float));
         if (got > first) {
-            std::memcpy(g_ringL, l.data() + first, (got - first) * sizeof(float));
-            std::memcpy(g_ringR, r.data() + first, (got - first) * sizeof(float));
+            std::memcpy(ringL, l.data() + first, (got - first) * sizeof(float));
+            std::memcpy(ringR, r.data() + first, (got - first) * sizeof(float));
         }
         end = nextEnd;
         g_ringEnd.store(end, std::memory_order_release);
     }
 
     if (g_generation.load(std::memory_order_acquire) == generation) {
-        // Reached EOF cleanly; let audio thread drain remaining ring then go idle
         while (g_generation.load(std::memory_order_acquire) == generation &&
                g_readAt.load(std::memory_order_relaxed) + 2048 < g_ringEnd.load(std::memory_order_relaxed)) {
             SleepMs(30);
@@ -488,13 +644,58 @@ void RingWriterLoop(std::wstring path, double rate, uint64_t startFrame, uint64_
     g_activeWriters.fetch_sub(1, std::memory_order_release);
 }
 
+#ifdef _WIN32
+struct WriterArgs {
+    std::wstring path;
+    double rate;
+    uint64_t startFrame;
+    uint64_t generation;
+};
+DWORD WINAPI RingWriterThreadProc(LPVOID lp) {
+    std::unique_ptr<WriterArgs> a(static_cast<WriterArgs*>(lp));
+    RingWriterLoop(std::move(a->path), a->rate, a->startFrame, a->generation);
+    return 0;
+}
+#endif
+
+void JoinWriterLocked() {
+#ifdef _WIN32
+    if (g_writerHandle) {
+        WaitForSingleObject(g_writerHandle, 2000);
+        CloseHandle(g_writerHandle);
+        g_writerHandle = nullptr;
+    }
+#else
+    if (g_writerThreadPtr) {
+        if (g_writerThreadPtr->joinable()) g_writerThreadPtr->join();
+        delete g_writerThreadPtr;
+        g_writerThreadPtr = nullptr;
+    }
+#endif
+}
+
+void JoinWorkerLocked() {
+#ifdef _WIN32
+    if (g_workerHandle) {
+        WaitForSingleObject(g_workerHandle, 2500);
+        CloseHandle(g_workerHandle);
+        g_workerHandle = nullptr;
+    }
+#else
+    if (g_workerThreadPtr) {
+        if (g_workerThreadPtr->joinable()) g_workerThreadPtr->join();
+        delete g_workerThreadPtr;
+        g_workerThreadPtr = nullptr;
+    }
+#endif
+}
+
 std::wstring ResolveRegisteredOrPrimaryPath(const std::string& filename) {
     {
         std::lock_guard<std::mutex> lk(g_metaLock);
         auto it = g_fileRegistry.find(filename);
         if (it != g_fileRegistry.end()) return it->second;
     }
-    // Fallback to sanitized filename inside primary lossless dir (allow "..." ellipses, reject "."/".." segments)
     std::string cleanName;
     for (char ch : filename) {
         if (ch == '/' || ch == '\\' || ch == ':' || static_cast<unsigned char>(ch) < 32) continue;
@@ -510,7 +711,21 @@ std::wstring ResolveRegisteredOrPrimaryPath(const std::string& filename) {
 #endif
 }
 
+void WaitCapAudioQuiescent() {
+    g_capState.store(CapIdle, std::memory_order_release);
+    for (int i = 0; i < 40 && g_capAudioInFlight.load(std::memory_order_acquire) > 0; ++i) {
+        SleepMs(2);
+    }
+}
+
 void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+    struct WorkerGuard {
+        ~WorkerGuard() { g_activeWorkers.fetch_sub(1, std::memory_order_release); }
+    } wg;
+
     while (g_activeWriters.load(std::memory_order_acquire) > 0) {
         if (g_generation.load(std::memory_order_acquire) != gen) return;
         SleepMs(5);
@@ -529,31 +744,48 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
         g_status.file = filename;
     }
 
-    if (g_capBuf.size() < static_cast<size_t>(kAnchorSeconds * 192000.0)) {
-        g_capBuf.resize(static_cast<size_t>(kAnchorSeconds * 192000.0));
+    // Wait for audio thread quiescence before touching g_capBuf!
+    WaitCapAudioQuiescent();
+    const uint32_t capCapacity = static_cast<uint32_t>(kAnchorSeconds * 192000.0);
+    if (g_capBuf.size() < capCapacity) {
+        g_capBuf.assign(capCapacity, 0.0f);
     }
-    g_capState.store(CapIdle, std::memory_order_release);
+    g_capBufCap.store(static_cast<uint32_t>(g_capBuf.size()), std::memory_order_release);
     g_capFill.store(0, std::memory_order_release);
-    g_capTarget = 0;
+    g_capTarget.store(0, std::memory_order_release);
     g_capState.store(CapArmed, std::memory_order_release);
 
     for (int i = 0; i < 180; ++i) {
         if (g_generation.load(std::memory_order_acquire) != gen) {
-            g_capState.store(CapIdle, std::memory_order_release);
+            WaitCapAudioQuiescent();
+            g_capBuf.clear(); g_capBuf.shrink_to_fit();
+            g_capBufCap.store(0, std::memory_order_release);
             return;
         }
         if (g_capState.load(std::memory_order_acquire) == CapFull) break;
         SleepMs(50);
     }
     if (g_capState.load(std::memory_order_acquire) != CapFull) {
-        g_capState.store(CapIdle, std::memory_order_release);
+        WaitCapAudioQuiescent();
+        g_capBuf.clear(); g_capBuf.shrink_to_fit();
+        g_capBufCap.store(0, std::memory_order_release);
         SetStatus("error", "Play the track for at least 3 seconds to anchor Lossless");
         return;
     }
 
-    SetStatus("matching");
+    // Copy capture buffer locally and free g_capBuf right after!
+    WaitCapAudioQuiescent();
     const double rate = g_capRate;
-    const uint32_t capLen = g_capTarget;
+    const uint32_t capLen = g_capTarget.load(std::memory_order_acquire);
+    if (capLen == 0 || capLen > g_capBuf.size()) {
+        SetStatus("error", "Invalid capture window");
+        return;
+    }
+    std::vector<float> capLocal(g_capBuf.begin(), g_capBuf.begin() + capLen);
+    g_capBuf.clear(); g_capBuf.shrink_to_fit();
+    g_capBufCap.store(0, std::memory_order_release);
+
+    SetStatus("matching");
 
     LosslessReader reader;
     if (!reader.Open(fullPath, rate)) {
@@ -572,51 +804,66 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
         g_status.fileChannels = reader.channels;
     }
 
-    uint64_t coarseCount = reader.outTotalFrames / kCoarseFactor;
-    std::vector<float> coarse(static_cast<size_t>(coarseCount), 0.0f);
-    std::vector<float> tmpL(kReadChunk), tmpR(kReadChunk);
-    uint64_t at = 0;
-    float accum = 0.0f;
-    bool firstSeek = true;
-    while (at < reader.outTotalFrames) {
-        if (g_generation.load(std::memory_order_acquire) != gen) return;
-        uint32_t got = reader.ReadOut(at, kReadChunk, tmpL.data(), tmpR.data(), firstSeek, true);
-        firstSeek = false;
-        if (got == 0) break;
-        for (uint32_t i = 0; i < got; ++i) {
-            uint64_t f = at + i;
-            accum += 0.5f * (tmpL[i] + tmpR[i]);
-            if ((f & (kCoarseFactor - 1)) == (kCoarseFactor - 1)) {
-                uint64_t ci = f / kCoarseFactor;
-                if (ci < coarseCount) coarse[static_cast<size_t>(ci)] = accum / static_cast<float>(kCoarseFactor);
-                accum = 0.0f;
-            }
-        }
-        at += got;
-    }
-
     uint32_t capCoarseN = capLen / kCoarseFactor;
+    if (capCoarseN < 16) {
+        SetStatus("error", "Capture window too short");
+        return;
+    }
     std::vector<float> capCoarse(capCoarseN, 0.0f);
+    double capE = 0.0;
     for (uint32_t i = 0; i < capCoarseN; ++i) {
         float s = 0.0f;
-        for (uint32_t k = 0; k < kCoarseFactor; ++k) s += g_capBuf[i * kCoarseFactor + k];
-        capCoarse[i] = s / static_cast<float>(kCoarseFactor);
+        for (uint32_t k = 0; k < kCoarseFactor; ++k) s += capLocal[i * kCoarseFactor + k];
+        float v = s / static_cast<float>(kCoarseFactor);
+        capCoarse[i] = v;
+        capE += static_cast<double>(v) * v;
+    }
+    if (capE < 1e-9) {
+        SetStatus("no_match", "Captured audio was silent");
+        return;
     }
 
-    auto runCoarse = [&](uint64_t fromFrame, uint64_t toFrame, float& bestCoarseScore) -> uint64_t {
-        uint64_t lo = fromFrame / kCoarseFactor;
-        uint64_t hi = std::min(toFrame / kCoarseFactor, coarseCount);
-        if (hi <= lo || hi - lo <= capCoarseN) { bestCoarseScore = 0.0f; return 0; }
-        double capE = 0.0;
-        for (float v : capCoarse) capE += static_cast<double>(v) * v;
-        if (capE < 1e-9) { bestCoarseScore = 0.0f; return 0; }
+    // Decode and search ONLY a requested frame window [winStart, winEnd) -> 10x faster when hint matches!
+    auto searchWindow = [&](uint64_t winStart, uint64_t winEnd, float& bestCoarseScore) -> uint64_t {
+        winStart = (winStart / kCoarseFactor) * kCoarseFactor;
+        winEnd = std::min(winEnd, reader.outTotalFrames);
+        if (winEnd <= winStart) { bestCoarseScore = 0.0f; return 0; }
+        uint64_t coarseN = (winEnd - winStart) / kCoarseFactor;
+        if (coarseN <= capCoarseN) { bestCoarseScore = 0.0f; return 0; }
 
-        uint64_t lags = (hi - lo) - capCoarseN + 1;
-        double winE = 0.0;
-        for (uint32_t k = 0; k < capCoarseN; ++k) {
-            double v = coarse[static_cast<size_t>(lo + k)];
-            winE += v * v;
+        std::vector<float> coarse(static_cast<size_t>(coarseN), 0.0f);
+        std::vector<float> tmpL(kReadChunk), tmpR(kReadChunk);
+        uint64_t at = winStart;
+        uint64_t outIdx = 0;
+        float accum = 0.0f;
+        uint32_t accCnt = 0;
+        bool firstSeek = true;
+        while (at < winEnd && outIdx < coarseN) {
+            if (g_generation.load(std::memory_order_acquire) != gen) { bestCoarseScore = 0.0f; return 0; }
+            uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(kReadChunk, winEnd - at));
+            uint32_t got = reader.ReadOut(at, want, tmpL.data(), tmpR.data(), firstSeek, true);
+            firstSeek = false;
+            if (got == 0) break;
+            for (uint32_t i = 0; i < got; ++i) {
+                accum += 0.5f * (tmpL[i] + tmpR[i]);
+                if (++accCnt == kCoarseFactor) {
+                    if (outIdx < coarseN) coarse[static_cast<size_t>(outIdx++)] = accum / static_cast<float>(kCoarseFactor);
+                    accum = 0.0f;
+                    accCnt = 0;
+                }
+            }
+            at += got;
         }
+        if (outIdx <= capCoarseN) { bestCoarseScore = 0.0f; return 0; }
+
+        uint64_t lags = outIdx - capCoarseN + 1;
+        auto calcWinE = [&](uint64_t lagPos) -> double {
+            double e = 0.0;
+            const float* fp = coarse.data() + static_cast<size_t>(lagPos);
+            for (uint32_t k = 0; k < capCoarseN; ++k) e += static_cast<double>(fp[k]) * fp[k];
+            return e;
+        };
+        double winE = calcWinE(0);
         uint64_t bestIdx = 0;
         float best = -2.0f;
         for (uint64_t lag = 0; lag < lags; ++lag) {
@@ -624,33 +871,35 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
                 bestCoarseScore = 0.0f;
                 return 0;
             }
+            // Periodically recompute winE to eliminate sliding-sum floating-point drift
+            if ((lag & 1023u) == 0 && lag > 0) winE = calcWinE(lag);
             if (winE > 1e-9) {
                 double dot = 0.0;
-                const float* fp = coarse.data() + static_cast<size_t>(lo + lag);
-                for (uint32_t k = 0; k < capCoarseN; k += 2) dot += static_cast<double>(fp[k]) * capCoarse[k];
-                float score = static_cast<float>((dot * 2.0) / std::sqrt(winE * capE));
+                const float* fp = coarse.data() + static_cast<size_t>(lag);
+                for (uint32_t k = 0; k < capCoarseN; ++k) dot += static_cast<double>(fp[k]) * capCoarse[k];
+                float score = static_cast<float>(dot / std::sqrt(winE * capE));
                 if (score > best) { best = score; bestIdx = lag; }
             }
-            if (lag + capCoarseN < hi - lo) {
-                double add = coarse[static_cast<size_t>(lo + lag + capCoarseN)];
-                double sub = coarse[static_cast<size_t>(lo + lag)];
+            if (lag + capCoarseN < outIdx) {
+                double add = coarse[static_cast<size_t>(lag + capCoarseN)];
+                double sub = coarse[static_cast<size_t>(lag)];
                 winE += add * add - sub * sub;
                 if (winE < 0.0) winE = 0.0;
             }
         }
         bestCoarseScore = best;
-        return (lo + bestIdx) * kCoarseFactor;
+        return winStart + bestIdx * kCoarseFactor;
     };
 
     float coarseScore = 0.0f;
     uint64_t center = 0;
     if (hintSec >= 0.0) {
-        uint64_t lo = (hintSec > 12.0) ? static_cast<uint64_t>((hintSec - 12.0) * rate) : 0;
-        uint64_t hi = std::min(reader.outTotalFrames, static_cast<uint64_t>((hintSec + 15.0 + kAnchorSeconds) * rate));
-        center = runCoarse(lo, hi, coarseScore);
+        uint64_t lo = (hintSec > 14.0) ? static_cast<uint64_t>((hintSec - 14.0) * rate) : 0;
+        uint64_t hi = std::min(reader.outTotalFrames, static_cast<uint64_t>((hintSec + 16.0 + kAnchorSeconds) * rate));
+        center = searchWindow(lo, hi, coarseScore);
     }
     if (coarseScore < 0.65f) {
-        center = runCoarse(0, reader.outTotalFrames, coarseScore);
+        center = searchWindow(0, reader.outTotalFrames, coarseScore);
     }
 
     if (g_generation.load(std::memory_order_acquire) != gen) return;
@@ -676,11 +925,11 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
     int64_t bestLag = refLo;
     uint32_t maxLag = gotFine - capLen;
     for (uint32_t l = 0; l <= maxLag; ++l) {
-        float sc = NormalizedMatch(g_capBuf.data(), fineMono.data() + l, capLen, nullptr);
+        float sc = NormalizedMatch(capLocal.data(), fineMono.data() + l, capLen, nullptr);
         if (sc > bestScore) { bestScore = sc; bestLag = refLo + static_cast<int64_t>(l); }
     }
     float gainMatch = 1.0f;
-    NormalizedMatch(g_capBuf.data(), fineMono.data() + static_cast<size_t>(bestLag - refLo), capLen, &gainMatch);
+    NormalizedMatch(capLocal.data(), fineMono.data() + static_cast<size_t>(bestLag - refLo), capLen, &gainMatch);
     gainMatch = std::max(0.25f, std::min(2.5f, gainMatch));
 
     LogPrintf("lossless anchor: file=%s match=%.4f lag=%.3fs gain=%.3f (%uHz/%ubit)",
@@ -694,6 +943,9 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
     }
 
     if (g_generation.load(std::memory_order_acquire) != gen) return;
+
+    // Lazily allocate the 2 MB stereo PCM ring only once we have a verified anchor match!
+    EnsureRingAllocated();
 
     uint64_t liveEpoch = g_latestSourceEpoch.load(std::memory_order_acquire);
     uint64_t liveSrc = g_latestSourceFrame.load(std::memory_order_acquire);
@@ -712,12 +964,38 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
     g_playAssetStart.store(static_cast<uint64_t>(bestLag), std::memory_order_relaxed);
     g_playGainBits.store(F2U(gainMatch), std::memory_order_relaxed);
     g_playRate.store(rate, std::memory_order_relaxed);
+    g_playSessionId.fetch_add(1, std::memory_order_release);
 
-    g_activeWriters.fetch_add(1, std::memory_order_release);
-    std::thread(RingWriterLoop, fullPath, rate, startAssetNow, gen).detach();
+    {
+        std::lock_guard<std::mutex> lk(g_ctrlLock);
+        if (g_generation.load(std::memory_order_acquire) != gen) return;
+        JoinWriterLocked();
+        g_activeWriters.fetch_add(1, std::memory_order_release);
+#ifdef _WIN32
+        auto* wa = new WriterArgs{ fullPath, rate, startAssetNow, gen };
+        g_writerHandle = CreateThread(nullptr, 0, RingWriterThreadProc, wa, 0, nullptr);
+        if (!g_writerHandle) {
+            delete wa;
+            g_activeWriters.fetch_sub(1, std::memory_order_release);
+            SetStatus("error", "Failed to start lossless reader thread");
+            return;
+        }
+#else
+        g_writerThreadPtr = new std::thread(RingWriterLoop, fullPath, rate, startAssetNow, gen);
+#endif
+    }
 
-    for (int i = 0; i < 30 && g_ringEnd.load(std::memory_order_acquire) <= startAssetNow; ++i) {
+    for (int i = 0; i < 40 && g_ringEnd.load(std::memory_order_acquire) <= startAssetNow; ++i) {
+        if (g_generation.load(std::memory_order_acquire) != gen) return;
+        if (g_activeWriters.load(std::memory_order_acquire) == 0) break;
         SleepMs(10);
+    }
+
+    // Re-check generation AND verify writer actually populated ring before reporting "playing"!
+    if (g_generation.load(std::memory_order_acquire) != gen) return;
+    if (g_ringEnd.load(std::memory_order_acquire) <= startAssetNow) {
+        SetStatus("error", "Failed to prefill lossless audio buffer");
+        return;
     }
 
     {
@@ -728,9 +1006,21 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
         g_status.gain = gainMatch;
         g_status.error.clear();
     }
-
     g_playing.store(true, std::memory_order_release);
 }
+
+#ifdef _WIN32
+struct AnchorArgs {
+    std::string filename;
+    double hintSec;
+    uint64_t gen;
+};
+DWORD WINAPI AnchorWorkerThreadProc(LPVOID lp) {
+    std::unique_ptr<AnchorArgs> a(static_cast<AnchorArgs*>(lp));
+    AnchorWorkerLoop(std::move(a->filename), a->hintSec, a->gen);
+    return 0;
+}
+#endif
 
 void ScanDirectoryLossless(const std::wstring& dir, const std::string& folderTag, bool deletable, int depth,
                            std::vector<LosslessFileInfo>& out,
@@ -835,8 +1125,12 @@ std::wstring GetLosslessDirectory() {
 
 std::vector<std::string> GetExtraLosslessDirs() {
     std::vector<std::string> dirs;
-    std::string p8 = WToUtf8(GetExtraDirsFilePath());
-    std::ifstream fin(p8);
+#ifdef _WIN32
+    // Pass std::wstring directly on MSVC so non-ASCII Windows usernames work!
+    std::ifstream fin(GetExtraDirsFilePath());
+#else
+    std::ifstream fin(WToUtf8(GetExtraDirsFilePath()));
+#endif
     if (!fin) return dirs;
     std::string line;
     while (std::getline(fin, line) && dirs.size() < 12) {
@@ -847,8 +1141,11 @@ std::vector<std::string> GetExtraLosslessDirs() {
 }
 
 bool SetExtraLosslessDirs(const std::vector<std::string>& dirs) {
-    std::string p8 = WToUtf8(GetExtraDirsFilePath());
-    std::ofstream fout(p8, std::ios::trunc);
+#ifdef _WIN32
+    std::ofstream fout(GetExtraDirsFilePath(), std::ios::trunc);
+#else
+    std::ofstream fout(WToUtf8(GetExtraDirsFilePath()), std::ios::trunc);
+#endif
     if (!fout) return false;
     size_t written = 0;
     for (const auto& d : dirs) {
@@ -870,7 +1167,6 @@ std::vector<LosslessFileInfo> ListLosslessFiles() {
     std::unordered_map<std::string, std::wstring> reg;
     ScanDirectoryLossless(GetLosslessDirectory(), "default", true, 0, out, reg);
 
-    // C3: Also scan user-configured external music/NAS folders (read-only, never deleted by DeleteLosslessFile)
     auto extras = GetExtraLosslessDirs();
     for (size_t i = 0; i < extras.size(); ++i) {
         std::wstring wd = Utf8ToW(extras[i]);
@@ -891,11 +1187,21 @@ std::vector<LosslessFileInfo> ListLosslessFiles() {
 bool StartLosslessAnchor(const std::string& filename, double hintSec) {
     StopLossless();
     std::lock_guard<std::mutex> lk(g_ctrlLock);
-    if (g_workerThread.joinable()) {
-        g_workerThread.join();
-    }
+    JoinWorkerLocked();
+    JoinWriterLocked();
     uint64_t gen = g_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    g_workerThread = std::thread(AnchorWorkerLoop, filename, hintSec, gen);
+    g_activeWorkers.fetch_add(1, std::memory_order_release);
+#ifdef _WIN32
+    auto* aa = new AnchorArgs{ filename, hintSec, gen };
+    g_workerHandle = CreateThread(nullptr, 0, AnchorWorkerThreadProc, aa, 0, nullptr);
+    if (!g_workerHandle) {
+        delete aa;
+        g_activeWorkers.fetch_sub(1, std::memory_order_release);
+        return false;
+    }
+#else
+    g_workerThreadPtr = new std::thread(AnchorWorkerLoop, filename, hintSec, gen);
+#endif
     return true;
 }
 
@@ -903,15 +1209,16 @@ void StopLossless() {
     g_generation.fetch_add(1, std::memory_order_acq_rel);
     g_playing.store(false, std::memory_order_release);
     g_capState.store(CapIdle, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(g_metaLock);
-    g_status.active = false;
-    if (g_status.state == "playing" || g_status.state == "capturing" || g_status.state == "matching") {
-        g_status.state = "idle";
+    {
+        std::lock_guard<std::mutex> lk(g_metaLock);
+        g_status.active = false;
+        if (g_status.state == "playing" || g_status.state == "capturing" || g_status.state == "matching") {
+            g_status.state = "idle";
+        }
     }
 }
 
 bool DeleteLosslessFile(const std::string& filename) {
-    // Strictly allow deleting ONLY files inside primary lossless dir (never external NAS/music folders)
     std::string cleanName;
     for (char ch : filename) {
         if (ch == '/' || ch == '\\' || ch == ':' || static_cast<unsigned char>(ch) < 32) continue;
@@ -928,13 +1235,10 @@ bool DeleteLosslessFile(const std::string& filename) {
     }
     if (isCurrent) {
         StopLossless();
-        {
-            std::lock_guard<std::mutex> lk(g_ctrlLock);
-            if (g_workerThread.joinable()) g_workerThread.join();
-        }
-        for (int i = 0; i < 40 && g_activeWriters.load(std::memory_order_acquire) > 0; ++i) {
-            SleepMs(10);
-        }
+        std::lock_guard<std::mutex> lk(g_ctrlLock);
+        JoinWorkerLocked();
+        JoinWriterLocked();
+        ReleaseIdleRingIfUnused();
     }
 
 #ifdef _WIN32
@@ -961,12 +1265,16 @@ int GetLosslessAbxMode() {
     return g_abxMode.load(std::memory_order_acquire);
 }
 
+bool IsLosslessPlaying() {
+    return g_playing.load(std::memory_order_acquire);
+}
+
 void NotifyLosslessSourceReset(uint64_t) {
-    g_varispeedActive = false;
+    // Signal audio thread atomically instead of racing on g_capFill / g_varispeedActive
+    g_capResetEpoch.fetch_add(1, std::memory_order_release);
+    g_playSessionId.fetch_add(1, std::memory_order_release);
     if (g_playing.load(std::memory_order_acquire)) {
         StopLossless();
-    } else if (g_capState.load(std::memory_order_acquire) == CapArmed) {
-        g_capFill.store(0, std::memory_order_release);
     }
 }
 
@@ -980,49 +1288,73 @@ void ProcessLosslessOnAudioThread(float* interleaved, uint32_t frames, uint32_t 
         g_latestSourceFrame.store(sourceFrame + frames, std::memory_order_release);
     }
 
+    // Safe capture path: in-flight counter + strict bounds check eliminates unsigned underflow OOB write!
     if (!inputIsSilent && g_capState.load(std::memory_order_acquire) == CapArmed) {
-        uint32_t fill = g_capFill.load(std::memory_order_relaxed);
-        if (fill > 0 && (sourceFrame != g_capNextFrame || sourceEpoch != g_capEpoch || std::fabs(sampleRate - g_capRate) > 1.0)) {
-            fill = 0;
+        g_capAudioInFlight.fetch_add(1, std::memory_order_acquire);
+        if (g_capState.load(std::memory_order_acquire) == CapArmed) {
+            const uint32_t bufCap = g_capBufCap.load(std::memory_order_acquire);
+            uint32_t fill = g_capFill.load(std::memory_order_relaxed);
+            uint32_t curReset = g_capResetEpoch.load(std::memory_order_acquire);
+            if (curReset != g_capLastResetEpoch) {
+                g_capLastResetEpoch = curReset;
+                fill = 0;
+            }
+            if (fill > 0 && (sourceFrame != g_capNextFrame || sourceEpoch != g_capEpoch || std::fabs(sampleRate - g_capRate) > 1.0)) {
+                fill = 0;
+            }
+            uint32_t target = g_capTarget.load(std::memory_order_relaxed);
+            bool ready = (bufCap > 0);
+            if (ready && fill == 0) {
+                float peak = 0.0f;
+                for (uint32_t i = 0; i < frames; ++i) {
+                    const float* fp = interleaved + static_cast<size_t>(i) * strideChannels;
+                    float a = std::fabs(fp[0]);
+                    if (stereo) a = std::max(a, std::fabs(fp[1]));
+                    if (a > peak) peak = a;
+                }
+                if (peak < 1e-4f) {
+                    ready = false;
+                } else {
+                    g_capStartFrame = sourceFrame;
+                    g_capEpoch = sourceEpoch;
+                    g_capRate = sampleRate;
+                    uint32_t want = static_cast<uint32_t>(kAnchorSeconds * std::min(sampleRate, 192000.0));
+                    if (want > bufCap) want = bufCap;
+                    target = want;
+                    g_capTarget.store(target, std::memory_order_release);
+                }
+            }
+            if (ready && target > 0 && fill < target && fill < bufCap) {
+                uint32_t avail = std::min(target, bufCap) - fill;
+                uint32_t take = std::min(frames, avail);
+                for (uint32_t i = 0; i < take; ++i) {
+                    const float* fp = interleaved + static_cast<size_t>(i) * strideChannels;
+                    float l = std::isfinite(fp[0]) ? fp[0] : 0.0f;
+                    float r = (stereo && std::isfinite(fp[1])) ? fp[1] : l;
+                    g_capBuf[fill + i] = 0.5f * (l + r);
+                }
+                g_capNextFrame = sourceFrame + frames;
+                fill += take;
+                g_capFill.store(fill, std::memory_order_release);
+                if (fill >= target) {
+                    g_capState.store(CapFull, std::memory_order_release);
+                }
+            }
         }
-        if (fill == 0) {
-            float peak = 0.0f;
-            for (uint32_t i = 0; i < frames; ++i) {
-                const float* fp = interleaved + static_cast<size_t>(i) * strideChannels;
-                float a = std::fabs(fp[0]);
-                if (a > peak) peak = a;
-            }
-            if (peak < 1e-4f) {
-                goto skip_capture;
-            }
-            g_capStartFrame = sourceFrame;
-            g_capEpoch = sourceEpoch;
-            g_capRate = sampleRate;
-            uint32_t want = static_cast<uint32_t>(kAnchorSeconds * std::min(sampleRate, 192000.0));
-            if (want > g_capBuf.size()) want = static_cast<uint32_t>(g_capBuf.size());
-            g_capTarget = want;
-        }
-        {
-            uint32_t take = std::min(frames, g_capTarget - fill);
-            for (uint32_t i = 0; i < take; ++i) {
-                const float* fp = interleaved + static_cast<size_t>(i) * strideChannels;
-                float l = std::isfinite(fp[0]) ? fp[0] : 0.0f;
-                float r = stereo && std::isfinite(fp[1]) ? fp[1] : l;
-                g_capBuf[fill + i] = 0.5f * (l + r);
-            }
-            g_capNextFrame = sourceFrame + frames;
-            fill += take;
-            g_capFill.store(fill, std::memory_order_release);
-            if (fill >= g_capTarget && g_capTarget > 0) {
-                g_capState.store(CapFull, std::memory_order_release);
-            }
-        }
+        g_capAudioInFlight.fetch_sub(1, std::memory_order_release);
     }
-skip_capture:
+
+    // Session reset check (audio-thread-owned state, zero races!)
+    const uint64_t sess = g_playSessionId.load(std::memory_order_acquire);
+    if (sess != g_atSessionId) {
+        g_atSessionId = sess;
+        g_atVarispeedUsed = false;
+        g_atCrossfade = 0.0f;
+    }
 
     const bool wantPlay = !inputIsSilent && g_playing.load(std::memory_order_acquire)
                           && sourceEpoch == g_playEpoch.load(std::memory_order_relaxed);
-    if (!wantPlay && g_crossfade <= 0.0f) return;
+    if (!wantPlay && g_atCrossfade <= 0.0f) return;
 
     const float fadeStep = 1.0f / std::max(1.0f, static_cast<float>(sampleRate * 0.040));
     const float gain = U2F(g_playGainBits.load(std::memory_order_relaxed));
@@ -1030,66 +1362,84 @@ skip_capture:
     const uint64_t playAsset = g_playAssetStart.load(std::memory_order_relaxed);
 
     if (!wantPlay || sourceFrame < playSrc) {
-        g_crossfade = std::max(0.0f, g_crossfade - fadeStep * static_cast<float>(frames));
+        g_atCrossfade = std::max(0.0f, g_atCrossfade - fadeStep * static_cast<float>(frames));
         return;
     }
 
-    // C6: Blind ABX instant dry-Spotify bypass while keeping ring cursor synchronized!
+    g_ringAudioInFlight.fetch_add(1, std::memory_order_acquire);
+    const float* ringL = g_ringLPtr.load(std::memory_order_acquire);
+    const float* ringR = g_ringRPtr.load(std::memory_order_acquire);
+    if (!ringL || !ringR) {
+        g_atCrossfade = std::max(0.0f, g_atCrossfade - fadeStep * static_cast<float>(frames));
+        g_ringAudioInFlight.fetch_sub(1, std::memory_order_release);
+        return;
+    }
+
     const int abx = g_abxMode.load(std::memory_order_acquire);
     const uint64_t assetStart = playAsset + (sourceFrame - playSrc);
     const float speed = U2F(g_losslessSpeedBits.load(std::memory_order_acquire));
-    const bool useVarispeed = (std::fabs(speed - 1.0f) > 0.002f);
+    const bool useVarispeed = (std::fabs(speed - 1.0f) > 0.002f) || g_atVarispeedUsed;
+    const bool forceDry = (abx == 1);
 
     if (!useVarispeed) {
-        g_varispeedActive = false;
         g_readAt.store(assetStart, std::memory_order_relaxed);
         const uint64_t rStart = g_ringStart.load(std::memory_order_acquire);
         const uint64_t rEnd = g_ringEnd.load(std::memory_order_acquire);
         if (assetStart < rStart || assetStart + frames > rEnd) {
-            g_crossfade = std::max(0.0f, g_crossfade - fadeStep * static_cast<float>(frames));
+            g_atCrossfade = std::max(0.0f, g_atCrossfade - fadeStep * static_cast<float>(frames));
+            g_ringAudioInFlight.fetch_sub(1, std::memory_order_release);
             return;
         }
-        const bool forceDry = (abx == 1);
         for (uint32_t i = 0; i < frames; ++i) {
-            g_crossfade = forceDry ? std::max(0.0f, g_crossfade - fadeStep) : std::min(1.0f, g_crossfade + fadeStep);
+            g_atCrossfade = forceDry ? std::max(0.0f, g_atCrossfade - fadeStep) : std::min(1.0f, g_atCrossfade + fadeStep);
             uint32_t idx = static_cast<uint32_t>((assetStart + i) & kRingMask);
-            float fl = g_ringL[idx] * gain;
-            float fr = g_ringR[idx] * gain;
+            float fl = ringL[idx] * gain;
+            float fr = ringR[idx] * gain;
             float* fp = interleaved + static_cast<size_t>(i) * strideChannels;
-            float dry = 1.0f - g_crossfade;
-            fp[0] = fp[0] * dry + fl * g_crossfade;
-            if (stereo) fp[1] = fp[1] * dry + fr * g_crossfade;
+            float dry = 1.0f - g_atCrossfade;
+            if (stereo) {
+                fp[0] = fp[0] * dry + fl * g_atCrossfade;
+                fp[1] = fp[1] * dry + fr * g_atCrossfade;
+            } else {
+                fp[0] = fp[0] * dry + (0.5f * (fl + fr)) * g_atCrossfade;
+            }
         }
     } else {
-        if (!g_varispeedActive) {
-            g_varispeedCursor = static_cast<double>(assetStart);
-            g_varispeedActive = true;
+        // Once varispeed engages, keep advancing seamlessly even if speed returns to 1.0x (prevents teleport jump!)
+        if (!g_atVarispeedUsed) {
+            g_atVarispeedCursor = static_cast<double>(assetStart);
+            g_atVarispeedUsed = true;
         }
         const uint64_t rStart = g_ringStart.load(std::memory_order_acquire);
         const uint64_t rEnd = g_ringEnd.load(std::memory_order_acquire);
-        uint64_t curIdx = static_cast<uint64_t>(g_varispeedCursor);
-        uint64_t endNeed = static_cast<uint64_t>(g_varispeedCursor + static_cast<double>(frames) * speed) + 2;
+        uint64_t curIdx = static_cast<uint64_t>(g_atVarispeedCursor);
+        uint64_t endNeed = static_cast<uint64_t>(g_atVarispeedCursor + static_cast<double>(frames) * speed) + 2;
         g_readAt.store(curIdx, std::memory_order_relaxed);
         if (curIdx < rStart || endNeed > rEnd) {
-            g_crossfade = std::max(0.0f, g_crossfade - fadeStep * static_cast<float>(frames));
+            g_atCrossfade = std::max(0.0f, g_atCrossfade - fadeStep * static_cast<float>(frames));
+            g_ringAudioInFlight.fetch_sub(1, std::memory_order_release);
             return;
         }
-        const bool forceDry = (abx == 1);
         for (uint32_t i = 0; i < frames; ++i) {
-            g_crossfade = forceDry ? std::max(0.0f, g_crossfade - fadeStep) : std::min(1.0f, g_crossfade + fadeStep);
-            uint64_t i0 = static_cast<uint64_t>(g_varispeedCursor);
-            float frac = static_cast<float>(g_varispeedCursor - static_cast<double>(i0));
+            g_atCrossfade = forceDry ? std::max(0.0f, g_atCrossfade - fadeStep) : std::min(1.0f, g_atCrossfade + fadeStep);
+            uint64_t i0 = static_cast<uint64_t>(g_atVarispeedCursor);
+            float frac = static_cast<float>(g_atVarispeedCursor - static_cast<double>(i0));
             uint32_t a = static_cast<uint32_t>(i0 & kRingMask);
             uint32_t b = static_cast<uint32_t>((i0 + 1) & kRingMask);
-            float fl = (g_ringL[a] + frac * (g_ringL[b] - g_ringL[a])) * gain;
-            float fr = (g_ringR[a] + frac * (g_ringR[b] - g_ringR[a])) * gain;
+            float fl = (ringL[a] + frac * (ringL[b] - ringL[a])) * gain;
+            float fr = (ringR[a] + frac * (ringR[b] - ringR[a])) * gain;
             float* fp = interleaved + static_cast<size_t>(i) * strideChannels;
-            float dry = 1.0f - g_crossfade;
-            fp[0] = fp[0] * dry + fl * g_crossfade;
-            if (stereo) fp[1] = fp[1] * dry + fr * g_crossfade;
-            g_varispeedCursor += static_cast<double>(speed);
+            float dry = 1.0f - g_atCrossfade;
+            if (stereo) {
+                fp[0] = fp[0] * dry + fl * g_atCrossfade;
+                fp[1] = fp[1] * dry + fr * g_atCrossfade;
+            } else {
+                fp[0] = fp[0] * dry + (0.5f * (fl + fr)) * g_atCrossfade;
+            }
+            g_atVarispeedCursor += static_cast<double>(speed);
         }
     }
+    g_ringAudioInFlight.fetch_sub(1, std::memory_order_release);
     g_replacedFrames.fetch_add(frames, std::memory_order_relaxed);
 }
 

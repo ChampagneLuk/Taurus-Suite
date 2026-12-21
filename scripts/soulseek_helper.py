@@ -1,31 +1,29 @@
 """
-Taurus Suite v4.0 - Local Helper Daemon (Pure Python stdlib + optional local FFmpeg / cloudflared / demucs)
-- Native Soulseek wire protocol client + C1 Anti-Fake-FLAC spectral cutoff rejection
+Taurus Suite v4.1 - Local Helper Daemon (Pure Python stdlib + optional local FFmpeg / cloudflared / demucs)
+- Native Soulseek wire protocol client + Anti-Fake-FLAC spectral cutoff rejection
 - Cross-platform secret encryption (Windows DPAPI / macOS Keychain / Linux 0600)
 - Apple Music Motion Artwork + VP8 WebM progressive transcoder + Win32 HUD filmstrip
-- C4 FLAC/ID3 Tagger & ALAC/Opus/MP3 Converter, C5 Offline FX Renderer, A3 Demucs Stems
-- D1 DJ BPM/Key/Camelot Analyzer, D4 PC Sleep, E2 Word Define, E4 Track Dossier
-- F6 Multi-Platform Scrobbler (Last.fm / ListenBrainz / Libre.fm + offline retry queue)
-- G5 GitHub Auto-Updater, H2 Cloudflare Quick Tunnel, K5 Universal Playlist Importer
-- L1 Custom Local Artwork Overrides, N2 HRIR .wav/.sofa Importer, O4 1-Click Auto-Repair
-- Loopback-only HTTP API on 127.0.0.1:49733 with strict Origin allowlist
+- FLAC/ID3 Tagger & ALAC/Opus/MP3 Converter, Offline FX Renderer, Demucs Stems
+- DJ BPM/Key/Camelot Analyzer, PC Sleep, Word Define, Track Dossier
+- Multi-Platform Scrobbler (Last.fm / ListenBrainz / Libre.fm + offline retry queue)
+- GitHub Auto-Updater, Cloudflare Quick Tunnel, Universal Playlist Importer
+- Custom Local Artwork Overrides, HRIR .wav/.sofa Importer, 1-Click Auto-Repair
+- Loopback-only HTTP API on 127.0.0.1:49733 with strict Origin allowlist & TCP_NODELAY
 """
 
-import argparse
+import array
 import base64
-import cmath
 import ctypes
+import gc
 import hashlib
-import http.client
+import heapq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import ipaddress
 import json
 import math
 import os
 import platform
 import random
 import re
-import select
 import shutil
 import socket
 import struct
@@ -34,20 +32,24 @@ import sys
 import threading
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
-import wave
-import zlib
+import weakref
+
+# Under pythonw.exe on Windows, sys.stdout/sys.stderr can be None; redirect to devnull to prevent crashes.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 if os.name == "nt":
     from ctypes import wintypes
 
-TAURUS_VERSION = "4.0.0"
+TAURUS_VERSION = "4.1.0"
 SLSK_HOST = "server.slsknet.org"
 SLSK_PORT = 2242
 CONTROL_PORT = 49731
 DEFAULT_PORT = 49733
+ACTIVE_PORT = DEFAULT_PORT
 
 MAX_CANDIDATES = 6
 SEARCH_SECONDS = 14.0
@@ -57,8 +59,25 @@ WAIT_QUEUED = 90.0
 STALL_SECONDS = 30.0
 MAX_FILE_BYTES = 500 * 1000 * 1000
 
+# Run helper subprocesses without console windows and below normal priority so WASAPI audio is never starved.
+_SUBPROC_FLAGS = (0x08000000 | 0x00004000) if os.name == "nt" else 0
+
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS = set()
+_WHICH_LOCK = threading.Lock()
+_WHICH_CACHE = {}  # name -> (path, expires_monotonic)
+
+
+def _which_cached(name: str, ttl: float = 60.0) -> str:
+    now = time.monotonic()
+    with _WHICH_LOCK:
+        hit = _WHICH_CACHE.get(name)
+        if hit and now < hit[1]:
+            return hit[0]
+    found = shutil.which(name) or ""
+    with _WHICH_LOCK:
+        _WHICH_CACHE[name] = (found, now + ttl)
+    return found
 
 
 def _track_proc(p):
@@ -71,6 +90,77 @@ def _untrack_proc(p):
         _ACTIVE_PROCS.discard(p)
 
 
+def _run_tracked_proc(cmd: list, timeout: float = 45.0, capture_output: bool = True):
+    """Runs a subprocess tracked in _ACTIVE_PROCS with guaranteed kill+reap on timeout or shutdown."""
+    stdout_dst = subprocess.PIPE if capture_output else subprocess.DEVNULL
+    stderr_dst = subprocess.PIPE if capture_output else subprocess.DEVNULL
+    proc = subprocess.Popen(cmd, stdout=stdout_dst, stderr=stderr_dst, creationflags=_SUBPROC_FLAGS)
+    _track_proc(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out or b"", err or b"")
+    except Exception:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+        except Exception:
+            pass
+        raise
+    finally:
+        _untrack_proc(proc)
+
+
+def _safe_urlopen(url_or_req, allowed_suffixes=None, exact_hosts=None, timeout: float = 8.0, headers: dict = None):
+    """Opens an HTTPS URL while validating both the initial host and every HTTP redirect target against an allowlist."""
+    import urllib.request
+
+    def _host_ok(raw_url: str) -> bool:
+        try:
+            u = urllib.parse.urlparse(raw_url)
+            if u.scheme != "https":
+                return False
+            h = (u.hostname or "").lower()
+            if not h:
+                return False
+            if exact_hosts and h in exact_hosts:
+                return True
+            if allowed_suffixes and any(h == suf.lstrip(".") or h.endswith(suf) for suf in allowed_suffixes):
+                return True
+            return (allowed_suffixes is None and exact_hosts is None)
+        except Exception:
+            return False
+
+    init_url = url_or_req.full_url if isinstance(url_or_req, urllib.request.Request) else str(url_or_req)
+    if not _host_ok(init_url):
+        raise ValueError(f"Blocked disallowed URL host: {init_url}")
+
+    class _StrictRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+            abs_url = urllib.parse.urljoin(req.full_url, newurl)
+            if not _host_ok(abs_url):
+                raise ValueError(f"Blocked redirect to disallowed host: {abs_url}")
+            return super().redirect_request(req, fp, code, msg, hdrs, abs_url)
+
+    req_obj = url_or_req if isinstance(url_or_req, urllib.request.Request) else urllib.request.Request(
+        init_url, headers=headers or {"User-Agent": SAFARI_UA}
+    )
+    opener = urllib.request.build_opener(_StrictRedirectHandler())
+    return opener.open(req_obj, timeout=timeout)
+
+
+def _trim_working_set():
+    """Returns idle heap pages to the OS after large transient work (Windows)."""
+    gc.collect()
+    if os.name == "nt":
+        try:
+            _kernel32.SetProcessWorkingSetSize(
+                ctypes.c_void_p(-1), ctypes.c_size_t(-1), ctypes.c_size_t(-1)
+            )
+        except Exception:
+            pass
+
+
 def kill_all_subprocesses():
     with _ACTIVE_PROCS_LOCK:
         procs = list(_ACTIVE_PROCS)
@@ -79,6 +169,7 @@ def kill_all_subprocesses():
         try:
             if p.poll() is None:
                 p.kill()
+                p.wait(timeout=2)
         except Exception:
             pass
 
@@ -146,6 +237,8 @@ if os.name == "nt":
     _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+    _kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
     CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 
@@ -222,10 +315,10 @@ _CREDS_CACHE = None  # None | (username, configured)
 
 
 def load_credentials():
+    global _CREDS_CACHE
     path = get_creds_path()
     if not os.path.isfile(path):
         with _CREDS_LOCK:
-            global _CREDS_CACHE
             _CREDS_CACHE = ("", False)
         return None, None
     try:
@@ -233,6 +326,8 @@ def load_credentials():
             data = json.load(f)
         user = (data.get("username") or "").strip()
         if not user:
+            with _CREDS_LOCK:
+                _CREDS_CACHE = ("", False)
             return None, None
         pw = ""
         if sys.platform == "darwin" and data.get("keychain"):
@@ -245,11 +340,15 @@ def load_credentials():
         else:
             pw = unprotect_secret_str(data.get("dpapi_b64") or "")
         if not pw:
+            with _CREDS_LOCK:
+                _CREDS_CACHE = ("", False)
             return None, None
         with _CREDS_LOCK:
             _CREDS_CACHE = (user, True)
         return user, pw
     except Exception:
+        with _CREDS_LOCK:
+            _CREDS_CACHE = ("", False)
         return None, None
 
 
@@ -384,8 +483,8 @@ def build_search_query(artist: str, title: str, include_artist: bool = True) -> 
     text = f"{artist} {clean}" if (include_artist and artist) else clean
     words = []
     for w in text.split():
-        if "'" in w or "\u2019" in w:
-            continue
+        # Strip apostrophes instead of dropping contractions like "Don't" or "I'm"
+        w = w.replace("'", "").replace("\u2019", "")
         trimmed = "".join(ch for ch in w if ch.isalnum())
         if trimmed:
             words.append(trimmed)
@@ -405,7 +504,8 @@ def safe_filename(artist: str, title: str, ext: str = "flac") -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "-", cleaned).strip(" .")
     if not cleaned:
         cleaned = "Track"
-    if cleaned.upper() in _WIN_RESERVED_NAMES:
+    # Windows reserves base names even with dotted suffixes (e.g. CON.foo.flac)
+    if cleaned.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
         cleaned = "_" + cleaned
     if len(cleaned) > 150:
         cleaned = cleaned[:150].rstrip(" .")
@@ -670,20 +770,30 @@ class SLReader:
 
 def sl_read_exact(sock: socket.socket, n: int, stop_fn) -> bytes:
     chunks = bytearray()
-    while len(chunks) < n:
-        if stop_fn():
-            return b""
-        try:
-            r, _, _ = select.select([sock], [], [], 0.25)
-            if not r:
-                continue
-            part = sock.recv(n - len(chunks))
-            if not part:
+    prev_to = sock.gettimeout()
+    try:
+        sock.settimeout(0.25)
+    except OSError:
+        return b""
+    try:
+        while len(chunks) < n:
+            if stop_fn():
                 return b""
-            chunks.extend(part)
-        except (OSError, ValueError):
-            return b""
-    return bytes(chunks)
+            try:
+                part = sock.recv(n - len(chunks))
+                if not part:
+                    return b""
+                chunks.extend(part)
+            except socket.timeout:
+                continue
+            except (OSError, ValueError):
+                return b""
+        return bytes(chunks)
+    finally:
+        try:
+            sock.settimeout(prev_to)
+        except OSError:
+            pass
 
 
 def sl_read_frame(sock: socket.socket, stop_fn) -> bytes:
@@ -708,6 +818,7 @@ class PendingTransfer:
         self.transferring = False
         self.reason = ""
         self.deadline = deadline
+        self.done_ev = threading.Event()
 
 
 class SoulseekSession:
@@ -832,7 +943,9 @@ class SoulseekSession:
         is_file = (ptype == "F")
         if not is_file and ptype != "P":
             return
-        if not is_file and not self._peer_slots.acquire(blocking=False):
+        # Reserve semaphore slots for bursty search peers only; never throttle active pending downloads.
+        take_slot = (not is_file) and (self._pending_for(user) is None)
+        if take_slot and not self._peer_slots.acquire(blocking=False):
             return
 
         def worker():
@@ -859,7 +972,7 @@ class SoulseekSession:
                     except OSError:
                         pass
             finally:
-                if not is_file:
+                if take_slot:
                     self._peer_slots.release()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -869,11 +982,15 @@ class SoulseekSession:
             return self._pending.get(user)
 
     def _finish_pending(self, user: str, state: int, reason: str = ""):
+        ev = None
         with self._lock:
             p = self._pending.get(user)
             if p and p.state < 2:
                 p.state = state
                 p.reason = reason
+                ev = p.done_ev
+        if ev is not None:
+            ev.set()
 
     def _peer_loop(self, sock: socket.socket, user: str, search_only: bool):
         limit = time.monotonic() + 12.0
@@ -938,6 +1055,7 @@ class SoulseekSession:
             pass
 
     def _parse_search_response(self, packed: bytes):
+        import zlib
         try:
             decomp = zlib.decompressobj()
             data = decomp.decompress(packed, 8 * 1024 * 1024)
@@ -1073,19 +1191,20 @@ class SoulseekSession:
         last_report = 0.0
         failure = ""
         try:
+            sock.settimeout(0.5)
             with open(part_path, "wb") as fh:
                 while received < expected:
                     if self.stopped():
                         failure = "Cancelled."
                         break
-                    r, _, _ = select.select([sock], [], [], 0.5)
-                    if not r:
+                    want = min(65536, expected - received)
+                    try:
+                        chunk = sock.recv(want)
+                    except socket.timeout:
                         if time.monotonic() - last_byte > STALL_SECONDS:
                             failure = "Transfer stalled (timeout)."
                             break
                         continue
-                    want = min(65536, expected - received)
-                    chunk = sock.recv(want)
                     if not chunk:
                         failure = "Peer closed the transfer early."
                         break
@@ -1165,6 +1284,14 @@ class SoulseekSession:
             except OSError:
                 failure = f"Could not reach {cand.username} (firewalled)."
 
+        # If the peer closed its P control socket while the separate F file socket is still streaming, wait for F to finish.
+        while not self.stopped():
+            with self._lock:
+                still_xfer = (p.transferring and p.state < 2)
+            if not still_xfer:
+                break
+            p.done_ev.wait(timeout=0.5)
+
         with self._lock:
             state = p.state
             reason = p.reason
@@ -1199,10 +1326,13 @@ def disk_space_stats(force: bool = False) -> dict:
     d = get_lossless_dir()
     used_bytes = 0
     try:
-        for fn in os.listdir(d):
-            p = os.path.join(d, fn)
-            if os.path.isfile(p):
-                used_bytes += os.path.getsize(p)
+        with os.scandir(d) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        used_bytes += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass
     except OSError:
         pass
     try:
@@ -1235,12 +1365,15 @@ SAFARI_UA = (
 
 
 class AppleMotionResolver:
+    APPLE_HOSTS = (".apple.com", ".mzstatic.com")
+
     def __init__(self):
         self._lock = threading.Lock()
+        self._token_fetch_lock = threading.Lock()
         self._token = ""
         self._token_exp = 0.0
         self._cache = {}
-        self._load_disk_cache()
+        self._disk_loaded = False
 
     def _cache_path(self):
         return os.path.join(get_config_dir(), "motion_cache.json")
@@ -1248,13 +1381,22 @@ class AppleMotionResolver:
     def _token_path(self):
         return os.path.join(get_config_dir(), "apple_token.json")
 
+    def _ensure_disk_loaded(self):
+        with self._lock:
+            if self._disk_loaded:
+                return
+            self._disk_loaded = True
+        self._load_disk_cache()
+
     def _load_disk_cache(self):
+        tok, tok_exp = "", 0.0
+        loaded_cache = {}
         try:
             if os.path.isfile(self._token_path()):
                 with open(self._token_path(), "r", encoding="utf-8") as f:
                     td = json.load(f)
-                self._token = td.get("token") or ""
-                self._token_exp = float(td.get("exp") or 0.0)
+                tok = td.get("token") or ""
+                tok_exp = float(td.get("exp") or 0.0)
         except Exception:
             pass
         try:
@@ -1269,9 +1411,16 @@ class AppleMotionResolver:
                     has_hit = bool(v.get("squareMp4") or v.get("tallMp4") or v.get("hdCover"))
                     ttl = 7 * 86400 if has_hit else 600
                     if age < ttl:
-                        self._cache[k] = v
+                        loaded_cache[k] = v
         except Exception:
             pass
+        with self._lock:
+            if not self._token and tok:
+                self._token = tok
+                self._token_exp = tok_exp
+            if loaded_cache:
+                loaded_cache.update(self._cache)
+                self._cache = loaded_cache
 
     def _save_cache(self):
         try:
@@ -1282,36 +1431,41 @@ class AppleMotionResolver:
             pass
 
     def _get_token(self, force_refresh: bool = False) -> str:
+        self._ensure_disk_loaded()
         with self._lock:
             if not force_refresh and self._token and (self._token_exp - time.time()) > 3600:
                 return self._token
-        try:
-            req = urllib.request.Request("https://music.apple.com/us/browse", headers={"User-Agent": SAFARI_UA})
-            with urllib.request.urlopen(req, timeout=8) as r:
-                html = r.read().decode("utf-8", "ignore")
-            m = re.search(r'/assets/index[^"\'<>\s]+\.js', html)
-            if not m:
+        # Serialize cold-start fetches so concurrent requests do not stampede music.apple.com.
+        with self._token_fetch_lock:
+            with self._lock:
+                if not force_refresh and self._token and (self._token_exp - time.time()) > 3600:
+                    return self._token
+            try:
+                with _safe_urlopen("https://music.apple.com/us/browse", allowed_suffixes=self.APPLE_HOSTS, timeout=8) as r:
+                    html = r.read(2 * 1024 * 1024).decode("utf-8", "ignore")
+                m = re.search(r'/assets/index[^"\'<>\s]+\.js', html)
+                if not m:
+                    return ""
+                js_url = urllib.parse.urljoin("https://music.apple.com", m.group(0))
+                with _safe_urlopen(js_url, allowed_suffixes=self.APPLE_HOSTS, timeout=10) as r:
+                    js = r.read(16 * 1024 * 1024).decode("utf-8", "ignore")
+                for t in re.findall(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", js):
+                    p = t.split(".")[1]
+                    p += "=" * (-len(p) % 4)
+                    try:
+                        claims = json.loads(base64.urlsafe_b64decode(p))
+                        if claims.get("iss") == "AMPWebPlay":
+                            exp = float(claims.get("exp") or (time.time() + 86400 * 30))
+                            with self._lock:
+                                self._token = t
+                                self._token_exp = exp
+                            _write_json_atomic(self._token_path(), {"token": t, "exp": exp})
+                            return t
+                    except Exception:
+                        continue
+            except Exception:
                 return ""
-            js_url = urllib.parse.urljoin("https://music.apple.com", m.group(0))
-            with urllib.request.urlopen(urllib.request.Request(js_url, headers={"User-Agent": SAFARI_UA}), timeout=10) as r:
-                js = r.read().decode("utf-8", "ignore")
-            for t in re.findall(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", js):
-                p = t.split(".")[1]
-                p += "=" * (-len(p) % 4)
-                try:
-                    claims = json.loads(base64.urlsafe_b64decode(p))
-                    if claims.get("iss") == "AMPWebPlay":
-                        exp = float(claims.get("exp") or (time.time() + 86400 * 30))
-                        with self._lock:
-                            self._token = t
-                            self._token_exp = exp
-                        _write_json_atomic(self._token_path(), {"token": t, "exp": exp})
-                        return t
-                except Exception:
-                    continue
-        except Exception:
             return ""
-        return ""
 
     @staticmethod
     def _is_safe_https_apple(u: str) -> bool:
@@ -1327,8 +1481,8 @@ class AppleMotionResolver:
         if not cls._is_safe_https_apple(m3u8_url):
             return ""
         try:
-            with urllib.request.urlopen(urllib.request.Request(m3u8_url, headers={"User-Agent": SAFARI_UA}), timeout=7) as r:
-                master = r.read().decode("utf-8", "ignore")
+            with _safe_urlopen(m3u8_url, allowed_suffixes=cls.APPLE_HOSTS, timeout=7) as r:
+                master = r.read(512 * 1024).decode("utf-8", "ignore")
             lines = [ln.strip() for ln in master.splitlines() if ln.strip()]
 
             def pick(limit_w: int):
@@ -1354,12 +1508,14 @@ class AppleMotionResolver:
             sub_url = urllib.parse.urljoin(m3u8_url, best_rel)
             if not cls._is_safe_https_apple(sub_url):
                 return ""
-            with urllib.request.urlopen(urllib.request.Request(sub_url, headers={"User-Agent": SAFARI_UA}), timeout=7) as r:
-                media = r.read().decode("utf-8", "ignore")
-            uris = re.findall(r'URI="([^"]+)"', media) + [
-                ln.strip() for ln in media.splitlines() if ln.strip() and not ln.startswith("#")
-            ]
-            uniq = list(dict.fromkeys(uris))
+            with _safe_urlopen(sub_url, allowed_suffixes=cls.APPLE_HOSTS, timeout=7) as r:
+                media = r.read(512 * 1024).decode("utf-8", "ignore")
+            map_uris = re.findall(r'#EXT-X-MAP:[^\n]*URI="([^"]+)"', media)
+            seg_uris = [ln.strip() for ln in media.splitlines() if ln.strip() and not ln.startswith("#")]
+            uniq = list(dict.fromkeys(map_uris + seg_uris))
+            # Multi-segment fMP4 playlists (separate init segment + media chunks) must be passed to FFmpeg as .m3u8.
+            if map_uris and len(uniq) > 1:
+                return sub_url
             if uniq:
                 final_u = urllib.parse.urljoin(sub_url, uniq[0])
                 return final_u if cls._is_safe_https_apple(final_u) else ""
@@ -1379,10 +1535,11 @@ class AppleMotionResolver:
         out = dict(res)
         sq = out.get("squareMp4") or ""
         tl = out.get("tallMp4") or sq
+        port = ACTIVE_PORT
         if WEBM_CACHE.available():
             if sq:
-                out["squareWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(sq, safe='')}&size=1080"
-                out["hudStripUrl"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/hud-frames?url={urllib.parse.quote(sq, safe='')}"
+                out["squareWebm"] = f"http://127.0.0.1:{port}/artwork/video?url={urllib.parse.quote(sq, safe='')}&size=1080"
+                out["hudStripUrl"] = f"http://127.0.0.1:{port}/artwork/hud-frames?url={urllib.parse.quote(sq, safe='')}"
                 if prewarm_hud:
                     WEBM_CACHE.prewarm_async(sq, 1080)
                     WEBM_CACHE.prewarm_hud_async(sq)
@@ -1391,7 +1548,7 @@ class AppleMotionResolver:
                 out["hudStripUrl"] = ""
             if tl:
                 # Blurred backdrop only needs 360px (encodes in ~0.4s and looks identical after blur(58px)!)
-                out["tallWebm"] = f"http://127.0.0.1:{DEFAULT_PORT}/artwork/video?url={urllib.parse.quote(tl, safe='')}&size=360"
+                out["tallWebm"] = f"http://127.0.0.1:{port}/artwork/video?url={urllib.parse.quote(tl, safe='')}&size=360"
                 if prewarm_hud:
                     WEBM_CACHE.prewarm_async(tl, 360)
             else:
@@ -1403,6 +1560,10 @@ class AppleMotionResolver:
         return out
 
     def resolve(self, artist: str, album: str, title: str, prefetch: bool = False) -> dict:
+        import urllib.error
+        import urllib.request
+
+        self._ensure_disk_loaded()
         key = f"{self._plain(artist)}||{self._plain(album or title)}"
         with self._lock:
             hit = self._cache.get(key)
@@ -1414,7 +1575,7 @@ class AppleMotionResolver:
         res = {"squareMp4": "", "tallMp4": "", "hdCover": "", "source": "", "at": time.time()}
         tok = self._get_token()
         retried_auth = False
-        had_net_error = False
+        had_net_error = (not tok) and bool(artist or album or title)
         if tok and (artist or album or title):
             lead_artist = (artist or "").split(",")[0].strip()
             wanted_a = self._plain(lead_artist)
@@ -1447,8 +1608,8 @@ class AppleMotionResolver:
                             req = urllib.request.Request(
                                 u, headers={"Authorization": "Bearer " + tok, "Origin": "https://music.apple.com", "User-Agent": SAFARI_UA}
                             )
-                            with urllib.request.urlopen(req, timeout=7) as resp:
-                                data = json.loads(resp.read().decode("utf-8"))
+                            with _safe_urlopen(req, allowed_suffixes=self.APPLE_HOSTS, timeout=7) as resp:
+                                data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
                             albs = data.get("results", {}).get("albums", {}).get("data", [])
                             chosen = None
                             for entry in albs:
@@ -1510,9 +1671,8 @@ class AppleMotionResolver:
         if not res["hdCover"] and (artist or title):
             try:
                 qs = urllib.parse.urlencode({"q": f"{artist} {title}".strip(), "limit": "3"})
-                req = urllib.request.Request(f"https://api.deezer.com/search?{qs}", headers={"User-Agent": SAFARI_UA})
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    d = json.loads(resp.read().decode("utf-8"))
+                with _safe_urlopen(f"https://api.deezer.com/search?{qs}", exact_hosts=("api.deezer.com",), timeout=5) as resp:
+                    d = json.loads(resp.read(1024 * 1024).decode("utf-8"))
                 cov = (d.get("data") or [{}])[0].get("album", {}).get("cover_xl") or ""
                 if cov:
                     res["hdCover"] = cov
@@ -1537,18 +1697,20 @@ class MotionWebmCache:
     ALLOWED_HOSTS = (".apple.com", ".mzstatic.com", ".scdn.co", ".spotifycdn.com", ".deezer.com")
 
     def __init__(self):
-        self._ffmpeg = self._find_ffmpeg()
+        self._ffmpeg = ""
+        self._ffmpeg_checked_at = 0.0
         self._dir = os.path.join(get_config_dir(), "motion_webm")
         self._hud_dir = os.path.join(get_config_dir(), "motion_hud")
         os.makedirs(self._dir, exist_ok=True)
         os.makedirs(self._hud_dir, exist_ok=True)
-        self._locks = {}
+        self._locks = weakref.WeakValueDictionary()
         self._meta_lock = threading.Lock()
         self._transcode_sem = threading.Semaphore(2)
+        self._prewarm_sem = threading.Semaphore(4)
 
     @staticmethod
     def _find_ffmpeg() -> str:
-        p = shutil.which("ffmpeg")
+        p = _which_cached("ffmpeg", ttl=60.0)
         if p:
             return p
         candidates = [
@@ -1564,8 +1726,10 @@ class MotionWebmCache:
         return ""
 
     def available(self) -> bool:
-        if not self._ffmpeg:
+        now = time.monotonic()
+        if not self._ffmpeg and (now - self._ffmpeg_checked_at) >= 60.0:
             self._ffmpeg = self._find_ffmpeg()
+            self._ffmpeg_checked_at = now
         return bool(self._ffmpeg)
 
     def _is_allowed_url(self, url: str) -> bool:
@@ -1574,18 +1738,12 @@ class MotionWebmCache:
             if u.scheme != "https":
                 return False
             host = (u.hostname or "").lower()
-            return any(host.endswith(suf) for suf in self.ALLOWED_HOSTS)
+            return any(host == suf.lstrip(".") or host.endswith(suf) for suf in self.ALLOWED_HOSTS)
         except Exception:
             return False
 
     def _key_lock(self, key: str) -> threading.Lock:
         with self._meta_lock:
-            if len(self._locks) > 256:
-                for k in list(self._locks.keys()):
-                    if k != key and not self._locks[k].locked():
-                        self._locks.pop(k, None)
-                        if len(self._locks) <= 128:
-                            break
             lk = self._locks.get(key)
             if lk is None:
                 lk = threading.Lock()
@@ -1596,13 +1754,16 @@ class MotionWebmCache:
         try:
             entries = []
             total = 0
-            for fn in os.listdir(directory):
-                if not fn.endswith(ext):
-                    continue
-                fp = os.path.join(directory, fn)
-                st = os.stat(fp)
-                entries.append((st.st_mtime, st.st_size, fp))
-                total += st.st_size
+            with os.scandir(directory) as it:
+                for de in it:
+                    if not de.name.endswith(ext):
+                        continue
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                        entries.append((st.st_mtime, st.st_size, de.path))
+                        total += st.st_size
+                    except OSError:
+                        pass
             if total <= max_bytes:
                 return
             entries.sort()
@@ -1641,9 +1802,11 @@ class MotionWebmCache:
     def _build_vp8_cmd(self, url: str, size: int, dest: str) -> list:
         br = "1200k" if size <= 480 else "3000k"
         mr = "1600k" if size <= 480 else "3800k"
+        n_threads = str(min(4, max(2, (os.cpu_count() or 4) // 2)))
+        proto = "hls,https,tls,tcp,crypto" if ".m3u8" in url.lower() else "https,tls,tcp"
         return [
             self._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-protocol_whitelist", "https,tls,tcp",
+            "-protocol_whitelist", proto,
             "-rw_timeout", "15000000",
             "-user_agent", SAFARI_UA,
             "-i", url,
@@ -1651,7 +1814,7 @@ class MotionWebmCache:
             "-vf", f"scale='min({size},iw)':-2:flags=fast_bilinear",
             "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "16", "-slices", "4",
             "-b:v", br, "-maxrate", mr, "-bufsize", "2400k",
-            "-g", "30", "-threads", "6",
+            "-g", "30", "-threads", n_threads,
             "-f", "webm", "-cluster_size_limit", "131072", "-cluster_time_limit", "500",
             dest,
         ]
@@ -1670,54 +1833,61 @@ class MotionWebmCache:
             if cached:
                 return cached
             with self._transcode_sem:
-                tmp_path = os.path.join(self._dir, f"{key}.{os.getpid()}.tmp.webm")
+                tmp_path = os.path.join(self._dir, f"{key}.{os.getpid()}.{threading.get_ident()}.tmp.webm")
                 cmd = self._build_vp8_cmd(url, size, tmp_path)
                 try:
-                    creationflags = 0x08000000 if os.name == "nt" else 0
-                    res = subprocess.run(cmd, capture_output=True, timeout=50, creationflags=creationflags)
+                    res = _run_tracked_proc(cmd, timeout=50, capture_output=False)
                     if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 4096:
                         os.replace(tmp_path, out_path)
                         self._prune_cache()
                         return out_path
                 except Exception:
                     pass
-                try:
+                finally:
                     if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
                 return ""
 
-    def stream_and_cache_webm(self, url: str, size: int, chunk_cb) -> bool:
-        """Streams live FFmpeg VP8 WebM chunks directly to Chromium <video> while caching to disk."""
+    def stream_and_cache_webm(self, url: str, size: int, chunk_cb) -> str:
+        """Streams live FFmpeg VP8 WebM chunks directly to Chromium <video> while caching to disk.
+        Returns 'ok' on success, 'busy' if another worker owns this key (caller may wait via ensure_webm), or 'error'."""
         if not self.available() or not self._is_allowed_url(url):
-            return False
+            return "error"
         size, key, out_path = self._webm_key_and_path(url, size)
         lk = self._key_lock(key)
         if not lk.acquire(blocking=False):
-            return False
-        tmp_path = os.path.join(self._dir, f"{key}.{os.getpid()}.stream.webm")
+            return "busy"
+        tmp_path = os.path.join(self._dir, f"{key}.{os.getpid()}.{threading.get_ident()}.stream.webm")
         proc = None
+        watchdog = None
         total = 0
         ok_disk = False
         acquired_sem = False
         try:
             if os.path.isfile(out_path) and os.path.getsize(out_path) > 4096:
-                return False
+                return "busy"
             acquired_sem = self._transcode_sem.acquire(timeout=20.0)
             if not acquired_sem:
-                return False
+                return "busy"
             cmd = self._build_vp8_cmd(url, size, "pipe:1")
-            creationflags = 0x08000000 if os.name == "nt" else 0
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=creationflags)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_SUBPROC_FLAGS)
             _track_proc(proc)
-            deadline = time.monotonic() + 45.0
+            # Watchdog timer kills FFmpeg even if stdout.read() blocks on stalled remote TLS sockets.
+            def _kill_timed_out():
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                except Exception:
+                    pass
+            watchdog = threading.Timer(45.0, _kill_timed_out)
+            watchdog.daemon = True
+            watchdog.start()
             client_alive = True
             with open(tmp_path, "wb") as f:
                 while True:
-                    if time.monotonic() > deadline:
-                        proc.kill()
-                        return False
                     chunk = proc.stdout.read(32768)
                     if not chunk:
                         break
@@ -1733,22 +1903,29 @@ class MotionWebmCache:
                 os.replace(tmp_path, out_path)
                 self._prune_cache()
                 ok_disk = True
-                return True
-            return False
+                return "ok"
+            return "error"
         except Exception:
             if proc and proc.poll() is None:
                 try:
                     proc.kill()
+                    proc.wait(timeout=3)
                 except Exception:
                     pass
-            return False
+            return "error"
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             if proc is not None:
-                _untrack_proc(proc)
-            if not ok_disk:
                 try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
+                    if proc.stdout:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+                _untrack_proc(proc)
+            if not ok_disk and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
                 except OSError:
                     pass
             if acquired_sem:
@@ -1758,7 +1935,14 @@ class MotionWebmCache:
     def prewarm_hud_async(self, url: str):
         if not self.available() or not self._is_allowed_url(url):
             return
-        threading.Thread(target=self.ensure_hud_strip, args=(url,), daemon=True).start()
+        if not self._prewarm_sem.acquire(blocking=False):
+            return
+        def _run():
+            try:
+                self.ensure_hud_strip(url)
+            finally:
+                self._prewarm_sem.release()
+        threading.Thread(target=_run, daemon=True).start()
 
     def ensure_hud_strip(self, url: str) -> str:
         """Extracts a 64x64 12fps 120-frame vertical PNG filmstrip for native Win32 GDI+ Mini-HUD."""
@@ -1774,10 +1958,11 @@ class MotionWebmCache:
             if os.path.isfile(out_path) and os.path.getsize(out_path) > 4096:
                 return out_path
             with self._transcode_sem:
-                tmp_path = os.path.join(self._hud_dir, f"{key}.{os.getpid()}.tmp.png")
+                tmp_path = os.path.join(self._hud_dir, f"{key}.{os.getpid()}.{threading.get_ident()}.tmp.png")
+                proto = "hls,https,tls,tcp,crypto" if ".m3u8" in url.lower() else "https,tls,tcp"
                 cmd = [
                     self._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                    "-protocol_whitelist", "https,tls,tcp",
+                    "-protocol_whitelist", proto,
                     "-rw_timeout", "15000000",
                     "-user_agent", SAFARI_UA,
                     "-stream_loop", "-1", "-t", "10",
@@ -1788,25 +1973,32 @@ class MotionWebmCache:
                     tmp_path,
                 ]
                 try:
-                    creationflags = 0x08000000 if os.name == "nt" else 0
-                    res = subprocess.run(cmd, capture_output=True, timeout=35, creationflags=creationflags)
+                    res = _run_tracked_proc(cmd, timeout=35, capture_output=False)
                     if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 4096:
                         os.replace(tmp_path, out_path)
                         self._prune_cache()
                         return out_path
                 except Exception:
                     pass
-                try:
+                finally:
                     if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
                 return ""
 
     def prewarm_async(self, url: str, size: int = 1080):
         if not self.available() or not self._is_allowed_url(url):
             return
-        threading.Thread(target=self.ensure_webm, args=(url, size), daemon=True).start()
+        if not self._prewarm_sem.acquire(blocking=False):
+            return
+        def _run():
+            try:
+                self.ensure_webm(url, size)
+            finally:
+                self._prewarm_sem.release()
+        threading.Thread(target=_run, daemon=True).start()
 
 
 WEBM_CACHE = MotionWebmCache()
@@ -1914,6 +2106,8 @@ def offline_romanize(text: str) -> str:
 
 
 def _google_translate_request(text: str, target_lang: str):
+    import urllib.request
+
     form = urllib.parse.urlencode([
         ("client", "gtx"),
         ("sl", "auto"),
@@ -1927,8 +2121,8 @@ def _google_translate_request(text: str, target_lang: str):
         data=form,
         headers={"User-Agent": SAFARI_UA, "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
     )
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        data = json.loads(resp.read().decode("utf-8", "ignore"))
+    with _safe_urlopen(req, exact_hosts=("translate.googleapis.com",), timeout=8) as resp:
+        data = json.loads(resp.read(1024 * 1024).decode("utf-8", "ignore"))
     blocks = data[0] if isinstance(data, list) and data else []
     tr_full = "".join(b[0] for b in blocks if isinstance(b, list) and len(b) > 0 and isinstance(b[0], str))
     rm_full = "".join(b[3] for b in blocks if isinstance(b, list) and len(b) >= 4 and isinstance(b[3], str) and b[3].strip())
@@ -2003,6 +2197,8 @@ def rgb_to_hue_xy(r: int, g: int, b: int):
 
 
 def is_valid_lan_ip(host: str) -> bool:
+    import ipaddress
+
     h = (host or "").strip()
     if not h:
         return True
@@ -2021,6 +2217,7 @@ class RgbBridge:
         self._cv = threading.Condition(self._lock)
         self._pending = None
         self._worker_started = False
+        self._conns = {}  # (tag, host) -> persistent HTTPConnection
         self.cfg = {
             "enabled": False,
             "mode": "cover",
@@ -2095,41 +2292,37 @@ class RgbBridge:
             self._ensure_worker()
             self._cv.notify()
 
+    def _http_send_keepalive(self, tag: str, host: str, method: str, path: str, body: bytes):
+        import http.client
+
+        key = (tag, host)
+        for _attempt in range(2):
+            conn = self._conns.get(key)
+            if conn is None:
+                conn = http.client.HTTPConnection(host, 80, timeout=1.2)
+                self._conns[key] = conn
+            try:
+                conn.request(method, path, body, {"Content-Type": "application/json", "Connection": "keep-alive"})
+                conn.getresponse().read()
+                return
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._conns.pop(key, None)
+
     def _dispatch(self, c: dict, r: int, g: int, b: int):
         wled = str(c.get("wledIp") or "").strip()
         if wled and is_valid_lan_ip(wled):
-            conn = None
-            try:
-                conn = http.client.HTTPConnection(wled, 80, timeout=1.2)
-                body = json.dumps({"on": True, "bri": 210, "seg": [{"col": [[r, g, b]]}]}).encode("utf-8")
-                conn.request("POST", "/json/state", body, {"Content-Type": "application/json"})
-                conn.getresponse().read()
-            except Exception:
-                pass
-            finally:
-                if conn:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+            body = json.dumps({"on": True, "bri": 210, "seg": [{"col": [[r, g, b]]}]}).encode("utf-8")
+            self._http_send_keepalive("wled", wled, "POST", "/json/state", body)
         hue_ip = str(c.get("hueIp") or "").strip()
         hue_key = str(c.get("hueKey") or "").strip()
         if hue_ip and hue_key and is_valid_lan_ip(hue_ip) and re.fullmatch(r"[A-Za-z0-9_-]{8,64}", hue_key):
-            conn = None
-            try:
-                conn = http.client.HTTPConnection(hue_ip, 80, timeout=1.2)
-                xy = rgb_to_hue_xy(r, g, b)
-                body = json.dumps({"on": True, "xy": xy, "bri": 200, "transitiontime": 2}).encode("utf-8")
-                conn.request("PUT", f"/api/{hue_key}/groups/0/action", body, {"Content-Type": "application/json"})
-                conn.getresponse().read()
-            except Exception:
-                pass
-            finally:
-                if conn:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+            xy = rgb_to_hue_xy(r, g, b)
+            body = json.dumps({"on": True, "xy": xy, "bri": 200, "transitiontime": 2}).encode("utf-8")
+            self._http_send_keepalive("hue", hue_ip, "PUT", f"/api/{hue_key}/groups/0/action", body)
         orgb = str(c.get("openRgbHost") or "").strip()
         if orgb and is_valid_lan_ip(orgb):
             try:
@@ -2177,7 +2370,7 @@ def _fft_radix2(buf: list):
 
 
 def _read_mono_pcm_slice(path: str, max_sec: float = 12.0, start_sec: float = 20.0):
-    """Decodes a mid-track mono float32 slice at 44100 Hz via FFmpeg (or pure-Python WAV fallback)."""
+    """Decodes a mid-track mono float32 slice at 44100 Hz into a compact array('f') (~4 MB vs ~40 MB Python list)."""
     sr = 44100
     if WEBM_CACHE.available():
         cmd = [
@@ -2185,18 +2378,22 @@ def _read_mono_pcm_slice(path: str, max_sec: float = 12.0, start_sec: float = 20
             "-ss", f"{max(0.0, start_sec):.1f}", "-t", f"{max_sec:.1f}",
             "-i", path, "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1",
         ]
-        creationflags = 0x08000000 if os.name == "nt" else 0
         try:
-            res = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=creationflags)
+            res = _run_tracked_proc(cmd, timeout=20, capture_output=True)
             if res.returncode == 0 and len(res.stdout) >= 4096:
                 cnt = len(res.stdout) // 4
-                return sr, list(struct.unpack(f"<{cnt}f", res.stdout[:cnt * 4]))
+                samples = array.array("f")
+                samples.frombytes(res.stdout[:cnt * 4])
+                if sys.byteorder != "little":
+                    samples.byteswap()
+                return sr, samples
             # Retry from start_sec=0 for short tracks
             if start_sec > 0.0:
                 return _read_mono_pcm_slice(path, max_sec, 0.0)
         except Exception:
             pass
     if path.lower().endswith(".wav"):
+        import wave
         try:
             with wave.open(path, "rb") as w:
                 sr = w.getframerate()
@@ -2208,12 +2405,15 @@ def _read_mono_pcm_slice(path: str, max_sec: float = 12.0, start_sec: float = 20
                 take = int(min(total - off, max_sec * sr))
                 raw = w.readframes(take)
                 if sw == 2 and take > 0:
-                    vals = struct.unpack(f"<{len(raw) // 2}h", raw)
-                    mono = [vals[i] / 32768.0 for i in range(0, len(vals), ch)]
+                    pcm16 = array.array("h")
+                    pcm16.frombytes(raw[: (len(raw) // 2) * 2])
+                    if sys.byteorder != "little":
+                        pcm16.byteswap()
+                    mono = array.array("f", (pcm16[i] / 32768.0 for i in range(0, len(pcm16), ch)))
                     return sr, mono
         except Exception:
             pass
-    return sr, []
+    return sr, array.array("f")
 
 
 def _resolve_lossless_file(name: str) -> str:
@@ -2395,19 +2595,16 @@ def tag_lossless_file(filename: str, title: str, artist: str, album: str, year: 
     cover_tmp = ""
     if cover_url:
         try:
-            u = urllib.parse.urlparse(cover_url)
-            if u.scheme == "https" and any((u.hostname or "").lower().endswith(h) for h in MotionWebmCache.ALLOWED_HOSTS):
-                req = urllib.request.Request(cover_url, headers={"User-Agent": SAFARI_UA})
-                with urllib.request.urlopen(req, timeout=8) as r:
-                    img_bytes = r.read(4 * 1024 * 1024)
-                if len(img_bytes) > 512:
-                    cover_tmp = f"{src}.{os.getpid()}.cover.jpg"
-                    with open(cover_tmp, "wb") as f:
-                        f.write(img_bytes)
+            with _safe_urlopen(cover_url, allowed_suffixes=MotionWebmCache.ALLOWED_HOSTS, timeout=8) as r:
+                img_bytes = r.read(4 * 1024 * 1024)
+            if len(img_bytes) > 512:
+                cover_tmp = f"{src}.{os.getpid()}.{threading.get_ident()}.cover.jpg"
+                with open(cover_tmp, "wb") as f:
+                    f.write(img_bytes)
         except Exception:
             cover_tmp = ""
 
-    tmp_out = f"{src}.{os.getpid()}.tagged{ext}"
+    tmp_out = f"{src}.{os.getpid()}.{threading.get_ident()}.tagged{ext}"
     cmd = [WEBM_CACHE._ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", src]
     if cover_tmp:
         cmd += ["-i", cover_tmp, "-map", "0:a", "-map", "1:v", "-c:a", "copy", "-c:v", "mjpeg",
@@ -2425,8 +2622,7 @@ def tag_lossless_file(filename: str, title: str, artist: str, album: str, year: 
     cmd.append(tmp_out)
 
     try:
-        creationflags = 0x08000000 if os.name == "nt" else 0
-        res = subprocess.run(cmd, capture_output=True, timeout=45, creationflags=creationflags)
+        res = _run_tracked_proc(cmd, timeout=45, capture_output=True)
         if res.returncode == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 4096:
             os.replace(tmp_out, src)
             return {"ok": True, "file": os.path.basename(src), "coverEmbedded": bool(cover_tmp)}
@@ -2462,26 +2658,28 @@ def convert_lossless_file(filename: str, fmt: str = "alac", bitrate: str = "320k
 
     dst = os.path.join(get_exports_dir(), out_name)
     cmd = [WEBM_CACHE._ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", src] + args + [dst]
-    creationflags = 0x08000000 if os.name == "nt" else 0
-    res = subprocess.run(cmd, capture_output=True, timeout=90, creationflags=creationflags)
+    try:
+        res = _run_tracked_proc(cmd, timeout=90, capture_output=True)
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
     if res.returncode == 0 and os.path.isfile(dst):
         return {"ok": True, "file": out_name, "path": dst, "sizeMb": round(os.path.getsize(dst) / 1048576.0, 2)}
     return {"ok": False, "error": (res.stderr.decode("utf-8", "ignore") or "Conversion failed")[:160]}
 
 
 def render_offline_fx(filename: str, opts: dict) -> dict:
-    """C5: Fast offline FFmpeg FX renderer (Slowed+Reverb, Nightcore, Karaoke, Bass, AutoEQ PEQ)."""
+    """Fast offline FFmpeg FX renderer (Slowed+Reverb, Nightcore, Karaoke, Bass, AutoEQ PEQ)."""
     if not WEBM_CACHE.available():
         return {"ok": False, "error": "FFmpeg is required for Offline FX Render"}
     src = _resolve_lossless_file(filename)
     if not src:
         return {"ok": False, "error": "Source lossless file not found"}
 
-    speed = max(0.5, min(1.8, float(opts.get("speed") or 1.0)))
-    pitch_st = max(-12.0, min(12.0, float(opts.get("pitchSemitones") or 0.0)))
+    speed = max(0.5, min(1.8, _safe_float(opts.get("speed"), 1.0)))
+    pitch_st = max(-12.0, min(12.0, _safe_float(opts.get("pitchSemitones"), 0.0)))
     reverb = bool(opts.get("reverb", False))
     karaoke = bool(opts.get("karaoke", False))
-    bass_db = max(-6.0, min(12.0, float(opts.get("bassDb") or 0.0)))
+    bass_db = max(-6.0, min(12.0, _safe_float(opts.get("bassDb"), 0.0)))
     fmt = (opts.get("format") or "flac").lower()
     if fmt not in ("flac", "wav", "mp3"):
         fmt = "flac"
@@ -2489,6 +2687,10 @@ def render_offline_fx(filename: str, opts: dict) -> dict:
     filters = []
     if karaoke:
         filters.append("stereotools=mlev=0.05:slev=1.25")
+    need_44k = (abs(pitch_st) > 0.05) or (abs(speed - 1.0) > 0.01 and bool(opts.get("varispeed", True)))
+    # Normalize input sample rate to 44100 Hz before asetrate so 48/96 kHz FLACs keep exact pitch/speed!
+    if need_44k:
+        filters.append("aresample=44100")
     if abs(pitch_st) > 0.05:
         ratio = 2.0 ** (pitch_st / 12.0)
         filters.append(f"asetrate=44100*{ratio:.6f},aresample=44100")
@@ -2506,11 +2708,12 @@ def render_offline_fx(filename: str, opts: dict) -> dict:
     if abs(bass_db) > 0.2:
         filters.append(f"bass=g={bass_db:.1f}:f=95:w=0.6")
     for b in (opts.get("peqBands") or [])[:10]:
-        if isinstance(b, dict) and b.get("enabled") and abs(float(b.get("gainDb") or 0)) > 0.1:
-            fc = max(20.0, min(18000.0, float(b.get("freqHz") or 1000.0)))
-            g = max(-18.0, min(18.0, float(b.get("gainDb") or 0.0)))
-            q = max(0.2, min(12.0, float(b.get("q") or 1.4)))
-            filters.append(f"equalizer=f={fc:.1f}:t=q:w={q:.2f}:g={g:.2f}")
+        if isinstance(b, dict) and b.get("enabled"):
+            g = max(-18.0, min(18.0, _safe_float(b.get("gainDb"), 0.0)))
+            if abs(g) > 0.1:
+                fc = max(20.0, min(18000.0, _safe_float(b.get("freqHz"), 1000.0)))
+                q = max(0.2, min(12.0, _safe_float(b.get("q"), 1.4)))
+                filters.append(f"equalizer=f={fc:.1f}:t=q:w={q:.2f}:g={g:.2f}")
     if reverb:
         filters.append("aecho=0.8:0.86:55|82|115:0.32|0.24|0.18")
     filters.append("alimiter=limit=0.95")
@@ -2521,14 +2724,16 @@ def render_offline_fx(filename: str, opts: dict) -> dict:
     dst = os.path.join(get_exports_dir(), out_name)
     codec = ["-c:a", "flac"] if fmt == "flac" else (["-c:a", "pcm_s24le"] if fmt == "wav" else ["-c:a", "libmp3lame", "-b:a", "320k"])
     cmd = [WEBM_CACHE._ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-vn", "-af", ",".join(filters)] + codec + [dst]
-    creationflags = 0x08000000 if os.name == "nt" else 0
-    res = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=creationflags)
+    try:
+        res = _run_tracked_proc(cmd, timeout=120, capture_output=True)
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
     if res.returncode == 0 and os.path.isfile(dst):
         return {"ok": True, "file": out_name, "path": dst, "sizeMb": round(os.path.getsize(dst) / 1048576.0, 2)}
     return {"ok": False, "error": (res.stderr.decode("utf-8", "ignore") or "Render failed")[:160]}
 
 
-# ---- A3: Optional Local Demucs AI 4-Stem Separator ----
+# ---- Optional Local Demucs AI 4-Stem Separator ----
 
 class DemucsManager:
     def __init__(self):
@@ -2538,7 +2743,7 @@ class DemucsManager:
         self.state = {"running": False, "file": "", "status": "idle", "error": "", "outputDir": ""}
 
     def available(self) -> bool:
-        return bool(shutil.which("demucs"))
+        return bool(_which_cached("demucs", ttl=60.0))
 
     def status(self) -> dict:
         with self._lock:
@@ -2559,21 +2764,29 @@ class DemucsManager:
             self.state = {"running": True, "file": os.path.basename(src), "status": "separating", "error": "", "outputDir": self._dir}
 
         def worker():
+            proc = None
             try:
                 cmd = ["demucs", "-n", "htdemucs", "-o", self._dir, src]
-                creationflags = 0x08000000 if os.name == "nt" else 0
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=creationflags)
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=_SUBPROC_FLAGS)
                 _track_proc(proc)
                 _, err_b = proc.communicate(timeout=600)
-                _untrack_proc(proc)
                 with self._lock:
                     if proc.returncode == 0:
                         self.state.update({"running": False, "status": "done", "error": ""})
                     else:
-                        self.state.update({"running": False, "status": "error", "error": err_b.decode("utf-8", "ignore")[:180]})
+                        self.state.update({"running": False, "status": "error", "error": (err_b or b"").decode("utf-8", "ignore")[:180]})
             except Exception as e:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
                 with self._lock:
                     self.state.update({"running": False, "status": "error", "error": str(e)[:160]})
+            finally:
+                if proc is not None:
+                    _untrack_proc(proc)
 
         threading.Thread(target=worker, daemon=True).start()
         return {"ok": True, **self.status()}
@@ -2598,9 +2811,8 @@ def define_word(word: str, target_lang: str = "en") -> dict:
         pass
     try:
         q = urllib.parse.quote(w.lower(), safe="")
-        req = urllib.request.Request(f"https://api.dictionaryapi.dev/api/v2/entries/en/{q}", headers={"User-Agent": SAFARI_UA})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            d = json.loads(r.read().decode("utf-8", "ignore"))
+        with _safe_urlopen(f"https://api.dictionaryapi.dev/api/v2/entries/en/{q}", exact_hosts=("api.dictionaryapi.dev",), timeout=5) as r:
+            d = json.loads(r.read(512 * 1024).decode("utf-8", "ignore"))
         if isinstance(d, list) and d:
             entry = d[0]
             out["phonetic"] = entry.get("phonetic") or ""
@@ -2618,6 +2830,8 @@ def define_word(word: str, target_lang: str = "en") -> dict:
 def fetch_track_dossier(artist: str, title: str) -> dict:
     a = (artist or "").split(",")[0].strip()
     t = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", title or "").strip()
+    a_esc = a.replace("\\", "\\\\").replace('"', '\\"')
+    t_esc = t.replace("\\", "\\\\").replace('"', '\\"')
     out = {
         "ok": True, "artist": a, "title": t, "releaseDate": "", "isrc": "", "label": "",
         "credits": [], "tags": [], "summary": "",
@@ -2629,23 +2843,21 @@ def fetch_track_dossier(artist: str, title: str) -> dict:
     }
     mb_headers = {"User-Agent": f"TaurusSuite/{TAURUS_VERSION} (https://github.com/ChampagneLuk/Taurus-Suite)"}
     try:
-        q = urllib.parse.urlencode({"query": f'recording:"{t}" AND artist:"{a}"', "fmt": "json", "limit": "1"})
-        req = urllib.request.Request(f"https://musicbrainz.org/ws/2/recording/?{q}", headers=mb_headers)
-        with urllib.request.urlopen(req, timeout=6) as r:
-            rec_data = json.loads(r.read().decode("utf-8", "ignore"))
+        q = urllib.parse.urlencode({"query": f'recording:"{t_esc}" AND artist:"{a_esc}"', "fmt": "json", "limit": "1"})
+        with _safe_urlopen(f"https://musicbrainz.org/ws/2/recording/?{q}", exact_hosts=("musicbrainz.org",), timeout=6, headers=mb_headers) as r:
+            rec_data = json.loads(r.read(512 * 1024).decode("utf-8", "ignore"))
         recs = rec_data.get("recordings") or []
         if recs:
             rec = recs[0]
             rid = rec.get("id") or ""
             out["releaseDate"] = rec.get("first-release-date") or ""
             out["tags"] = [tg.get("name") for tg in (rec.get("tags") or [])[:6] if tg.get("name")]
-            if rid:
-                req2 = urllib.request.Request(
+            if rid and re.fullmatch(r"[0-9a-fA-F-]+", rid):
+                with _safe_urlopen(
                     f"https://musicbrainz.org/ws/2/recording/{rid}?inc=artist-rels+work-rels+isrcs+releases&fmt=json",
-                    headers=mb_headers,
-                )
-                with urllib.request.urlopen(req2, timeout=6) as r2:
-                    det = json.loads(r2.read().decode("utf-8", "ignore"))
+                    exact_hosts=("musicbrainz.org",), timeout=6, headers=mb_headers,
+                ) as r2:
+                    det = json.loads(r2.read(512 * 1024).decode("utf-8", "ignore"))
                 isrcs = det.get("isrcs") or []
                 if isrcs:
                     out["isrc"] = isrcs[0]
@@ -2664,9 +2876,11 @@ def fetch_track_dossier(artist: str, title: str) -> dict:
             if not slug:
                 continue
             try:
-                req = urllib.request.Request(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}", headers=mb_headers)
-                with urllib.request.urlopen(req, timeout=4) as r:
-                    wd = json.loads(r.read().decode("utf-8", "ignore"))
+                with _safe_urlopen(
+                    f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+                    exact_hosts=("en.wikipedia.org",), timeout=4, headers=mb_headers,
+                ) as r:
+                    wd = json.loads(r.read(512 * 1024).decode("utf-8", "ignore"))
                 if wd.get("type") == "standard" and wd.get("extract"):
                     out["summary"] = wd["extract"][:420]
                     break
@@ -2747,14 +2961,17 @@ class ScrobbleManager:
         return hashlib.md5(sig_src.encode("utf-8")).hexdigest()
 
     def _lfm_post(self, endpoint: str, params: dict, secret: str):
+        import urllib.request
+
         p = dict(params)
         p["api_sig"] = self._lfm_sign(p, secret)
         p["format"] = "json"
         req = urllib.request.Request(endpoint, data=urllib.parse.urlencode(p).encode("utf-8"), headers={"User-Agent": SAFARI_UA})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            return json.loads(r.read().decode("utf-8", "ignore"))
+        with _safe_urlopen(req, exact_hosts=("ws.audioscrobbler.com", "libre.fm"), timeout=8) as r:
+            return json.loads(r.read(512 * 1024).decode("utf-8", "ignore"))
 
     def configure(self, data: dict) -> dict:
+        lfm_auth = None
         with self._lock:
             for bk in ("enabled", "lastfmEnabled", "lbEnabled", "librefmEnabled"):
                 if bk in data:
@@ -2762,28 +2979,37 @@ class ScrobbleManager:
             for tk in ("lastfmApiKey", "lastfmApiSecret", "lastfmSessionKey", "lastfmUser", "lbToken", "librefmSessionKey", "librefmUser"):
                 if tk in data and data[tk] is not None and str(data[tk]).strip() != "":
                     self.cfg[tk] = str(data[tk]).strip()
-            # Optional Last.fm mobile auth (username + password -> session key, password is never stored!)
             lfm_pw = str(data.get("lastfmPassword") or "")
             if self.cfg["lastfmUser"] and lfm_pw and self.cfg["lastfmApiKey"] and self.cfg["lastfmApiSecret"]:
-                try:
-                    res = self._lfm_post(
-                        "https://ws.audioscrobbler.com/2.0/",
-                        {"method": "auth.getMobileSession", "username": self.cfg["lastfmUser"],
-                         "password": lfm_pw, "api_key": self.cfg["lastfmApiKey"]},
-                        self.cfg["lastfmApiSecret"],
-                    )
-                    sk = (res.get("session") or {}).get("key") or ""
-                    if sk:
+                lfm_auth = (self.cfg["lastfmUser"], lfm_pw, self.cfg["lastfmApiKey"], self.cfg["lastfmApiSecret"])
+            if lfm_auth is None:
+                self._save()
+
+        # Perform network mobile auth OUTSIDE self._lock so concurrent polls and snapshot() never deadlock!
+        if lfm_auth is not None:
+            lfm_user, lfm_pw, lfm_key, lfm_secret = lfm_auth
+            try:
+                res = self._lfm_post(
+                    "https://ws.audioscrobbler.com/2.0/",
+                    {"method": "auth.getMobileSession", "username": lfm_user,
+                     "password": lfm_pw, "api_key": lfm_key},
+                    lfm_secret,
+                )
+                sk = (res.get("session") or {}).get("key") or ""
+                if sk:
+                    with self._lock:
                         self.cfg["lastfmSessionKey"] = sk
                         self.last_status = {"ok": True, "detail": "Last.fm authenticated", "totalSubmitted": self.last_status["totalSubmitted"]}
-                    else:
-                        return {"ok": False, "error": res.get("message") or "Last.fm auth failed", **self.snapshot()}
-                except Exception as e:
-                    return {"ok": False, "error": f"Last.fm auth error: {e}", **self.snapshot()}
-            self._save()
+                        self._save()
+                else:
+                    return {"ok": False, "error": res.get("message") or "Last.fm auth failed", **self.snapshot()}
+            except Exception as e:
+                return {"ok": False, "error": f"Last.fm auth error: {e}", **self.snapshot()}
         return {"ok": True, **self.snapshot()}
 
     def _send_one(self, item: dict, is_now_playing: bool) -> bool:
+        import urllib.request
+
         with self._lock:
             c = dict(self.cfg)
         if not c["enabled"]:
@@ -2823,7 +3049,7 @@ class ScrobbleManager:
                     data=body,
                     headers={"Authorization": f"Token {c['lbToken']}", "Content-Type": "application/json", "User-Agent": SAFARI_UA},
                 )
-                with urllib.request.urlopen(req, timeout=8) as r:
+                with _safe_urlopen(req, exact_hosts=("api.listenbrainz.org",), timeout=8) as r:
                     if r.status >= 300:
                         all_ok = False
             except Exception:
@@ -2848,35 +3074,46 @@ class ScrobbleManager:
             return
         threading.Thread(target=self._send_one, args=({"artist": artist, "track": track, "album": album}, True), daemon=True).start()
 
+    def _submit_sync(self, item: dict):
+        ok = self._send_one(item, False)
+        if not ok:
+            with self._lock:
+                self.queue.append(item)
+                self.queue = self.queue[-200:]
+                self._save_queue()
+                self.last_status["ok"] = False
+                self.last_status["detail"] = f"Offline — queued ({len(self.queue)} pending)"
+            return
+
+        # Drain offline queue OUTSIDE self._lock so _send_one() never re-enters self._lock!
+        with self._lock:
+            self.last_status["totalSubmitted"] += 1
+            self.last_status["ok"] = True
+            self.last_status["detail"] = f"Scrobbled: {item['artist']} - {item['track']}"
+            pending = list(self.queue)
+            self.queue = []
+            if pending:
+                self._save_queue()
+
+        if pending:
+            rem = []
+            flushed = 0
+            for qitem in pending:
+                if self._send_one(qitem, False):
+                    flushed += 1
+                else:
+                    rem.append(qitem)
+            with self._lock:
+                self.last_status["totalSubmitted"] += flushed
+                if rem:
+                    self.queue = (rem + self.queue)[-200:]
+                self._save_queue()
+
     def submit(self, artist: str, track: str, album: str = "", ts: int = 0):
         if not artist or not track:
             return
         item = {"artist": artist, "track": track, "album": album, "ts": int(ts or time.time())}
-
-        def worker():
-            ok = self._send_one(item, False)
-            with self._lock:
-                if ok:
-                    self.last_status["totalSubmitted"] += 1
-                    self.last_status["ok"] = True
-                    self.last_status["detail"] = f"Scrobbled: {artist} - {track}"
-                    # Flush offline retry queue while online
-                    rem = []
-                    for qitem in self.queue:
-                        if not self._send_one(qitem, False):
-                            rem.append(qitem)
-                        else:
-                            self.last_status["totalSubmitted"] += 1
-                    self.queue = rem
-                    self._save_queue()
-                else:
-                    self.queue.append(item)
-                    self.queue = self.queue[-200:]
-                    self._save_queue()
-                    self.last_status["ok"] = False
-                    self.last_status["detail"] = f"Offline — queued ({len(self.queue)} pending)"
-
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=self._submit_sync, args=(item,), daemon=True).start()
 
 
 SCROBBLER = ScrobbleManager()
@@ -2887,6 +3124,7 @@ SCROBBLER = ScrobbleManager()
 class CloudflareTunnelManager:
     def __init__(self):
         self._lock = threading.Lock()
+        self._op_lock = threading.Lock()
         self._proc = None
         self._url = ""
         self._error = ""
@@ -2900,7 +3138,7 @@ class CloudflareTunnelManager:
         local_exe = self._local_bin_path()
         if os.path.isfile(local_exe) and os.path.getsize(local_exe) > 1_000_000:
             return local_exe
-        p = shutil.which("cloudflared")
+        p = _which_cached("cloudflared", ttl=60.0)
         if p:
             return p
         for c in (
@@ -2919,15 +3157,16 @@ class CloudflareTunnelManager:
         if exe:
             return exe, ""
         dst = self._local_bin_path()
+        tmp = f"{dst}.{os.getpid()}.tmp"
+        tgz = f"{dst}.{os.getpid()}.tgz"
+        gh_hdrs = {"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"}
+        gh_hosts = (".github.com", ".githubusercontent.com")
         try:
             if os.name == "nt":
                 url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
-                req = urllib.request.Request(url, headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"})
-                tmp = dst + ".tmp"
-                with urllib.request.urlopen(req, timeout=45) as resp, open(tmp, "wb") as out:
+                with _safe_urlopen(url, allowed_suffixes=gh_hosts, timeout=45, headers=gh_hdrs) as resp, open(tmp, "wb") as out:
                     shutil.copyfileobj(resp, out, length=131072)
                 if os.path.getsize(tmp) < 1_000_000:
-                    os.remove(tmp)
                     return "", "Downloaded cloudflared binary was incomplete."
                 os.replace(tmp, dst)
                 return dst, ""
@@ -2935,30 +3174,30 @@ class CloudflareTunnelManager:
                 import tarfile
                 arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
                 url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{arch}.tgz"
-                tgz = dst + ".tgz"
-                req = urllib.request.Request(url, headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"})
-                with urllib.request.urlopen(req, timeout=45) as resp, open(tgz, "wb") as out:
+                with _safe_urlopen(url, allowed_suffixes=gh_hosts, timeout=45, headers=gh_hdrs) as resp, open(tgz, "wb") as out:
                     shutil.copyfileobj(resp, out, length=131072)
                 with tarfile.open(tgz, "r:gz") as tf:
                     for m in tf.getmembers():
                         if os.path.basename(m.name) == "cloudflared":
                             fsrc = tf.extractfile(m)
                             if fsrc:
-                                tmp = dst + ".tmp"
                                 with open(tmp, "wb") as out:
                                     shutil.copyfileobj(fsrc, out)
                                 os.chmod(tmp, 0o755)
                                 os.replace(tmp, dst)
                                 break
-                try:
-                    os.remove(tgz)
-                except OSError:
-                    pass
                 if os.path.isfile(dst):
                     return dst, ""
                 return "", "Failed to extract cloudflared for macOS."
         except Exception as e:
             return "", f"Could not auto-download cloudflared: {str(e)[:120]}"
+        finally:
+            for p in (tmp, tgz):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
         return "", "Install cloudflared to share outside LAN."
 
     def status(self) -> dict:
@@ -2966,68 +3205,11 @@ class CloudflareTunnelManager:
             running = self._proc is not None and self._proc.poll() is None
             if not running:
                 self._url = ""
-            return {"running": running, "url": self._url, "error": self._error, "available": bool(self._find_cloudflared())}
+            url = self._url
+            err = self._error
+        return {"running": running, "url": url, "error": err, "available": bool(self._find_cloudflared())}
 
-    def start(self) -> dict:
-        exe, dl_err = self._ensure_cloudflared()
-        if not exe:
-            with self._lock:
-                self._error = dl_err
-            return {"ok": False, "error": dl_err, **self.status()}
-        self.stop()
-        # Use --protocol http2 so ISP/router UDP/QUIC blocks never break Quick Tunnels or drop live PCM streams.
-        cmd = [exe, "tunnel", "--url", "http://127.0.0.1:49732", "--protocol", "http2", "--no-autoupdate"]
-        creationflags = 0x08000000 if os.name == "nt" else 0
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=creationflags)
-            _track_proc(proc)
-            with self._lock:
-                self._proc = proc
-                self._url = ""
-                self._error = ""
-
-            found_ev = threading.Event()
-            ready_ev = threading.Event()
-            last_err_lines = []
-
-            def reader():
-                try:
-                    for ln in proc.stdout:
-                        s = ln.strip()
-                        if s:
-                            last_err_lines.append(s)
-                            if len(last_err_lines) > 8:
-                                last_err_lines.pop(0)
-                        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", ln)
-                        if m:
-                            with self._lock:
-                                self._url = m.group(0)
-                            found_ev.set()
-                        if "Registered tunnel connection" in ln:
-                            ready_ev.set()
-                except Exception:
-                    pass
-
-            threading.Thread(target=reader, daemon=True).start()
-            found_ev.wait(timeout=22.0)
-            st = self.status()
-            if st["url"]:
-                # Wait for edge registration + DNS propagation so the first browser click never hits Windows negative DNS caching.
-                ready_ev.wait(timeout=8.0)
-                time.sleep(2.5)
-                st = self.status()
-                if st["running"] and st["url"]:
-                    return {"ok": True, **st}
-            tail = " | ".join(last_err_lines[-2:])[:160]
-            err_msg = f"Cloudflare Quick Tunnel failed: {tail}" if tail else "Timed out waiting for Cloudflare Quick Tunnel URL"
-            self.stop()
-            with self._lock:
-                self._error = err_msg
-            return {"ok": False, "error": err_msg, **self.status()}
-        except Exception as e:
-            return {"ok": False, "error": str(e)[:140], **self.status()}
-
-    def stop(self) -> dict:
+    def _stop_unlocked(self):
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -3041,24 +3223,97 @@ class CloudflareTunnelManager:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=2)
                 except Exception:
                     pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+
+    def start(self) -> dict:
+        with self._op_lock:
+            exe, dl_err = self._ensure_cloudflared()
+            if not exe:
+                with self._lock:
+                    self._error = dl_err
+                return {"ok": False, "error": dl_err, **self.status()}
+            self._stop_unlocked()
+            # Use --protocol http2 so ISP/router UDP/QUIC blocks never break Quick Tunnels or drop live PCM streams.
+            cmd = [exe, "tunnel", "--url", "http://127.0.0.1:49732", "--protocol", "http2", "--no-autoupdate"]
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", creationflags=_SUBPROC_FLAGS,
+                )
+                _track_proc(proc)
+                with self._lock:
+                    self._proc = proc
+                    self._url = ""
+                    self._error = ""
+
+                found_ev = threading.Event()
+                ready_ev = threading.Event()
+                last_err_lines = []
+
+                def reader():
+                    try:
+                        for ln in proc.stdout:
+                            s = ln.strip()
+                            if s:
+                                last_err_lines.append(s)
+                                if len(last_err_lines) > 8:
+                                    last_err_lines.pop(0)
+                            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", ln)
+                            if m:
+                                with self._lock:
+                                    self._url = m.group(0)
+                                found_ev.set()
+                            if "Registered tunnel connection" in ln:
+                                ready_ev.set()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=reader, daemon=True).start()
+                found_ev.wait(timeout=22.0)
+                st = self.status()
+                if st["url"]:
+                    # Wait for edge registration + DNS propagation so the first browser click never hits Windows negative DNS caching.
+                    ready_ev.wait(timeout=8.0)
+                    time.sleep(2.0)
+                    st = self.status()
+                    if st["running"] and st["url"]:
+                        return {"ok": True, **st}
+                tail = " | ".join(last_err_lines[-2:])[:160]
+                err_msg = f"Cloudflare Quick Tunnel failed: {tail}" if tail else "Timed out waiting for Cloudflare Quick Tunnel URL"
+                self._stop_unlocked()
+                with self._lock:
+                    self._error = err_msg
+                return {"ok": False, "error": err_msg, **self.status()}
+            except Exception as e:
+                self._stop_unlocked()
+                return {"ok": False, "error": str(e)[:140], **self.status()}
+
+    def stop(self) -> dict:
+        with self._op_lock:
+            self._stop_unlocked()
         return {"ok": True, **self.status()}
 
 
 TUNNEL = CloudflareTunnelManager()
 
 
-# ---- G5: 1-Click In-Panel GitHub Auto-Updater ----
+# ---- 1-Click In-Panel GitHub Auto-Updater ----
 
 def check_github_update() -> dict:
     try:
-        req = urllib.request.Request(
+        hdrs = {"User-Agent": f"TaurusSuite/{TAURUS_VERSION}", "Accept": "application/vnd.github+json"}
+        with _safe_urlopen(
             "https://api.github.com/repos/ChampagneLuk/Taurus-Suite/releases/latest",
-            headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}", "Accept": "application/vnd.github+json"},
-        )
-        with urllib.request.urlopen(req, timeout=7) as r:
-            rel = json.loads(r.read().decode("utf-8", "ignore"))
+            exact_hosts=("api.github.com",), timeout=7, headers=hdrs,
+        ) as r:
+            rel = json.loads(r.read(512 * 1024).decode("utf-8", "ignore"))
         tag = str(rel.get("tag_name") or "").lstrip("vV")
         cur_t = tuple(int(x) for x in re.findall(r"\d+", TAURUS_VERSION)[:3])
         rem_t = tuple(int(x) for x in re.findall(r"\d+", tag)[:3])
@@ -3079,29 +3334,41 @@ def apply_github_update() -> dict:
     updated = []
     targets = [
         ("https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/scripts/soulseek_helper.py",
-         os.path.join(get_config_dir(), "soulseek_helper.py")),
+         os.path.join(get_config_dir(), "soulseek_helper.py"), "py"),
     ]
     sp_ext = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~/.config"), "spicetify", "Extensions", "taurus-suite.js")
     if os.path.isdir(os.path.dirname(sp_ext)):
-        targets.append(("https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/dist/taurus-suite.js", sp_ext))
-    for url, dst in targets:
+        targets.append(("https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/dist/taurus-suite.js", sp_ext, "js"))
+    hdrs = {"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"}
+    for url, dst, kind in targets:
+        tmp = f"{dst}.{os.getpid()}.upd"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"})
-            with urllib.request.urlopen(req, timeout=12) as r:
+            with _safe_urlopen(url, exact_hosts=("raw.githubusercontent.com",), timeout=12, headers=hdrs) as r:
                 raw = r.read(4 * 1024 * 1024)
             if len(raw) < 2048:
                 continue
-            tmp = f"{dst}.{os.getpid()}.upd"
+            # Validate syntax/shape before overwriting local runtime files!
+            text = raw.decode("utf-8")
+            if kind == "py":
+                compile(text, dst, "exec")
+            elif kind == "js" and "mount();" not in text:
+                raise ValueError("Downloaded JS bundle failed integrity check")
             with open(tmp, "wb") as f:
                 f.write(raw)
             os.replace(tmp, dst)
             updated.append(os.path.basename(dst))
         except Exception as e:
             return {"ok": False, "error": f"Update failed for {os.path.basename(dst)}: {e}"}
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
     return {"ok": True, "updated": updated, "message": "Updated files cleanly. Restart Spotify to apply."}
 
 
-# ---- K5: Universal Playlist Importer (Apple Music / Deezer / YouTube / SoundCloud / Plain Text) ----
+# ---- Universal Playlist Importer (Apple Music / Deezer / YouTube / SoundCloud / Plain Text) ----
 
 _IMPORT_ALLOWED_HOSTS = ("music.apple.com", "deezer.com", "www.deezer.com", "api.deezer.com",
                          "youtube.com", "www.youtube.com", "music.youtube.com", "soundcloud.com", "www.soundcloud.com")
@@ -3135,16 +3402,17 @@ def parse_universal_playlist(url: str = "", raw_text: str = "") -> dict:
         # Deezer public playlist API
         dm = re.search(r"deezer\.com/(?:[a-z]{2}/)?playlist/(\d+)", url)
         if dm:
-            req = urllib.request.Request(f"https://api.deezer.com/playlist/{dm.group(1)}/tracks?limit=100", headers={"User-Agent": SAFARI_UA})
-            with urllib.request.urlopen(req, timeout=8) as r:
-                d = json.loads(r.read().decode("utf-8", "ignore"))
+            with _safe_urlopen(
+                f"https://api.deezer.com/playlist/{dm.group(1)}/tracks?limit=100",
+                exact_hosts=("api.deezer.com",), timeout=8,
+            ) as r:
+                d = json.loads(r.read(1024 * 1024).decode("utf-8", "ignore"))
             for item in (d.get("data") or []):
                 tracks.append({"artist": (item.get("artist") or {}).get("name") or "", "title": item.get("title") or ""})
             return {"ok": True, "source": "Deezer", "tracks": tracks}
 
-        # Apple Music / YouTube / SoundCloud HTML JSON-LD & embedded JSON scraping
-        req = urllib.request.Request(url, headers={"User-Agent": SAFARI_UA})
-        with urllib.request.urlopen(req, timeout=10) as r:
+        # Apple Music / YouTube / SoundCloud HTML JSON-LD & embedded JSON scraping (redirect-validated!)
+        with _safe_urlopen(url, exact_hosts=_IMPORT_ALLOWED_HOSTS, timeout=10) as r:
             html = r.read(2 * 1024 * 1024).decode("utf-8", "ignore")
 
         for m in re.finditer(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
@@ -3191,26 +3459,36 @@ class CustomArtworkStore:
         self._idx_path = os.path.join(self._dir, "index.json")
         os.makedirs(self._dir, exist_ok=True)
         self._index = {}
-        try:
-            if os.path.isfile(self._idx_path):
-                with open(self._idx_path, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    self._index = raw
-        except Exception:
-            pass
+        self._loaded = False
+
+    def _ensure_loaded(self):
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+            try:
+                if os.path.isfile(self._idx_path):
+                    with open(self._idx_path, "r", encoding="utf-8") as f:
+                        raw = json.load(f)
+                    if isinstance(raw, dict):
+                        self._index = raw
+            except Exception:
+                pass
 
     def list_all(self) -> dict:
+        self._ensure_loaded()
+        port = ACTIVE_PORT
         with self._lock:
             out = {}
             for k, v in self._index.items():
                 out[k] = {
                     "id": v["id"], "mime": v["mime"], "isVideo": v["mime"].startswith("video/"),
-                    "url": f"http://127.0.0.1:{DEFAULT_PORT}/artwork/custom-file?id={v['id']}",
+                    "url": f"http://127.0.0.1:{port}/artwork/custom-file?id={v['id']}",
                 }
             return out
 
     def save(self, track_key: str, data_b64: str, mime: str = "image/jpeg") -> dict:
+        self._ensure_loaded()
         key = (track_key or "").strip()[:128]
         if not key or not data_b64:
             return {"ok": False, "error": "trackKey and dataBase64 required"}
@@ -3229,16 +3507,35 @@ class CustomArtworkStore:
             return {"ok": False, "error": "File size must be between 1 B and 12 MB"}
         fid = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16] + ext
         dst = os.path.join(self._dir, fid)
-        tmp = f"{dst}.{os.getpid()}.tmp"
-        with open(tmp, "wb") as f:
-            f.write(raw)
-        os.replace(tmp, dst)
+        tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, dst)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        old_id = ""
         with self._lock:
+            prev = self._index.get(key)
+            if prev and prev.get("id") and prev["id"] != fid:
+                old_id = prev["id"]
             self._index[key] = {"id": fid, "mime": mime.lower()}
             _write_json_atomic(self._idx_path, self._index)
-        return {"ok": True, "id": fid, "url": f"http://127.0.0.1:{DEFAULT_PORT}/artwork/custom-file?id={fid}", "items": self.list_all()}
+        if old_id:
+            old_fp = os.path.join(self._dir, old_id)
+            if os.path.isfile(old_fp):
+                try:
+                    os.remove(old_fp)
+                except OSError:
+                    pass
+        return {"ok": True, "id": fid, "url": f"http://127.0.0.1:{ACTIVE_PORT}/artwork/custom-file?id={fid}", "items": self.list_all()}
 
     def delete(self, track_key: str) -> dict:
+        self._ensure_loaded()
         with self._lock:
             entry = self._index.pop((track_key or "").strip(), None)
             _write_json_atomic(self._idx_path, self._index)
@@ -3282,34 +3579,42 @@ def import_hrir_file(name: str, data_b64: str) -> dict:
         return {"ok": False, "error": "HRIR file size out of range (44 B..24 MB)"}
 
     clean_stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", os.path.splitext(raw_name)[0]).strip(" .")[:80] or "Custom-HRIR"
+    if clean_stem.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
+        clean_stem = "_" + clean_stem
     dst = os.path.join(get_ir_dir(), f"{clean_stem}.wav")
 
     if low.endswith(".wav"):
         if not (raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"):
             return {"ok": False, "error": "Invalid RIFF/WAVE header"}
-        tmp = f"{dst}.{os.getpid()}.tmp"
-        with open(tmp, "wb") as f:
-            f.write(raw)
-        os.replace(tmp, dst)
-        return {"ok": True, "file": os.path.basename(dst)}
+        tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, dst)
+            return {"ok": True, "file": os.path.basename(dst)}
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     # .sofa conversion via FFmpeg sofalizer impulse extraction (renders a Dirac delta impulse through the SOFA file!)
     if not WEBM_CACHE.available():
         return {"ok": False, "error": "FFmpeg is required to convert .sofa files to HRIR .wav"}
-    sofa_tmp = os.path.join(get_ir_dir(), f".{os.getpid()}.tmp.sofa")
-    wav_tmp = f"{dst}.{os.getpid()}.tmp.wav"
+    sofa_tmp = os.path.join(get_ir_dir(), f".{os.getpid()}.{threading.get_ident()}.tmp.sofa")
+    wav_tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.tmp.wav"
     try:
         with open(sofa_tmp, "wb") as f:
             f.write(raw)
-        esc_sofa = sofa_tmp.replace("\\", "/").replace(":", "\\:")
+        esc_sofa = sofa_tmp.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
         cmd = [
             WEBM_CACHE._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "aevalsrc=if(eq(n\\,0)\\,0.9\\,0)|if(eq(n\\,0)\\,0.9\\,0):s=48000:d=0.15",
             "-af", f"sofalizer=sofa='{esc_sofa}':type=freq",
             "-c:a", "pcm_s16le", wav_tmp,
         ]
-        creationflags = 0x08000000 if os.name == "nt" else 0
-        res = subprocess.run(cmd, capture_output=True, timeout=30, creationflags=creationflags)
+        res = _run_tracked_proc(cmd, timeout=30, capture_output=True)
         if res.returncode == 0 and os.path.isfile(wav_tmp) and os.path.getsize(wav_tmp) > 100:
             os.replace(wav_tmp, dst)
             return {"ok": True, "file": os.path.basename(dst), "convertedFromSofa": True}
@@ -3361,13 +3666,15 @@ def run_auto_repair() -> dict:
                 actions.append("Backed up corrupt config.json -> config.json.corrupt.bak")
             except OSError:
                 pass
-    # Clean orphaned .tmp / .part files
+    # Clean orphaned temporary/partial files across all working directories
     cleaned = 0
-    for sub in (cfg_dir, get_lossless_dir(), os.path.join(cfg_dir, "motion_webm"), os.path.join(cfg_dir, "motion_hud")):
+    temp_suffixes = (".tmp", ".part", ".upd", ".cut", ".tmp.webm", ".stream.webm", ".tmp.png", ".tmp.sofa", ".tmp.wav", ".cover.jpg")
+    for sub in (cfg_dir, get_lossless_dir(), get_ir_dir(), os.path.join(cfg_dir, "custom_art"),
+                os.path.join(cfg_dir, "motion_webm"), os.path.join(cfg_dir, "motion_hud")):
         if not os.path.isdir(sub):
             continue
         for fn in os.listdir(sub):
-            if fn.endswith((".tmp", ".part", ".upd", ".cut")):
+            if fn.endswith(temp_suffixes):
                 try:
                     os.remove(os.path.join(sub, fn))
                     cleaned += 1
@@ -3387,9 +3694,10 @@ def run_auto_repair() -> dict:
 class DownloadManager:
     def __init__(self):
         self._lock = threading.Lock()
+        self._pause_cv = threading.Condition(self._lock)
         # Single session lock ensures single download and batch queue never log into Soulseek simultaneously.
         self._session_lock = threading.Lock()
-        self._cancel = threading.Event()
+        self._active_cancel = threading.Event()
         self._thread = None
         self._queue_thread = None
         self._queue_paused = False
@@ -3444,19 +3752,22 @@ class DownloadManager:
             self.job.update(kw)
 
     def cancel(self):
-        self._cancel.set()
         with self._lock:
+            self._active_cancel.set()
             if self.job["state"] in ("searching", "queued", "downloading"):
                 self.job["state"] = "cancelled"
                 self.job["detail"] = "Cancelled by user"
+            self._pause_cv.notify_all()
 
     def pause_queue(self):
         with self._lock:
             self._queue_paused = True
+            self._pause_cv.notify_all()
 
     def resume_queue(self):
         with self._lock:
             self._queue_paused = False
+            self._pause_cv.notify_all()
 
     def clear_queue(self):
         with self._lock:
@@ -3465,6 +3776,8 @@ class DownloadManager:
             self._queue_done = 0
             self._queue_failed = 0
             self._queue_paused = False
+            self._active_cancel.set()
+            self._pause_cv.notify_all()
         self.cancel()
 
     def enqueue_tracks(self, tracks: list, max_gb: float = 0.0):
@@ -3480,7 +3793,7 @@ class DownloadManager:
                     continue
                 t = str(tr.get("title") or "").strip()
                 a = str(tr.get("artist") or "").strip()
-                d = float(tr.get("durationSec") or 0.0)
+                d = _safe_float(tr.get("durationSec"), 0.0)
                 if not t:
                     continue
                 fn = safe_filename(a, t, "flac")
@@ -3490,12 +3803,13 @@ class DownloadManager:
                 added += 1
             self._queue_total += added
             need_start = (self._queue_thread is None or not self._queue_thread.is_alive())
+            self._pause_cv.notify_all()
         if need_start and added > 0:
             self._queue_thread = threading.Thread(target=self._run_queue_worker, daemon=True)
             self._queue_thread.start()
         return True, f"{added} tracks added to Soulseek queue"
 
-    def _download_one_with_session(self, sess: SoulseekSession, title: str, artist: str,
+    def _download_one_with_session(self, sess: SoulseekSession, cancel_ev: threading.Event, title: str, artist: str,
                                    duration_sec: float, hint_sec: float, auto_attach: bool) -> bool:
         track_label = f"{artist} - {title}" if artist else title
         self._set_job(
@@ -3506,14 +3820,14 @@ class DownloadManager:
         self._set_job(state="searching", detail=f"Searching FLAC: {q1}")
         offered = sess.search(q1, SEARCH_SECONDS, 12)
         cands = rank_candidates(offered, title, artist, duration_sec)
-        if not cands and artist and not self._cancel.is_set():
+        if not cands and artist and not cancel_ev.is_set():
             q2 = build_search_query(artist, title, include_artist=False)
             if q2 and q2 != q1:
                 self._set_job(state="searching", detail=f"Broadening search: {q2}")
                 offered2 = sess.search(q2, SEARCH_EXTRA_SECONDS, 8)
                 cands = rank_candidates(offered2, title, artist, duration_sec)
 
-        if self._cancel.is_set():
+        if cancel_ev.is_set():
             self._set_job(state="cancelled", detail="Cancelled")
             return False
         if not cands:
@@ -3522,7 +3836,7 @@ class DownloadManager:
 
         last_err = ""
         for idx, cand in enumerate(cands):
-            if self._cancel.is_set():
+            if cancel_ev.is_set():
                 self._set_job(state="cancelled", detail="Cancelled")
                 return False
             fname = safe_filename(artist, title, cand.ext)
@@ -3535,9 +3849,9 @@ class DownloadManager:
             )
             err = sess.download(cand, dest)
             if not err:
-                # C1: Verify spectral shelf cutoff automatically before accepting downloaded FLAC
+                # Verify spectral shelf cutoff automatically before accepting downloaded FLAC (including last candidate).
                 spec = analyze_lossless_spectrum(dest) if self.reject_fake_flac else None
-                if spec and spec.get("ok") and spec.get("isFake") and idx + 1 < len(cands):
+                if spec and spec.get("ok") and spec.get("isFake"):
                     try:
                         os.remove(dest)
                     except OSError:
@@ -3559,7 +3873,7 @@ class DownloadManager:
             if sess.lost:
                 break
 
-        if not self._cancel.is_set():
+        if not cancel_ev.is_set():
             self._set_job(state="error", error=last_err or "No peer completed the transfer.", detail="")
         return False
 
@@ -3567,51 +3881,60 @@ class DownloadManager:
         user, pw = load_credentials()
         if not user or not pw:
             return
-        with self._session_lock:
-            self._cancel = threading.Event()
-            sess = SoulseekSession(
-                progress_cb=lambda st, frac, det, done, tot: self._set_job(
-                    state=st, progress=round(frac, 4), detail=det, bytesDone=done, bytesTotal=tot
-                ),
-                cancel_ev=self._cancel,
-            )
-            try:
-                err = sess.login(user, pw)
-                if err:
-                    self._set_job(state="error", error=err, detail="")
+        while True:
+            # Wait OUTSIDE _session_lock while paused so single-track downloads are never blocked!
+            with self._lock:
+                while self._queue_paused and self._queue_items:
+                    self._pause_cv.wait(timeout=2.0)
+                if not self._queue_items:
                     return
-                while True:
-                    with self._lock:
-                        if not self._queue_items:
-                            break
-                        paused = self._queue_paused
-                        max_gb = self._queue_max_gb
-                    if paused:
-                        time.sleep(0.5)
-                        continue
-                    ds = disk_space_stats(force=True)
-                    if ds["diskFreeGb"] < 1.0 or (max_gb > 0 and ds["diskUsedMb"] >= max_gb * 1024.0):
-                        self._set_job(state="error", error=f"Low disk space ({ds['diskFreeGb']} GB free). Queue paused.")
+                max_gb = self._queue_max_gb
+
+            with self._session_lock:
+                cancel_ev = threading.Event()
+                with self._lock:
+                    self._active_cancel = cancel_ev
+                sess = SoulseekSession(
+                    progress_cb=lambda st, frac, det, done, tot: self._set_job(
+                        state=st, progress=round(frac, 4), detail=det, bytesDone=done, bytesTotal=tot
+                    ),
+                    cancel_ev=cancel_ev,
+                )
+                try:
+                    err = sess.login(user, pw)
+                    if err:
+                        self._set_job(state="error", error=err, detail="")
+                        return
+                    while True:
                         with self._lock:
-                            self._queue_paused = True
-                        continue
-                    with self._lock:
-                        if not self._queue_items:
+                            if not self._queue_items or self._queue_paused:
+                                break
+                            max_gb = self._queue_max_gb
+                        ds = disk_space_stats(force=True)
+                        if ds["diskFreeGb"] < 1.0 or (max_gb > 0 and ds["diskUsedMb"] >= max_gb * 1024.0):
+                            self._set_job(state="error", error=f"Low disk space ({ds['diskFreeGb']} GB free). Queue paused.")
+                            with self._lock:
+                                self._queue_paused = True
                             break
-                        item = self._queue_items.pop(0)
-                    self._cancel.clear()
-                    ok = self._download_one_with_session(
-                        sess, item["title"], item["artist"], item["durationSec"], -1.0, False
-                    )
-                    with self._lock:
-                        if ok:
-                            self._queue_done += 1
-                        else:
-                            self._queue_failed += 1
-                    if sess.lost:
-                        break
-            finally:
-                sess.close()
+                        with self._lock:
+                            if not self._queue_items or self._queue_paused:
+                                break
+                            item = self._queue_items.pop(0)
+                            cancel_ev = threading.Event()
+                            self._active_cancel = cancel_ev
+                            sess.cancel_ev = cancel_ev
+                        ok = self._download_one_with_session(
+                            sess, cancel_ev, item["title"], item["artist"], item["durationSec"], -1.0, False
+                        )
+                        with self._lock:
+                            if ok:
+                                self._queue_done += 1
+                            else:
+                                self._queue_failed += 1
+                        if sess.lost:
+                            return
+                finally:
+                    sess.close()
 
     def start_download(self, title: str, artist: str, duration_sec: float, hint_sec: float, auto_attach: bool):
         user, pw = load_credentials()
@@ -3622,9 +3945,11 @@ class DownloadManager:
         self.cancel()
         prev = self._thread
         if prev and prev.is_alive():
-            prev.join(timeout=1.0)
+            prev.join(timeout=2.0)
 
-        self._cancel = threading.Event()
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._active_cancel = cancel_ev
         track_label = f"{artist} - {title}" if artist else title
         self._set_job(
             state="searching", track=track_label, file="", progress=0.0,
@@ -3633,18 +3958,20 @@ class DownloadManager:
 
         def run():
             with self._session_lock:
+                if cancel_ev.is_set():
+                    return
                 sess = SoulseekSession(
                     progress_cb=lambda st, frac, det, done, tot: self._set_job(
                         state=st, progress=round(frac, 4), detail=det, bytesDone=done, bytesTotal=tot
                     ),
-                    cancel_ev=self._cancel,
+                    cancel_ev=cancel_ev,
                 )
                 try:
                     err = sess.login(user, pw)
                     if err:
                         self._set_job(state="error", error=err, detail="")
                         return
-                    self._download_one_with_session(sess, title, artist, duration_sec, hint_sec, auto_attach)
+                    self._download_one_with_session(sess, cancel_ev, title, artist, duration_sec, hint_sec, auto_attach)
                 finally:
                     sess.close()
 
@@ -3654,6 +3981,8 @@ class DownloadManager:
 
 
 def notify_engine_attach(filename: str, hint_sec: float):
+    import http.client
+
     conn = None
     try:
         conn = http.client.HTTPConnection("127.0.0.1", CONTROL_PORT, timeout=3.0)
@@ -3676,20 +4005,24 @@ class AutoEqWebClient:
     INDEX_URL = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/INDEX.md"
     RESULTS_BASE = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/"
     INDEX_TTL_SEC = 7 * 86400
-    PREFERRED_SOURCES = {
-        "oratory1990": 95,
-        "crinacle": 75,
-        "rtings": 60,
-        "innerfidelity": 45,
-        "headphone.com": 38,
-        "jaakkopasanen": 35,
-        "reference audio analyzer": 20,
-    }
+    IDLE_EVICT_SEC = 300.0
+    PREFERRED_SOURCES = (
+        ("oratory1990", 95),
+        ("crinacle", 75),
+        ("rtings", 60),
+        ("innerfidelity", 45),
+        ("headphone.com", 38),
+        ("jaakkopasanen", 35),
+        ("reference audio analyzer", 20),
+    )
 
     def __init__(self):
         self._lock = threading.Lock()
+        # Compact tuple pool: (name, name_low, relPath, source, source_low) -> ~60% less RAM than dicts.
         self._entries = []
         self._loaded_at = 0.0
+        self._last_used_at = 0.0
+        self._evict_timer = None
         self._cache_path = os.path.join(get_config_dir(), "autoeq_index_cache.json")
         self._txt_dir = os.path.join(get_config_dir(), "autoeq_cache")
         os.makedirs(self._txt_dir, exist_ok=True)
@@ -3697,19 +4030,64 @@ class AutoEqWebClient:
     @staticmethod
     def parse_index_markdown(md_text: str):
         entries = []
-        # Match nested parentheses inside model paths (e.g. `1MORE%20Aero%20(ANC%20Off)`) before closing `) by ...`
-        line_re = re.compile(r"^\s*-\s+\[(.+?)\]\(\./(.+)\)(?:\s+by\s+(.+))?$")
-        for line in md_text.splitlines():
-            m = line_re.match(line)
-            if not m:
+        for raw_line in md_text.splitlines():
+            line = raw_line.strip()
+            if not line.startswith("- ["):
                 continue
-            name = m.group(1).strip()
-            rel = m.group(2).strip()
-            source = (m.group(3) or "").strip()
+            mid = line.find("](./", 3)
+            if mid < 4:
+                continue
+            name = line[3:mid].strip()
+            # Balanced-parenthesis scan handles nested parens in model paths AND trailing "(GRAS)" in source text.
+            idx = mid + 4
+            depth = 1
+            n = len(line)
+            while idx < n and depth > 0:
+                ch = line[idx]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                idx += 1
+            if depth != 0:
+                continue
+            rel = line[mid + 4:idx - 1].strip()
+            tail = line[idx:].strip()
+            source = tail[3:].strip() if tail.lower().startswith("by ") else ""
             if not name or not rel or ".." in rel or "://" in rel:
                 continue
             entries.append({"name": name, "relPath": rel, "source": source})
         return entries
+
+    @staticmethod
+    def _to_compact_tuples(dicts_list: list) -> list:
+        out = []
+        for e in dicts_list:
+            if not isinstance(e, dict):
+                continue
+            nm = str(e.get("name") or "")
+            rp = str(e.get("relPath") or "")
+            sr = str(e.get("source") or "")
+            if nm and rp:
+                out.append((nm, nm.lower(), rp, sr, sr.lower()))
+        return out
+
+    def _schedule_idle_evict(self):
+        if self._evict_timer is not None:
+            self._evict_timer.cancel()
+        t = threading.Timer(self.IDLE_EVICT_SEC, self._evict_if_idle)
+        t.daemon = True
+        self._evict_timer = t
+        t.start()
+
+    def _evict_if_idle(self):
+        evicted = False
+        with self._lock:
+            if self._entries and (time.monotonic() - self._last_used_at) >= self.IDLE_EVICT_SEC:
+                self._entries = []
+                evicted = True
+        if evicted:
+            _trim_working_set()
 
     def _load_disk_cache(self):
         try:
@@ -3720,18 +4098,18 @@ class AutoEqWebClient:
             entries = data.get("entries")
             at = float(data.get("at") or 0)
             if isinstance(entries, list) and len(entries) > 500:
-                self._entries = entries
+                self._entries = self._to_compact_tuples(entries)
                 self._loaded_at = at
                 return (time.time() - at) < self.INDEX_TTL_SEC
         except Exception:
             pass
         return False
 
-    def _save_disk_cache(self):
+    def _save_disk_cache(self, raw_dicts: list):
         try:
-            tmp = self._cache_path + ".tmp"
+            tmp = f"{self._cache_path}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"at": self._loaded_at, "entries": self._entries}, f, ensure_ascii=False)
+                json.dump({"at": self._loaded_at, "entries": raw_dicts}, f, ensure_ascii=False)
             os.replace(tmp, self._cache_path)
         except Exception:
             pass
@@ -3739,26 +4117,35 @@ class AutoEqWebClient:
     def ensure_index(self, force_refresh: bool = False):
         with self._lock:
             now = time.time()
+            self._last_used_at = time.monotonic()
             if not force_refresh and self._entries and (now - self._loaded_at) < self.INDEX_TTL_SEC:
+                self._schedule_idle_evict()
                 return len(self._entries), ""
             if not force_refresh and not self._entries and self._load_disk_cache():
+                self._schedule_idle_evict()
                 return len(self._entries), ""
 
         try:
-            req = urllib.request.Request(self.INDEX_URL, headers={"User-Agent": "TaurusSuite/4.0"})
-            with urllib.request.urlopen(req, timeout=18) as resp:
-                raw = resp.read().decode("utf-8", "replace")
+            with _safe_urlopen(
+                self.INDEX_URL, exact_hosts=("raw.githubusercontent.com",),
+                timeout=18, headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"},
+            ) as resp:
+                raw = resp.read(4 * 1024 * 1024).decode("utf-8", "replace")
             parsed = self.parse_index_markdown(raw)
             if len(parsed) > 100:
+                compact = self._to_compact_tuples(parsed)
                 with self._lock:
-                    self._entries = parsed
+                    self._entries = compact
                     self._loaded_at = time.time()
-                    self._save_disk_cache()
-                return len(parsed), ""
+                    self._last_used_at = time.monotonic()
+                    self._save_disk_cache(parsed)
+                    self._schedule_idle_evict()
+                return len(compact), ""
             return len(self._entries), "AutoEQ index returned unexpectedly few entries"
         except Exception as e:
             with self._lock:
                 if self._entries:
+                    self._schedule_idle_evict()
                     return len(self._entries), ""
             return 0, f"Could not reach AutoEQ online database: {e}"
 
@@ -3769,40 +4156,40 @@ class AutoEqWebClient:
         limit = max(1, min(60, int(limit or 30)))
 
         with self._lock:
-            pool = list(self._entries)
+            pool = self._entries
+            self._last_used_at = time.monotonic()
 
         if not pool:
             return {"ok": False, "error": err or "AutoEQ index unavailable", "totalIndexed": 0, "results": []}
 
-        scored = []
-        for ent in pool:
-            nl = ent["name"].lower()
-            sl = ent["source"].lower()
-            hay = nl + " " + sl
-            if tokens and not all(tok in hay for tok in tokens):
-                continue
-            score = 0
-            if q:
-                if nl == q:
-                    score += 600
-                elif nl.startswith(q):
-                    score += 240
-                elif q in nl:
-                    score += 120
-                else:
-                    score += 40
-            for pref_src, bonus in self.PREFERRED_SOURCES.items():
-                if pref_src in sl:
-                    score += bonus
-                    break
-            score -= min(40, len(nl) // 3)
-            scored.append((score, ent))
+        def _scored_iter():
+            for nm, nl, rp, sr, sl in pool:
+                if tokens:
+                    hay = nl + " " + sl
+                    if not all(tok in hay for tok in tokens):
+                        continue
+                score = 0
+                if q:
+                    if nl == q:
+                        score += 600
+                    elif nl.startswith(q):
+                        score += 240
+                    elif q in nl:
+                        score += 120
+                    else:
+                        score += 40
+                for pref_src, bonus in self.PREFERRED_SOURCES:
+                    if pref_src in sl:
+                        score += bonus
+                        break
+                score -= min(40, len(nl) // 3)
+                yield (-score, nl, nm, rp, sr)
 
-        scored.sort(key=lambda x: (-x[0], x[1]["name"].lower()))
+        top = heapq.nsmallest(limit, _scored_iter())
         return {
             "ok": True,
             "totalIndexed": total,
-            "results": [x[1] for x in scored[:limit]],
+            "results": [{"name": x[2], "relPath": x[3], "source": x[4]} for x in top],
         }
 
     @staticmethod
@@ -3844,9 +4231,11 @@ class AutoEqWebClient:
         last_err = "Profile file not found in AutoEQ repository."
         for fmt, url in candidates:
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "TaurusSuite/4.0"})
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    txt = resp.read().decode("utf-8", "replace")
+                with _safe_urlopen(
+                    url, exact_hosts=("raw.githubusercontent.com",),
+                    timeout=12, headers={"User-Agent": f"TaurusSuite/{TAURUS_VERSION}"},
+                ) as resp:
+                    txt = resp.read(256 * 1024).decode("utf-8", "replace")
                 if txt.strip():
                     out = {
                         "ok": True,
@@ -3857,7 +4246,7 @@ class AutoEqWebClient:
                         "cached": False,
                     }
                     try:
-                        tmp = cache_file + ".tmp"
+                        tmp = f"{cache_file}.{os.getpid()}.tmp"
                         with open(tmp, "w", encoding="utf-8") as f:
                             json.dump(out, f, ensure_ascii=False)
                         os.replace(tmp, cache_file)
@@ -3876,11 +4265,23 @@ AUTOEQ_WEB = AutoEqWebClient()
 def _resolve_cors_origin(origin: str) -> str:
     if not origin:
         return "https://xpui.app.spotify.com"
-    if origin in ("https://xpui.app.spotify.com", "null"):
+    if len(origin) > 128 or any(ord(ch) < 32 or ord(ch) >= 127 for ch in origin):
+        return ""
+    if origin == "https://xpui.app.spotify.com":
         return origin
-    if origin.startswith(("http://127.0.0.1", "http://localhost")) and "@" not in origin and "/" not in origin[8:]:
+    try:
+        u = urllib.parse.urlparse(origin)
+        if u.scheme != "http" or u.username is not None or u.password is not None:
+            return ""
+        if u.path or u.params or u.query or u.fragment:
+            return ""
+        if (u.hostname or "").lower() not in ("127.0.0.1", "localhost"):
+            return ""
+        if u.port is not None and not (1 <= u.port <= 65535):
+            return ""
         return origin
-    return ""
+    except Exception:
+        return ""
 
 
 def _safe_int(val, default: int = 0) -> int:
@@ -3898,8 +4299,38 @@ def _safe_float(val, default: float = 0.0) -> float:
         return default
 
 
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers: int = 32):
+        self._worker_sem = threading.Semaphore(max_workers)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_sem.release()
+
+    def process_request(self, request, client_address):
+        if not self._worker_sem.acquire(timeout=2.0):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_sem.release()
+            raise
+
+
 class SlskHttpHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # Eliminates 40-200ms Windows loopback Nagle+Delayed-ACK latency.
 
     def setup(self):
         super().setup()
@@ -3915,20 +4346,22 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
             return None
         return allowed
 
-    def _send_json(self, status: int, obj: dict, allowed_origin: str = ""):
+    def _send_json(self, status: int, obj: dict, allowed_origin: str = "", head_only: bool = False):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Keep-Alive", "timeout=5, max=100")
         if allowed_origin:
             self.send_header("Access-Control-Allow-Origin", allowed_origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
 
     def _read_json(self, max_bytes: int = 16 * 1024 * 1024):
         try:
@@ -3959,14 +4392,14 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.send_header("Access-Control-Allow-Origin", allowed)
         self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.end_headers()
 
     def _serve_file_ranged(self, path: str, content_type: str, head_only: bool = False, allowed: str = ""):
         if not path or not os.path.isfile(path):
-            self._send_json(404, {"error": "file_unavailable"}, allowed)
+            self._send_json(404, {"error": "file_unavailable"}, allowed, head_only=head_only)
             return
         total = os.path.getsize(path)
         start, end = 0, max(0, total - 1)
@@ -4021,14 +4454,23 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         allowed = self._cors_origin()
         if allowed is None:
-            self._send_json(403, {"error": "origin_forbidden"}, "")
+            self._send_json(403, {"error": "origin_forbidden"}, "", head_only=True)
             return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/artwork/video":
             qs = urllib.parse.parse_qs(parsed.query)
             url = (qs.get("url") or [""])[0]
             size = _safe_int((qs.get("size") or ["1080"])[0], 1080)
-            self._serve_file_ranged(WEBM_CACHE.ensure_webm(url, size), "video/webm", head_only=True, allowed=allowed)
+            # Never stall HEAD for 50s transcoding; serve cached metadata if ready, else 404 immediately.
+            cached = WEBM_CACHE.get_cached_webm(url, size)
+            if cached:
+                self._serve_file_ranged(cached, "video/webm", head_only=True, allowed=allowed)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                if allowed:
+                    self.send_header("Access-Control-Allow-Origin", allowed)
+                self.end_headers()
         else:
             self.send_response(404)
             self.send_header("Content-Length", "0")
@@ -4073,9 +4515,9 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
                 self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                 self.wfile.flush()
 
-            streamed_ok = WEBM_CACHE.stream_and_cache_webm(url, size, send_chunk)
+            stream_state = WEBM_CACHE.stream_and_cache_webm(url, size, send_chunk)
             if sent_headers[0]:
-                if streamed_ok:
+                if stream_state == "ok":
                     try:
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
@@ -4085,7 +4527,11 @@ class SlskHttpHandler(BaseHTTPRequestHandler):
                     # Do NOT emit 0\r\n\r\n on aborted/failed FFmpeg stream; close so client sees truncation.
                     self.close_connection = True
                 return
-            self._serve_file_ranged(WEBM_CACHE.ensure_webm(url, size), "video/webm", head_only=False, allowed=allowed)
+            if stream_state == "busy":
+                # Another worker is already encoding this exact key; wait for it instead of failing.
+                self._serve_file_ranged(WEBM_CACHE.ensure_webm(url, size), "video/webm", head_only=False, allowed=allowed)
+            else:
+                self._send_json(404, {"error": "video_transcode_failed"}, allowed)
         elif parsed.path == "/artwork/hud-frames":
             url = (qs.get("url") or [""])[0]
             p = WEBM_CACHE.ensure_hud_strip(url)
@@ -4283,27 +4729,28 @@ def watch_parent_pid(parent_pid: int, server: ThreadingHTTPServer):
         return
     if os.name == "nt":
         SYNCHRONIZE = 0x00100000
+        INFINITE = 0xFFFFFFFF
         h = _kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
         if not h:
             kill_all_subprocesses()
             os._exit(0)
         try:
-            while True:
-                res = _kernel32.WaitForSingleObject(h, 1000)
-                if res == 0:
-                    MANAGER.cancel()
-                    TUNNEL.stop()
-                    kill_all_subprocesses()
-                    try:
-                        server.shutdown()
-                    except Exception:
-                        pass
-                    os._exit(0)
+            # Kernel-blocking INFINITE wait: zero timer wakeups per second while Spotify is running!
+            res = _kernel32.WaitForSingleObject(h, INFINITE)
+            if res == 0:
+                MANAGER.cancel()
+                TUNNEL.stop()
+                kill_all_subprocesses()
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+                os._exit(0)
         finally:
             _kernel32.CloseHandle(h)
     else:
         while True:
-            time.sleep(1.0)
+            time.sleep(2.0)
             try:
                 os.kill(parent_pid, 0)
             except OSError:
@@ -4318,12 +4765,14 @@ def watch_parent_pid(parent_pid: int, server: ThreadingHTTPServer):
 
 
 def run_self_test():
+    import wave
+
     # 1. Secret protection roundtrip
     secret = b"taurus-dpapi-test-!@#123"
     ct = dpapi_protect(secret)
     assert ct != secret and dpapi_unprotect(ct) == secret, "DPAPI/secret roundtrip failed"
 
-    # 2. TrackMatcher scoring & variant filtering + reserved filename safety
+    # 2. TrackMatcher scoring & variant filtering + reserved filename + contraction query safety
     r_good = SLResult()
     r_good.username, r_good.ext, r_good.file_size = "peerA", "flac", 32_000_000
     r_good.path = r"Music\Daft Punk\Discovery\01 One More Time.flac"
@@ -4341,6 +4790,8 @@ def run_self_test():
     cands = rank_candidates([r_live, r_good], "One More Time - 2001 Remaster", "Daft Punk", 320.0)
     assert len(cands) == 1 and cands[0].username == "peerA", f"Unexpected ranking: {cands}"
     assert safe_filename("", "CON", "flac").startswith("_CON"), "Windows reserved name not escaped"
+    assert safe_filename("", "CON.test", "flac").startswith("_CON.test"), "Dotted Windows reserved name not escaped"
+    assert "Dont" in build_search_query("Queen", "Don't Stop Me Now"), "Contraction word dropped from query"
 
     # 3. IP decoding + ID3v2 strip check
     assert sl_addr_str(0x7F000001) == "127.0.0.1"
@@ -4365,8 +4816,13 @@ def run_self_test():
     xy = rgb_to_hue_xy(30, 215, 96)
     assert 0.1 < xy[0] < 0.4 and 0.4 < xy[1] < 0.8
 
-    # 5. Origin CORS allowlist check
+    # 5. Strict Origin CORS allowlist check (must reject 'null', lookalike hosts, invalid ports, CRLF)
     assert _resolve_cors_origin("https://xpui.app.spotify.com") == "https://xpui.app.spotify.com"
+    assert _resolve_cors_origin("http://127.0.0.1:49732") == "http://127.0.0.1:49732"
+    assert _resolve_cors_origin("http://localhost:49732") == "http://localhost:49732"
+    assert _resolve_cors_origin("null") == "", "'null' origin must be rejected"
+    assert _resolve_cors_origin("http://localhost.evil.com") == "", "Lookalike localhost origin must be rejected"
+    assert _resolve_cors_origin("http://127.0.0.1:99999") == "", "Out-of-range port must be rejected"
     assert _resolve_cors_origin("https://evil.example.com") == ""
 
     # 6. Hangul / Kana digraphs & gemination / Cyrillic romanization
@@ -4375,7 +4831,7 @@ def run_self_test():
     assert offline_romanize("しゃしん") == "shashin", f"Digraph fail: {offline_romanize('しゃしん')}"
     assert offline_romanize("Привет") == "privet"
 
-    # 7. C1 Anti-Fake-FLAC spectral cutoff check (synthetic 15 kHz fake vs 21 kHz true lossless WAV)
+    # 7. Anti-Fake-FLAC spectral cutoff check (synthetic 15 kHz fake vs 21 kHz true lossless WAV)
     sr = 44100
     tmp_fake = os.path.join(get_lossless_dir(), "_test_fake15k.wav")
     tmp_true = os.path.join(get_lossless_dir(), "_test_true21k.wav")
@@ -4392,7 +4848,7 @@ def run_self_test():
         res_true = analyze_lossless_spectrum(tmp_true)
         assert res_fake["ok"] and res_fake["isFake"], f"Fake FLAC not flagged: {res_fake}"
         assert res_true["ok"] and not res_true["isFake"] and res_true["cutoffKhz"] >= 20, f"True FLAC failed: {res_true}"
-        # 8. D1 DJ BPM/Key analyzer check on true WAV
+        # 8. DJ BPM/Key analyzer check on true WAV
         dj = analyze_dj_bpm_key(tmp_true)
         assert dj["ok"] and dj["camelot"] and dj["bpm"] > 0, f"DJ analyzer fail: {dj}"
     finally:
@@ -4400,51 +4856,87 @@ def run_self_test():
             if os.path.exists(p):
                 os.remove(p)
 
-    # 9. Plain text playlist parser + auto-repair + AutoEQ web index parser/path guard
+    # 9. Plain text playlist parser + auto-repair + AutoEQ balanced-paren index parser/path guard
     pl = parse_universal_playlist("", "1. Daft Punk - Digital Love\n2. Radiohead - Reckoner")
     assert pl["ok"] and len(pl["tracks"]) == 2 and pl["tracks"][0]["artist"] == "Daft Punk"
     rep = run_auto_repair()
     assert rep["ok"]
     ae_sample = (
         "- [Sennheiser HD 650](./oratory1990/over-ear/Sennheiser%20HD%20650) by oratory1990 on GRAS\n"
-        "- [1MORE Aero (ANC Off)](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)) by HypetheSonics on GRAS\n"
+        "- [1MORE Aero (ANC Off)](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)) by HypetheSonics (GRAS)\n"
         "- [Bad](../etc/passwd) by bad"
     )
     ae_parsed = AutoEqWebClient.parse_index_markdown(ae_sample)
-    assert len(ae_parsed) == 2 and ae_parsed[1]["relPath"].endswith("(ANC%20Off)")
+    assert len(ae_parsed) == 2 and ae_parsed[1]["relPath"].endswith("(ANC%20Off)"), f"Balanced-paren fail: {ae_parsed}"
+    assert ae_parsed[1]["source"] == "HypetheSonics (GRAS)", f"Source split fail: {ae_parsed[1]}"
     assert AutoEqWebClient._validate_rel_path("../secret") == ""
     assert AutoEqWebClient._validate_rel_path("oratory1990/over-ear/Sennheiser%20HD%20650") != ""
 
-    print("ALL TAURUS SUITE v4.0 PYTHON HELPER UNIT TESTS PASSED")
+    # 10. ScrobbleManager non-deadlock regression test (offline queue flush + auth failure must never self-deadlock!)
+    sm = ScrobbleManager()
+    sm.cfg["enabled"] = False
+    sm.queue = [{"artist": "A", "track": "B", "album": "", "ts": 1000}]
+    sm._save_queue = lambda: None
+    sm._save = lambda: None
+    sm._submit_sync({"artist": "C", "track": "D", "album": "", "ts": 1001})
+    assert len(sm.queue) == 0 and sm.last_status["totalSubmitted"] >= 2, "Scrobbler queue flush failed"
+    sm._lfm_post = lambda *a, **kw: {"error": 4, "message": "Invalid auth"}
+    bad_cfg = sm.configure({"lastfmUser": "u", "lastfmPassword": "p", "lastfmApiKey": "k", "lastfmApiSecret": "s"})
+    assert bad_cfg["ok"] is False and "Invalid auth" in bad_cfg["error"], "Scrobbler auth error handling failed"
+
+    print("ALL TAURUS SUITE v4.1 PYTHON HELPER UNIT TESTS PASSED")
+
+
+def _parse_cli_args(argv):
+    port = DEFAULT_PORT
+    parent_pid = 0
+    self_test = False
+    i = 0
+    n = len(argv)
+    while i < n:
+        a = argv[i]
+        if a == "--self-test":
+            self_test = True
+        elif a == "--port" and i + 1 < n:
+            port = _safe_int(argv[i + 1], DEFAULT_PORT)
+            i += 1
+        elif a.startswith("--port="):
+            port = _safe_int(a.split("=", 1)[1], DEFAULT_PORT)
+        elif a == "--parent-pid" and i + 1 < n:
+            parent_pid = _safe_int(argv[i + 1], 0)
+            i += 1
+        elif a.startswith("--parent-pid="):
+            parent_pid = _safe_int(a.split("=", 1)[1], 0)
+        i += 1
+    return port, parent_pid, self_test
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--parent-pid", type=int, default=0)
-    parser.add_argument("--self-test", action="store_true")
-    args = parser.parse_args()
+    global ACTIVE_PORT
+    port, parent_pid, self_test = _parse_cli_args(sys.argv[1:])
+    ACTIVE_PORT = port
 
-    if args.self_test:
+    if self_test:
         run_self_test()
         return
 
     server = None
     for _ in range(25):
         try:
-            ThreadingHTTPServer.allow_reuse_address = (os.name != "nt")
-            server = ThreadingHTTPServer(("127.0.0.1", args.port), SlskHttpHandler)
+            _BoundedThreadingHTTPServer.allow_reuse_address = (os.name != "nt")
+            server = _BoundedThreadingHTTPServer(("127.0.0.1", port), SlskHttpHandler, max_workers=32)
             break
         except OSError:
             time.sleep(0.2)
     if server is None:
         sys.exit(1)
 
-    if args.parent_pid > 0:
-        threading.Thread(target=watch_parent_pid, args=(args.parent_pid, server), daemon=True).start()
+    if parent_pid > 0:
+        threading.Thread(target=watch_parent_pid, args=(parent_pid, server), daemon=True).start()
 
+    _trim_working_set()
     try:
-        server.serve_forever(poll_interval=0.5)
+        server.serve_forever(poll_interval=2.0)
     except KeyboardInterrupt:
         pass
     finally:

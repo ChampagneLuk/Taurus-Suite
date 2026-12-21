@@ -169,16 +169,21 @@ TaurusAudioConfig AtomicAudioConfig::Load() const {
     }
 }
 
-void AtomicAudioConfig::Store(const TaurusAudioConfig& in) {
+void AtomicAudioConfig::StoreLocked(const TaurusAudioConfig& in) {
     TaurusAudioConfig clean = Sanitize(in);
-    clean.generation = gen_.fetch_add(1, std::memory_order_relaxed) + 1;
-    // Seqlock write protocol (single writer serialized via control server or atomic CAS for safety)
+    uint32_t nextGen = gen_.load(std::memory_order_relaxed) + 1;
+    clean.generation = nextGen;
     uint32_t s = seq_.load(std::memory_order_relaxed);
-    while ((s & 1u) || !seq_.compare_exchange_weak(s, s + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-        s = seq_.load(std::memory_order_relaxed);
-    }
+    seq_.store(s + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     std::memcpy(&data_, &clean, sizeof(clean));
     seq_.store(s + 2, std::memory_order_release);
+    gen_.store(nextGen, std::memory_order_release);
+}
+
+void AtomicAudioConfig::Store(const TaurusAudioConfig& in) {
+    std::lock_guard<std::mutex> lk(writeMutex_);
+    StoreLocked(in);
 }
 
 void AtomicAudioConfig::RequestReset() {
@@ -220,8 +225,12 @@ std::vector<std::string> ListIrFiles() {
     if (DIR* d = opendir(dir.c_str())) {
         while (auto* ent = readdir(d)) {
             std::string name(ent->d_name);
-            if (name.size() > 4 && name.substr(name.size() - 4) == ".wav" && files.size() < 64) {
-                files.push_back(std::move(name));
+            if (name.size() > 4 && files.size() < 64) {
+                auto lo = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+                size_t n = name.size();
+                if (lo(name[n - 4]) == '.' && lo(name[n - 3]) == 'w' && lo(name[n - 2]) == 'a' && lo(name[n - 1]) == 'v') {
+                    files.push_back(std::move(name));
+                }
             }
         }
         closedir(d);

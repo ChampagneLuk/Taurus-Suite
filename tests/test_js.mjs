@@ -1,4 +1,4 @@
-// Unit tests for Taurus Suite v4.0 bundled JavaScript algorithms & security/regression checks.
+// Unit tests for Taurus Suite v4.1 bundled JavaScript algorithms & security/regression checks.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -82,11 +82,12 @@ const ex = ctx.__exports;
 // 6a. escHtml escapes single quotes & HTML metacharacters
 assert.equal(ex.escHtml(`<a href="'x'">&`), "&lt;a href=&quot;&#39;x&#39;&quot;&gt;&amp;");
 
-// 6b. cleanSpotifyUrl strips ?si= and preserves path
+// 6b. cleanSpotifyUrl strips ?si= and preserves path, and leaves non-URLs intact
 assert.equal(
   ex.cleanSpotifyUrl("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc123&utm_source=copy"),
   "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
 );
+assert.equal(ex.cleanSpotifyUrl("spotify:track:4cOdK2wGLETKBW3PvgPWqT"), "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
 
 // 6c. normalizeTrackUri enforces strict 22-char base62 ID
 assert.equal(ex.normalizeTrackUri("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=1"), "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
@@ -101,12 +102,12 @@ assert.equal(gRes.eqGains[0], -3.5);
 assert.equal(gRes.eqGains[8], 2.0);
 assert.equal(gRes.eqGains[14], -1.5);
 
-// 6e. AutoEQ ParametricEQ.txt + REW parser (Unicode minus, LS/PK/HS filters, preamp)
+// 6e. AutoEQ ParametricEQ.txt + REW parser (Unicode minus, LS/PK/HS/LSC slope tokens, >10 filter top-|gain| selection)
 const pRes = ex.parseAutoEqOrRew(`
 Preamp: -4.2 dB
-Filter 1: ON LS Fc 105 Hz Gain 3.5 dB Q 0.71
+Filter 1: ON LSC 12dB Fc 105 Hz Gain 3.5 dB Q 0.71
 Filter 2: ON PK Fc 210 Hz Gain \u22122.4 dB Q 1.40
-Filter 3: ON HS Fc 10000 Hz Gain 1.8 dB Q 0.71
+Filter 3: ON HSC Fc 10000 Hz Gain 1.8 dB Q 0.71
 Filter 4: OFF PK Fc 500 Hz Gain 5.0 dB Q 2.0
 `);
 assert.equal(pRes.mode, "peq");
@@ -116,6 +117,13 @@ assert.equal(pRes.peqBands[1].gainDb, -2.4);
 assert.equal(pRes.peqBands[2].type, 2);
 assert.equal(pRes.peqBands[3].enabled, false);
 
+const manyRew = Array.from({ length: 12 }, (_, i) =>
+  `Filter ${i + 1}: ON PK Fc ${50 + i * 200} Hz Gain ${(i === 11 ? 9.5 : 0.2 * (i + 1)).toFixed(1)} dB Q 1.4`
+).join("\n");
+const manyRes = ex.parseAutoEqOrRew(manyRew);
+assert.equal(manyRes.peqBands.length, 10);
+assert.ok(manyRes.peqBands.some((b) => Math.abs(b.gainDb - 9.5) < 0.01), "Top |gain| filter beyond index 10 must be preserved");
+
 // 6f. Unicode findLocalMatch (Japanese & Cyrillic titles must NOT collapse to empty strings!)
 ex.setLosslessFiles([
   { name: "YOASOBI - アイドル.flac", durationSec: 213 },
@@ -124,12 +132,17 @@ ex.setLosslessFiles([
 assert.equal(ex.findLocalMatch({ rawTitle: "アイドル", artist: "YOASOBI", durationSec: 213 }), "YOASOBI - アイドル.flac");
 assert.equal(ex.findLocalMatch({ rawTitle: "Группа крови", artist: "Кино", durationSec: 285 }), "Кино - Группа крови.flac");
 
-// 6g. E1 ELRC word-by-word timestamp parser
+// 6g. ELRC word-by-word & multi-timestamp LRC parser
 const lrc = ex.parseLrc("[00:12.50] <00:12.50>Hello <00:13.20>world");
 assert.equal(lrc.length, 1);
 assert.equal(lrc[0].words.length, 2);
 assert.equal(lrc[0].words[1].text, "world");
 assert.equal(Math.round(lrc[0].words[1].ms), 13200);
+const multiLrc = ex.parseLrc("[01:20.00][00:10.50] Repeated chorus");
+assert.equal(multiLrc.length, 2);
+assert.equal(Math.round(multiLrc[0].ms), 10500);
+assert.equal(Math.round(multiLrc[1].ms), 80000);
+assert.equal(multiLrc[0].text, "Repeated chorus");
 
 // 6h. J3 Live Chord detector (A minor triad = A(9), C(0), E(4))
 const chromaAm = [0.95, 0, 0, 0, 0.9, 0, 0, 0, 0, 1.0, 0, 0];
@@ -145,16 +158,17 @@ const clean = ex.stripUnsafeKeys(dirty);
 assert.equal(Object.prototype.hasOwnProperty.call(clean, "__proto__"), false);
 assert.equal(clean.ok, 1);
 
-// 6k. AutoEQ live INDEX.md parser + path traversal guard
+// 6k. AutoEQ live INDEX.md balanced-paren parser + path traversal guard (incl. trailing "(GRAS)" in source)
 const idxEntries = ex.parseAutoEqIndexMarkdown(
   "- [Sennheiser HD 650](./oratory1990/over-ear/Sennheiser%20HD%20650) by oratory1990 on GRAS\n" +
-  "- [1MORE Aero (ANC Off)](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)) by HypetheSonics on GRAS\n" +
+  "- [1MORE Aero (ANC Off)](./HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)) by HypetheSonics (GRAS)\n" +
   "- [Evil](../secret/file) by bad\n" +
   "- [HyperX Cloud II](./rtings/over-ear/HyperX%20Cloud%20II) by rtings"
 );
 assert.equal(idxEntries.length, 3);
 assert.equal(idxEntries[0].name, "Sennheiser HD 650");
 assert.equal(idxEntries[1].relPath, "HypetheSonics/GRAS%20RA0045%20in-ear/1MORE%20Aero%20(ANC%20Off)");
+assert.equal(idxEntries[1].source, "HypetheSonics (GRAS)");
 assert.equal(idxEntries[2].relPath, "rtings/over-ear/HyperX%20Cloud%20II");
 
 // 6l. Regression check: no internal catalog code prefixes in visible UI strings
@@ -212,6 +226,9 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
     requestAnimationFrame: () => 1, cancelAnimationFrame: noop,
     addEventListener: noop, removeEventListener: noop,
     MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+    AbortController,
+    getComputedStyle: () => ({ getPropertyValue: () => "#1ed760" }),
     Image: class { set src(_) {} },
     AudioContext: null, webkitAudioContext: null,
     performance: { now: () => 0 },
@@ -246,4 +263,4 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
   uiSandbox.__smoke.renderAllTabs(true);
 }
 
-console.log("ALL TAURUS SUITE v4.0 FRONTEND JS UNIT & REGRESSION TESTS PASSED");
+console.log("ALL TAURUS SUITE v4.1 FRONTEND JS UNIT & REGRESSION TESTS PASSED");

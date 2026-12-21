@@ -1,4 +1,4 @@
-﻿# Taurus Suite — 1-Line Full Windows Suite Installer (Auto-installs Spicetify + Marketplace if missing)
+﻿# Taurus Suite v4.1 — 1-Line Full Windows Suite Installer (Auto-installs Spicetify + Marketplace if missing)
 # Usage: irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -11,10 +11,14 @@ $SpotifyPrefs = Join-Path $SpotifyDir "prefs"
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Taurus Suite v4.0 — Full Windows WASAPI + Lossless Setup  " -ForegroundColor Cyan
+Write-Host "  Taurus Suite v4.1 — Full Windows WASAPI + Lossless Setup  " -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+    throw "Taurus Suite Windows native WASAPI engine requires 64-bit x64 Windows."
+}
+
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 if (-not (Test-Path $SpotifyExe)) {
     throw "Classic Spotify Desktop not found at $SpotifyExe. Install the standard Spotify Desktop client from https://www.spotify.com/download/windows/ (not Microsoft Store), open it once, and re-run this installer."
@@ -51,9 +55,26 @@ function Invoke-SpicetifySafe {
     }
 }
 
+function Get-RealPython {
+    foreach ($name in @("python", "python3", "py")) {
+        foreach ($cmd in (Get-Command $name -All -ErrorAction SilentlyContinue)) {
+            $p = $cmd.Source
+            if (-not $p -or $p -like "*\WindowsApps\*") { continue }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $ver = & $p -c "import sys; print(sys.version_info[0]*100+sys.version_info[1])" 2>$null
+                if ($LASTEXITCODE -eq 0 -and [int]$ver -ge 308) { return $p }
+            } catch {} finally { $ErrorActionPreference = $prevEap }
+        }
+    }
+    return $null
+}
+
 # 1. Check / auto-install Spicetify CLI (non-interactive, works elevated or standard)
 $SpicetifyLocalDir = Join-Path $env:LOCALAPPDATA "spicetify"
-if ((Test-Path (Join-Path $SpicetifyLocalDir "spicetify.exe")) -and ($env:PATH -notlike "*$SpicetifyLocalDir*")) {
+$pathParts = ($env:PATH -split ';') | Where-Object { $_ }
+if ((Test-Path (Join-Path $SpicetifyLocalDir "spicetify.exe")) -and ($pathParts -notcontains $SpicetifyLocalDir)) {
     $env:PATH = "$SpicetifyLocalDir;$env:PATH"
 }
 if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
@@ -61,18 +82,21 @@ if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/spicetify/cli/releases/latest" -Headers @{ "User-Agent" = "TaurusSuite-Installer" }
     $tag = $rel.tag_name
     $ver = $tag.TrimStart("v")
-    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } elseif ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x32" }
-    $spZipUrl = "https://github.com/spicetify/cli/releases/download/$tag/spicetify-$ver-windows-$arch.zip"
-    $spZip = Join-Path $env:TEMP "spicetify-$ver.zip"
+    $spZipUrl = "https://github.com/spicetify/cli/releases/download/$tag/spicetify-$ver-windows-x64.zip"
+    $spZip = Join-Path $env:TEMP ("spicetify-" + $ver + "-" + [guid]::NewGuid().ToString("N").Substring(0, 6) + ".zip")
 
     New-Item -ItemType Directory -Force -Path $SpicetifyLocalDir | Out-Null
     Write-Host "    Downloading Spicetify $tag..."
-    Invoke-WebRequest -Uri $spZipUrl -OutFile $spZip -UseBasicParsing
-    Expand-Archive -Path $spZip -DestinationPath $SpicetifyLocalDir -Force
-    Remove-Item -Force $spZip -ErrorAction SilentlyContinue
+    try {
+        Invoke-WebRequest -Uri $spZipUrl -OutFile $spZip -UseBasicParsing
+        Expand-Archive -Path $spZip -DestinationPath $SpicetifyLocalDir -Force
+    } finally {
+        Remove-Item -Force $spZip -ErrorAction SilentlyContinue
+    }
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not $userPath -or ($userPath -notlike "*$SpicetifyLocalDir*")) {
+    $uParts = @($userPath -split ';') | Where-Object { $_ }
+    if ($uParts -notcontains $SpicetifyLocalDir) {
         $newPath = if ($userPath) { "$userPath;$SpicetifyLocalDir" } else { $SpicetifyLocalDir }
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     }
@@ -97,6 +121,7 @@ if (-not (Test-Path (Join-Path $MarketDir "index.js"))) {
     try {
         Invoke-WebRequest -Uri "https://github.com/spicetify/marketplace/releases/latest/download/marketplace.zip" -OutFile $mkZip -UseBasicParsing
         Expand-Archive -Path $mkZip -DestinationPath $mkTmp -Force
+        Remove-Item -Force $mkZip -ErrorAction SilentlyContinue
         $distDir = Join-Path $mkTmp "marketplace-dist"
         if (Test-Path $distDir) {
             Copy-Item -Recurse -Force "$distDir\*" $MarketDir
@@ -112,15 +137,15 @@ if (-not (Test-Path (Join-Path $MarketDir "index.js"))) {
     }
 }
 
-# 3. Ensure Python 3 and FFmpeg are available (for Apple Music 1080p Animated Artworks + Soulseek FLAC)
+# 3. Ensure real Python 3.8+ (ignoring WindowsApps Store stubs) and FFmpeg are available
 $PathNeedsRefresh = $false
-if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Command pythonw -ErrorAction SilentlyContinue)) {
+if (-not (Get-RealPython)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "==> Installing Python 3 via winget (for Animated Artwork & Soulseek helper)..."
         winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements --silent
         $PathNeedsRefresh = $true
     } else {
-        Write-Host "[!] Python 3 not found. Install Python 3 to enable Apple Music Animated Artwork & Soulseek FLAC." -ForegroundColor Yellow
+        Write-Host "[!] Python 3.8+ not found. Install Python 3 to enable Apple Music Animated Artwork & Soulseek FLAC." -ForegroundColor Yellow
     }
 }
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
@@ -158,12 +183,16 @@ try {
     }
 
     Write-Host "==> Running Taurus Suite installer..."
-    & powershell -ExecutionPolicy Bypass -File (Join-Path $TmpDir "install.ps1")
-    if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited with code $LASTEXITCODE" }
+    & (Join-Path $TmpDir "install.ps1")
 
     Write-Host ""
     Write-Host "==> Done! Launching Spotify Desktop with Taurus Suite..." -ForegroundColor Green
-    Start-Process $SpotifyExe
+    if ($IsAdmin) {
+        # Launch via explorer.exe so Spotify runs non-elevated (preserves drag-and-drop and UIPI compatibility).
+        Start-Process "explorer.exe" -ArgumentList "`"$SpotifyExe`""
+    } else {
+        Start-Process $SpotifyExe
+    }
 } finally {
     if (Test-Path $TmpDir) {
         Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue

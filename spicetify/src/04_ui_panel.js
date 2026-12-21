@@ -1,5 +1,5 @@
   // =========================================================================
-  // 8-TAB LIQUID GLASS CONTROL PANEL UI (v4.0 — Copy/Paste Safe, Scroll-Safe)
+  // 8-TAB LIQUID GLASS CONTROL PANEL UI (v4.1 — Copy/Paste Safe, Scroll-Safe, Perf-Tuned)
   // =========================================================================
   const ICON_SVG =
     '<svg role="img" height="16" width="16" viewBox="0 0 16 16" fill="currentColor">' +
@@ -38,8 +38,8 @@
     const active = activeFeatureNames();
     playbarBtn.active = Boolean(state.lossless.active || (state.connected && state.config.masterEnabled && active.length > 0) || local.ambientEnabled);
     playbarBtn.label = state.connected
-      ? `Taurus Audio Suite v4.0 (${active.length ? active.join(" · ") : "Off"})`
-      : "Taurus Suite v4.0 (Standalone Spicetify Mode)";
+      ? `Taurus Audio Suite v${TAURUS_VER} (${active.length ? active.join(" · ") : "Off"})`
+      : `Taurus Suite v${TAURUS_VER} (Standalone Spicetify Mode)`;
   }
 
   function injectStyles() {
@@ -58,7 +58,6 @@
         box-shadow:0 24px 64px rgba(0,0,0,0.68), inset 0 1px 0 rgba(255,255,255,0.14);
       }
       #${PANEL_ID} *, .ts-modal * { box-sizing:border-box; }
-      /* Re-enable native text selection & copy/paste inside every input/textarea/select! */
       #${PANEL_ID} input, #${PANEL_ID} textarea, #${PANEL_ID} select, .ts-modal input, .ts-modal textarea, .ts-selectable {
         user-select:text !important; -webkit-user-select:text !important;
       }
@@ -129,11 +128,17 @@
     document.head.appendChild(s);
   }
 
-  function makeToggle(isOn, onChange) {
+  function makeToggle(isOn, onChange, toggleId = "") {
     const b = document.createElement("button");
     b.className = "ts-sw" + (isOn ? " on" : "");
-    b.addEventListener("click", () => onChange(!isOn));
+    if (toggleId) b.id = toggleId;
+    b.addEventListener("click", () => onChange(!b.classList.contains("on")));
     return b;
+  }
+
+  function setToggleVisual(toggleId, isOn) {
+    const el = panelEl?.querySelector("#" + toggleId);
+    if (el) el.classList.toggle("on", Boolean(isOn));
   }
 
   function makeSlider(label, val, min, max, step, fmtFn, onChange) {
@@ -153,10 +158,10 @@
     return wrap;
   }
 
-  function makeOptRow(title, hint, isOn, onChange) {
+  function makeOptRow(title, hint, isOn, onChange, toggleId = "") {
     const row = document.createElement("div"); row.className = "ts-row";
     row.innerHTML = `<div style="min-width:0;flex:1"><div class="ts-label">${escHtml(title)}</div>${hint ? `<div class="ts-hint">${escHtml(hint)}</div>` : ""}</div>`;
-    row.appendChild(makeToggle(isOn, onChange));
+    row.appendChild(makeToggle(isOn, onChange, toggleId));
     return row;
   }
 
@@ -164,7 +169,6 @@
     if (panelEl) return panelEl;
     panelEl = document.createElement("div");
     panelEl.id = PANEL_ID;
-    // Protect inputs/textareas inside panel from Spotify's global keyboard/clipboard/contextmenu hijacking!
     ["click", "pointerdown", "mousedown"].forEach((ev) => panelEl.addEventListener(ev, (e) => e.stopPropagation()));
     ["keydown", "keyup", "keypress", "paste", "copy", "cut", "contextmenu"].forEach((ev) => {
       panelEl.addEventListener(ev, (e) => {
@@ -172,7 +176,6 @@
       });
     });
     document.body.appendChild(panelEl);
-    // Close on pointerdown outside panel (never closes when dragging a text selection outside panel bounds!).
     document.addEventListener("pointerdown", (e) => {
       if (!isOpen) return;
       if (panelEl.contains(e.target) || playbarBtn?.element?.contains?.(e.target)) return;
@@ -196,13 +199,20 @@
 
   async function refreshJamChat() {
     if (!state.connected || !state.config.webJamEnabled) return;
-    try {
-      const r = await fetch(`${API}/api/jam/chat`);
-      if (r.ok) {
-        const j = await r.json();
-        jamChatMessages = Array.isArray(j.messages) ? j.messages.slice(-12) : [];
+    const res = await safeFetchJson(`${API}/api/jam/chat`, { cache: "no-store" });
+    if (res.ok && res.data) {
+      const nextMsgs = Array.isArray(res.data.messages) ? res.data.messages.slice(-12) : [];
+      const changed = JSON.stringify(nextMsgs) !== JSON.stringify(jamChatMessages);
+      jamChatMessages = nextMsgs;
+      if (changed && isOpen && activeTab === "system") {
+        const box = panelEl?.querySelector("#ts-jam-chat-box");
+        if (box) {
+          box.innerHTML = jamChatMessages.length
+            ? jamChatMessages.slice(-6).map((m) => `<div style="font-size:10.5px"><b style="color:#86efac">${escHtml(m.user || "Guest")}:</b> ${escHtml(m.text || "")}</div>`).join("")
+            : `<div class="ts-hint">Room Chat active — share the LAN or Cloudflare Tunnel URL so friends can chat & control queue.</div>`;
+        }
       }
-    } catch {}
+    }
   }
 
   function renderPanel(resetScroll = false) {
@@ -211,7 +221,6 @@
     const c = state.config, t = state.telemetry, ll = state.lossless, sys = state.system;
     panelEl.innerHTML = "";
 
-    // Header
     const head = document.createElement("div"); head.className = "ts-head";
     const hLeft = document.createElement("div");
     const statusLabel = !state.connected
@@ -220,10 +229,10 @@
         ? `${t.exclusiveActive ? "EXCLUSIVE" : "WASAPI"} · ${(t.sampleRate / 1000).toFixed(t.sampleRate % 1000 ? 1 : 0)} kHz/${t.bitsPerSample}b · ${t.lastProcessUs} µs${sys.duckingActive ? " · DUCK" : ""}`
         : `WASAPI v${TAURUS_VER} ready`;
     const llBadge = ll.active ? `<span class="ts-badge-ll">LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k</span>` : "";
-    const recBadge = sys.recording ? `<span class="ts-badge-rec">REC ${Math.round(sys.recordSec)}s</span>` : "";
+    const recBadge = sys.recording ? `<span class="ts-badge-rec">REC ${Math.round(sys.recordSec || 0)}s</span>` : "";
     const safeBadge = sys.safeModeActive ? `<span class="ts-badge-rec">SAFE</span>` : "";
     hLeft.innerHTML =
-      `<div class="ts-title-row"><span class="ts-title">Taurus Suite v4.0</span><span id="ts-live-badges" style="display:inline-flex;gap:5px">${safeBadge}${llBadge}${recBadge}</span></div>` +
+      `<div class="ts-title-row"><span class="ts-title">Taurus Suite v${TAURUS_VER}</span><span id="ts-live-badges" style="display:inline-flex;gap:5px">${safeBadge}${llBadge}${recBadge}</span></div>` +
       `<div class="ts-sub"><span id="ts-live-dot" class="ts-dot ${state.connected && t.hookInstalled ? "live" : ""}"></span><span id="ts-live-sub">${escHtml(statusLabel)}</span></div>`;
     const hRight = document.createElement("div"); hRight.style.cssText = "display:flex;align-items:center;gap:6px";
     const bCmd = document.createElement("button"); bCmd.className = "ts-btn"; bCmd.textContent = "⌘K"; bCmd.title = "Command Palette (Ctrl+K)";
@@ -232,7 +241,6 @@
     head.append(hLeft, hRight);
     panelEl.appendChild(head);
 
-    // 8 Tabs
     const tabs = document.createElement("div"); tabs.className = "ts-tabs";
     const tabDefs = [
       ["reverb", "Reverb/FX"], ["spatial", "Spatial/EQ"], ["lossless", "Lossless"], ["ambient", "Ambient"],
@@ -246,7 +254,7 @@
         const changed = activeTab !== id;
         activeTab = id;
         visualizer.sync();
-        if (id === "lossless" || id === "system") Promise.all([losslessMgr.refreshFiles(), losslessMgr.fetchSlsk(), librarySocial.refreshAudioDevices()]).then(() => safeRenderPanel());
+        if (id === "lossless" || id === "system") Promise.all([losslessMgr.refreshFiles(), losslessMgr.fetchSlsk(), librarySocial.refreshAudioDevices(), refreshJamChat()]).then(() => safeRenderPanel());
         if (id === "lyrics") lyricsEngine.loadForTrack(getCurrentTrack());
         renderPanel(changed);
       });
@@ -272,7 +280,6 @@
 
     // ==================== TAB 1: REVERB / FX ====================
     if (activeTab === "reverb") {
-      // O5: Multi-Profile Mode Switcher
       const cMode = document.createElement("div"); cMode.className = "ts-card";
       cMode.innerHTML = `<div class="ts-label">Instant Suite Modes (DSP + Theme + System)</div>`;
       const mg = document.createElement("div"); mg.className = "ts-grid5";
@@ -284,7 +291,6 @@
       });
       cMode.appendChild(mg); body.appendChild(cMode);
 
-      // A8: Instant DSP Profiles + Per-Track/Album/Playlist Saver
       const cSnap = document.createElement("div"); cSnap.className = "ts-card";
       const sr = document.createElement("div"); sr.className = "ts-row";
       sr.innerHTML = `<span class="ts-label">DSP Profiles & Per-Track Auto-DSP</span>`;
@@ -292,7 +298,7 @@
       const bSaveS = document.createElement("button"); bSaveS.className = "ts-btn"; bSaveS.textContent = "+ Profile";
       bSaveS.onclick = () => studioPro.openInputModal({
         title: "Save Current DSP Profile", placeholder: "e.g. Studio Headphones",
-        okLabel: "Save", onConfirm: (nm) => { if (!nm.trim()) return; local.customSnapshots[nm.trim()] = { ...state.config }; saveLocalPrefs(); renderPanel(); },
+        okLabel: "Save", onConfirm: (nm) => { if (!nm.trim()) return; local.customSnapshots[nm.trim()] = cloneDspConfig(state.config); saveLocalPrefs(); renderPanel(); },
       });
       const bTrDsp = document.createElement("button"); bTrDsp.className = "ts-btn"; bTrDsp.textContent = "Pin to Track";
       bTrDsp.onclick = () => studioPro.savePerTrackDsp("track");
@@ -306,7 +312,6 @@
       }
       cSnap.appendChild(sWrap); body.appendChild(cSnap);
 
-      // FDN Reverb (9 Presets)
       const cRev = document.createElement("div"); cRev.className = "ts-card";
       cRev.appendChild(makeOptRow("FDN Studio Reverb (9 Taurus Presets)", "8-channel Hadamard Feedback Delay Network", c.reverbEnabled, (v) => pushConfig({ reverbEnabled: v })));
       const grid = document.createElement("div"); grid.className = "ts-grid3";
@@ -317,13 +322,12 @@
       }
       cRev.append(grid,
         makeSlider("Amount", Math.round(c.reverbAmount), 0, 200, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ reverbAmount: v }, false)),
-        makeSlider("Decay", Number(c.reverbDecayScale).toFixed(2), 0.3, 2.5, 0.05, (v) => `${Number(v).toFixed(2)}x`, (v) => pushConfig({ reverbDecayScale: v }, false)),
+        makeSlider("Decay", Number(c.reverbDecayScale ?? 1).toFixed(2), 0.3, 2.5, 0.05, (v) => `${Number(v).toFixed(2)}x`, (v) => pushConfig({ reverbDecayScale: v }, false)),
         makeSlider("Damping", Math.round(c.reverbDamping), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ reverbDamping: v }, false)),
         makeSlider("Width", Math.round(c.reverbWidth), 0, 150, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ reverbWidth: v }, false))
       );
       body.appendChild(cRev);
 
-      // A3: Real-Time 4-Stem Spectral Mixer + STFT Karaoke + Local Demucs
       const cVoc = document.createElement("div"); cVoc.className = "ts-card";
       cVoc.appendChild(makeOptRow("4-Stem Real-Time Mixer (Vocals / Drums / Bass / Other)", "Zero-latency C++ STFT spectral separation", c.stemsEnabled, (v) => pushConfig({ stemsEnabled: v })));
       if (c.stemsEnabled) {
@@ -334,27 +338,26 @@
           makeSlider("Other / Harmony", Math.round(c.stemOther), 0, 200, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ stemOther: v }, false))
         );
       }
-      cVoc.appendChild(makeOptRow("Karaoke / Vocal Isolation (STFT)", "0% = Deep Karaoke · 200% = Acapella", c.vocalEnabled, (v) => pushConfig({ vocalEnabled: v })));
+      cVoc.appendChild(makeOptRow("Karaoke / Vocal Isolation (STFT)", "0% = Deep Karaoke · 200% = Acapella", c.vocalEnabled, (v) => pushConfig({ vocalEnabled: v }), "ts-sw-vocal"));
       const vGrid = document.createElement("div"); vGrid.className = "ts-grid3";
       [["Karaoke 0%", 0, true], ["Normal 100%", 100, false], ["Acapella 200%", 200, true]].forEach(([lbl, lvl, en]) => {
         const b = document.createElement("button"); b.className = "ts-pill" + ((en ? (c.vocalEnabled && Math.abs(c.vocalLevel - lvl) < 6) : !c.vocalEnabled) ? " sel" : "");
         b.textContent = lbl; b.onclick = () => pushConfig({ vocalEnabled: en, vocalLevel: lvl }); vGrid.appendChild(b);
       });
-      cVoc.append(vGrid, makeSlider("Vocal Level", Math.round(c.vocalLevel), 0, 200, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ vocalLevel: v, vocalEnabled: true }, false)));
+      cVoc.append(vGrid, makeSlider("Vocal Level", Math.round(c.vocalLevel), 0, 200, 1, (v) => `${Math.round(v)}%`, (v) => { setToggleVisual("ts-sw-vocal", true); pushConfig({ vocalLevel: v, vocalEnabled: true }, false); }));
       const dm = state.slsk.demucs || {};
       const bDem = document.createElement("button"); bDem.className = "ts-btn";
       bDem.textContent = dm.running ? `Demucs AI separating ${dm.file}...` : (dm.available ? "Offline AI 4-Stem Export (Local Demucs)" : "Local Demucs AI (pip install demucs)");
       bDem.onclick = async () => {
         if (!ll.file) { Spicetify.showNotification?.("Play/anchor a local FLAC first for Demucs separation", true); return; }
-        const r = await (await fetch(`${SLSK_API}/stems/separate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: ll.file }) })).json();
-        Spicetify.showNotification?.(r.ok ? "Demucs 4-stem separation started in background!" : (r.error || "Demucs failed"), !r.ok);
+        const res = await safeFetchJson(`${SLSK_API}/stems/separate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: ll.file }) });
+        Spicetify.showNotification?.(res.ok && res.data?.ok ? "Demucs 4-stem separation started in background!" : (res.data?.error || "Demucs failed (helper offline?)"), !(res.ok && res.data?.ok));
         losslessMgr.fetchSlsk().then(safeRenderPanel);
       };
       cVoc.appendChild(bDem); body.appendChild(cVoc);
 
-      // J1/J2: WSOLA Musical Transposer (432/440/444 Hz) & Clean Time-Stretching
       const cPit = document.createElement("div"); cPit.className = "ts-card";
-      cPit.appendChild(makeOptRow("WSOLA Musical Transposer & Time-Stretch", "±12 st pitch shift · 432/444 Hz · Pitch-preserved speed", c.pitchEnabled, (v) => pushConfig({ pitchEnabled: v })));
+      cPit.appendChild(makeOptRow("WSOLA Musical Transposer & Time-Stretch", "±12 st pitch shift · 432/444 Hz · Pitch-preserved speed", c.pitchEnabled, (v) => pushConfig({ pitchEnabled: v }), "ts-sw-pitch"));
       const pBtns = document.createElement("div"); pBtns.className = "ts-grid5";
       [["440 Hz", 0, 1.0], ["432 Hz", -0.32, 1.0], ["444 Hz", 0.16, 1.0], ["Slowed", -2.0, 0.85], ["Nightcore", 3.0, 1.22]].forEach(([lbl, st, sp]) => {
         const b = document.createElement("button"); b.className = "ts-pill"; b.style.textAlign = "center"; b.textContent = lbl;
@@ -362,12 +365,11 @@
       });
       cPit.append(pBtns,
         makeOptRow("Preserve Pitch during Speed Change (Time-Stretch)", "Changes tempo 0.5x–1.5x on FLAC without altering musical key", c.timeStretchPreservePitch, (v) => pushConfig({ timeStretchPreservePitch: v })),
-        makeSlider("Pitch (Semitones)", Number(c.pitchSemitones).toFixed(2), -12, 12, 0.05, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(2)} st`, (v) => pushConfig({ pitchSemitones: v, pitchEnabled: Math.abs(v) > 0.01 }, false)),
-        makeSlider("Playback Speed (FLAC)", Number(c.losslessSpeed).toFixed(2), 0.5, 2.0, 0.02, (v) => `${Number(v).toFixed(2)}x`, (v) => pushConfig({ losslessSpeed: v }, false))
+        makeSlider("Pitch (Semitones)", Number(c.pitchSemitones ?? 0).toFixed(2), -12, 12, 0.05, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(2)} st`, (v) => { const on = Math.abs(v) > 0.01; setToggleVisual("ts-sw-pitch", on); pushConfig({ pitchSemitones: v, pitchEnabled: on }, false); }),
+        makeSlider("Playback Speed (FLAC)", Number(c.losslessSpeed ?? 1).toFixed(2), 0.5, 2.0, 0.02, (v) => `${Number(v).toFixed(2)}x`, (v) => pushConfig({ losslessSpeed: v }, false))
       );
       body.appendChild(cPit);
 
-      // A5: Analog Mastering & Vintage FX
       const cLofi = document.createElement("div"); cLofi.className = "ts-card";
       cLofi.appendChild(makeOptRow("Analog Mastering & Vintage FX", "Vinyl warm, analog tape, AM radio, car stereo & bedroom lo-fi", c.lofiEnabled, (v) => pushConfig({ lofiEnabled: v })));
       const vg = document.createElement("div"); vg.className = "ts-grid3";
@@ -379,13 +381,12 @@
         makeSlider("Wow & Flutter", Math.round(c.lofiWowFlutter), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ lofiWowFlutter: v }, false)),
         makeSlider("Vinyl Crackle", Math.round(c.lofiCrackle), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ lofiCrackle: v }, false)),
         makeSlider("Tape Warmth", Math.round(c.lofiWarmth), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ lofiWarmth: v }, false)),
-        makeSlider("Manual DJ Filter (LPF <-> HPF)", Number(c.djFilter).toFixed(2), -1, 1, 0.02, (v) => (Math.abs(v) < 0.03 ? "Off" : v < 0 ? `LPF ${Math.round(-v * 100)}%` : `HPF ${Math.round(v * 100)}%`), (v) => pushConfig({ djFilter: v }, false))
+        makeSlider("Manual DJ Filter (LPF <-> HPF)", Number(c.djFilter ?? 0).toFixed(2), -1, 1, 0.02, (v) => (Math.abs(v) < 0.03 ? "Off" : v < 0 ? `LPF ${Math.round(-v * 100)}%` : `HPF ${Math.round(v * 100)}%`), (v) => pushConfig({ djFilter: v }, false))
       );
       body.appendChild(cLofi);
 
     // ==================== TAB 2: SPATIAL / EQ ====================
     } else if (activeTab === "spatial") {
-      // 10-Band True AutoEQ / REW Parametric EQ + Live 8,850+ AutoEQ Web Search
       const cPeq = document.createElement("div"); cPeq.className = "ts-card";
       const activePeqCount = (c.peqBands || []).filter((b) => b && b.enabled).length;
       cPeq.appendChild(makeOptRow(
@@ -407,6 +408,7 @@
       hpResultsEl.style.cssText = "display:flex;flex-direction:column;gap:4px;max-height:175px;overflow-y:auto;";
 
       const drawAutoEqResults = () => {
+        if (!hpResultsEl.isConnected) return;
         hpStatusEl.textContent = autoEqWebStatus;
         hpResultsEl.innerHTML = "";
         for (const item of autoEqWebResults.slice(0, 20)) {
@@ -417,7 +419,7 @@
           bAp.onclick = async () => {
             bAp.disabled = true; bAp.textContent = "...";
             await studioPro.fetchAndApplyAutoEqWeb(item);
-            bAp.disabled = false; bAp.textContent = "Apply";
+            if (bAp.isConnected) { bAp.disabled = false; bAp.textContent = "Apply"; }
           };
           row.appendChild(bAp);
           hpResultsEl.appendChild(row);
@@ -433,9 +435,9 @@
           return;
         }
         autoEqWebStatus = `Searching AutoEQ online for "${q}"...`;
-        hpStatusEl.textContent = autoEqWebStatus;
+        if (hpStatusEl.isConnected) hpStatusEl.textContent = autoEqWebStatus;
         const res = await studioPro.searchAutoEqWeb(q, 24);
-        if (autoEqSearch.trim() !== q) return; // stale async reply
+        if (autoEqSearch.trim() !== q) return;
         autoEqWebResults = res.results || [];
         if (autoEqWebResults.length) {
           autoEqWebStatus = res.source === "web"
@@ -456,7 +458,6 @@
         if (e.key === "Enter") { e.preventDefault(); if (autoEqSearchTimer) clearTimeout(autoEqSearchTimer); runWebAutoEqSearch(hpSearch.value); }
       });
       bSearchWeb.onclick = () => { if (autoEqSearchTimer) clearTimeout(autoEqSearchTimer); runWebAutoEqSearch(hpSearch.value); };
-      drawAutoEqResults();
 
       const hpSel = document.createElement("select"); hpSel.className = "ts-sel-input";
       hpSel.innerHTML = `<option value="">-- Quick Offline Presets (${studioPro.AUTOEQ_DB.length} Popular Models) --</option>`;
@@ -476,14 +477,14 @@
       bAb.onclick = () => pushConfig({ peqEnabled: !c.peqEnabled });
       peqActs.append(bPasteEq, bAb);
       cPeq.append(hpSearchRow, hpStatusEl, hpResultsEl, hpSel,
-        makeSlider("PEQ Preamp Gain", Number(c.peqPreampDb || 0).toFixed(1), -15, 6, 0.2, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)} dB`, (v) => pushConfig({ peqPreampDb: v }, false)),
+        makeSlider("PEQ Preamp Gain", Number(c.peqPreampDb ?? 0).toFixed(1), -15, 6, 0.2, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)} dB`, (v) => pushConfig({ peqPreampDb: v }, false)),
         peqActs
       );
       body.appendChild(cPeq);
+      setTimeout(drawAutoEqResults, 0);
 
-      // 15-Band Graphic EQ
       const cEq = document.createElement("div"); cEq.className = "ts-card";
-      cEq.appendChild(makeOptRow("15-Band Graphic EQ", "", c.eqEnabled, (v) => pushConfig({ eqEnabled: v })));
+      cEq.appendChild(makeOptRow("15-Band Graphic EQ", "", c.eqEnabled, (v) => pushConfig({ eqEnabled: v }), "ts-sw-eq"));
       const pGrid = document.createElement("div"); pGrid.className = "ts-grid3";
       for (const [name, arr] of Object.entries(EQ_PRESETS)) {
         const b = document.createElement("button"); b.className = "ts-pill"; b.textContent = name;
@@ -499,20 +500,22 @@
         sl.addEventListener("pointerdown", () => { dragging = true; });
         sl.addEventListener("pointerup", () => { dragging = false; });
         sl.addEventListener("change", () => { dragging = false; });
-        sl.addEventListener("input", () => { gains[i] = Number(sl.value); pushConfig({ eqEnabled: true, eqGains: [...gains] }, false); });
+        sl.addEventListener("input", () => { gains[i] = Number(sl.value); setToggleVisual("ts-sw-eq", true); pushConfig({ eqEnabled: true, eqGains: [...gains] }, false); });
         const lb = document.createElement("span"); lb.textContent = EQ_LABELS[i];
         col.append(sl, lb); rack.appendChild(col);
       }
       cEq.appendChild(rack); body.appendChild(cEq);
 
-      // Spatial, N1 Head-Tracking, A4 BS2B Custom, Wide, 8D
       const cSp = document.createElement("div"); cSp.className = "ts-card";
       cSp.append(
         makeOptRow("Spatial Audio", "Centered bass <180 Hz + all-pass depth + vocal focus", c.spatialEnabled, (v) => pushConfig({ spatialEnabled: v })),
         makeSlider("Width", Math.round(c.spatialWidth), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ spatialWidth: v }, false)),
         makeSlider("Depth", Math.round(c.spatialDepth), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ spatialDepth: v }, false)),
         makeSlider("Vocal Focus", Math.round(c.spatialVocalFocus), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ spatialVocalFocus: v }, false)),
-        makeOptRow("Real-Time Head-Tracking 3D Audio", studioPro.headTracker.isRunning() ? `Webcam tracking live (Yaw ${studioPro.headTracker.getYaw()}°)` : "ITD + ILD head-shadow rotation anchored to screen", c.headTrackEnabled, (v) => pushConfig({ headTrackEnabled: v }))
+        makeOptRow("Real-Time Head-Tracking 3D Audio", studioPro.headTracker.isRunning() ? `Webcam tracking live (Yaw ${studioPro.headTracker.getYaw()}°)` : "ITD + ILD head-shadow rotation anchored to screen", c.headTrackEnabled, (v) => {
+          if (!v && studioPro.headTracker.isRunning()) studioPro.headTracker.stop(true);
+          else pushConfig({ headTrackEnabled: v });
+        }, "ts-sw-ht")
       );
       const htRow = document.createElement("div"); htRow.className = "ts-wrap";
       const bCam = document.createElement("button"); bCam.className = "ts-btn ts-btn-pri";
@@ -523,7 +526,7 @@
       htRow.append(bCam, bRec);
       cSp.append(htRow,
         makeSlider("Manual Head Yaw (Test / No Cam)", studioPro.headTracker.getYaw(), -75, 75, 1, (v) => `${Math.round(v)}°`, (v) => {
-          if (!c.headTrackEnabled) pushConfig({ headTrackEnabled: true }, false);
+          if (!state.config.headTrackEnabled) { setToggleVisual("ts-sw-ht", true); pushConfig({ headTrackEnabled: true }, false); }
           studioPro.headTracker.pushPose(v, 0);
         }),
         makeOptRow("BS2B Headphone Crossfeed", "Natural speaker-like stereo imaging on headphones", c.crossfeedEnabled, (v) => pushConfig({ crossfeedEnabled: v }))
@@ -544,21 +547,21 @@
         makeOptRow("Stereo Widener (>150 Hz)", "", c.wideEnabled, (v) => pushConfig({ wideEnabled: v })),
         makeSlider("Wide Level", Math.round(c.wideLevel), 0, 200, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ wideLevel: v }, false)),
         makeOptRow("8D Orbit Audio", "", c.pan8DEnabled, (v) => pushConfig({ pan8DEnabled: v })),
-        makeSlider("8D Orbit Speed", Number(c.pan8DSpeedHz).toFixed(2), 0.05, 1.5, 0.05, (v) => `${Number(v).toFixed(2)} Hz`, (v) => pushConfig({ pan8DSpeedHz: v }, false))
+        makeSlider("8D Orbit Speed", Number(c.pan8DSpeedHz ?? 0.25).toFixed(2), 0.05, 1.5, 0.05, (v) => `${Number(v).toFixed(2)} Hz`, (v) => pushConfig({ pan8DSpeedHz: v }, false))
       );
       body.appendChild(cSp);
 
-      // A7/A6/A9/N2: Enhancements, HRIR Importer, EBU R128 + Lookahead Limiter, Channel Tools
       const cMast = document.createElement("div"); cMast.className = "ts-card";
       cMast.append(
         makeOptRow("Dynamic Bass Boost", "Envelope-tracked 100 Hz low-shelf", c.bassEnabled, (v) => pushConfig({ bassEnabled: v })),
-        makeSlider("Bass Gain", Number(c.bassGainDb).toFixed(1), 0, 12, 0.5, (v) => `+${Number(v).toFixed(1)} dB`, (v) => pushConfig({ bassGainDb: v }, false)),
+        makeSlider("Bass Gain", Number(c.bassGainDb ?? 4.5).toFixed(1), 0, 12, 0.5, (v) => `+${Number(v).toFixed(1)} dB`, (v) => pushConfig({ bassGainDb: v }, false)),
         makeOptRow("Sub-Bass Harmonic Exciter (MaxxBass)", "35–70 Hz psychoacoustic sub-harmonics", c.subBassEnabled, (v) => pushConfig({ subBassEnabled: v })),
         makeSlider("Sub-Bass Level", Math.round(c.subBassLevel), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ subBassLevel: v }, false)),
         makeOptRow("Aural Exciter (Air Restorer)", "", c.exciterEnabled, (v) => pushConfig({ exciterEnabled: v })),
         makeSlider("Exciter Drive", Math.round(c.exciterDrive), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => pushConfig({ exciterDrive: v }, false)),
-        makeOptRow("Vocal De-Esser & Tube Warmth", "", c.deesserEnabled, (v) => pushConfig({ deesserEnabled: v })),
-        makeSlider("Tube Warmth Drive", Number(c.tubeDriveDb).toFixed(1), 0, 12, 0.5, (v) => `${Number(v).toFixed(1)} dB`, (v) => pushConfig({ tubeDriveDb: v, tubeEnabled: v > 0.2 }, false)),
+        makeOptRow("Vocal De-Esser (5–9 kHz)", "Tames harsh sibilance on bright headphones", c.deesserEnabled, (v) => pushConfig({ deesserEnabled: v })),
+        makeOptRow("Analog Tube Warmth", "Even-order triode harmonic saturation", c.tubeEnabled, (v) => pushConfig({ tubeEnabled: v }), "ts-sw-tube"),
+        makeSlider("Tube Warmth Drive", Number(c.tubeDriveDb ?? 3).toFixed(1), 0, 12, 0.5, (v) => `${Number(v).toFixed(1)} dB`, (v) => { const on = v > 0.2; setToggleVisual("ts-sw-tube", on); pushConfig({ tubeDriveDb: v, tubeEnabled: on }, false); }),
         makeSlider("Subsonic HPF", Math.round(c.subsonicHz), 0, 80, 5, (v) => (v < 15 ? "Off" : `${Math.round(v)} Hz`), (v) => pushConfig({ subsonicHz: v < 15 ? 0 : v }, false)),
         makeOptRow("HRIR Convolver (.wav / .sofa Importer)", "", c.convolverEnabled, (v) => pushConfig({ convolverEnabled: v, convolverFile: c.convolverFile || state.irFiles[0] || "" }))
       );
@@ -570,10 +573,11 @@
         const fi = document.createElement("input"); fi.type = "file"; fi.accept = ".wav,.sofa";
         fi.onchange = async () => {
           const f = fi.files?.[0]; if (!f) return;
+          if (f.size > 10 * 1024 * 1024) { Spicetify.showNotification?.("HRIR file too large (>10 MB)", true); return; }
           const b64 = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result || "")); r.readAsDataURL(f); });
-          const resp = await (await fetch(`${SLSK_API}/ir/import`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: f.name, dataBase64: b64 }) })).json();
-          Spicetify.showNotification?.(resp.ok ? `Imported HRIR: ${resp.file}` : (resp.error || "HRIR import failed"), !resp.ok);
-          if (resp.ok) { await fetchState(true); pushConfig({ convolverFile: resp.file, convolverEnabled: true }); }
+          const res = await safeFetchJson(`${SLSK_API}/ir/import`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: f.name, dataBase64: b64 }) });
+          Spicetify.showNotification?.(res.ok && res.data?.ok ? `Imported HRIR: ${res.data.file}` : (res.data?.error || "HRIR import failed"), !(res.ok && res.data?.ok));
+          if (res.ok && res.data?.ok) { await fetchState(true); pushConfig({ convolverFile: res.data.file, convolverEnabled: true }); }
         };
         fi.click();
       };
@@ -630,10 +634,9 @@
       }
       body.appendChild(cSt);
 
-      // C6: Blind ABX Lossless Comparator
       const cAbx = document.createElement("div"); cAbx.className = "ts-card";
       const abx = studioPro.abx;
-      cAbx.innerHTML = `<div class="ts-label">Blind ABX Comparator (Spotify Ogg vs Local FLAC)</div><div class="ts-hint">${abx.active ? `Trial ${abx.trials + 1}/${abx.totalTarget} · Listening to: <b>${abx.currentListen}</b> · Score: ${abx.correct}/${abx.trials} (p = ${abx.binomP(abx.correct, abx.trials).toFixed(3)})` : "Instant glitch-free C++ audio-thread switching to test if you can hear Lossless."}</div>`;
+      cAbx.innerHTML = `<div class="ts-label">Blind ABX Comparator (Spotify Ogg vs Local FLAC)</div><div class="ts-hint">${abx.active ? `Trial ${abx.trials + 1}/${abx.totalTarget} · Listening to: <b>${abx.currentListen}</b> · Score: ${abx.correct}/${abx.trials} (p = ${abx.binomP(abx.correct, abx.trials).toFixed(3)})` : (abx.lastSummary ? escHtml(abx.lastSummary) : "Instant glitch-free C++ audio-thread switching to test if you can hear Lossless.")}</div>`;
       const abxBtns = document.createElement("div"); abxBtns.className = "ts-wrap";
       if (!abx.active) {
         const bGo = document.createElement("button"); bGo.className = "ts-btn ts-btn-pri"; bGo.textContent = "Start Blind ABX Test"; bGo.onclick = () => abx.start();
@@ -650,7 +653,6 @@
       }
       cAbx.appendChild(abxBtns); body.appendChild(cAbx);
 
-      // Soulseek Downloader & Queue
       const cDl = document.createElement("div"); cDl.className = "ts-card";
       const tr = getCurrentTrack();
       const job = state.slsk.job || {}, q = state.slsk.queue || {};
@@ -666,10 +668,14 @@
       }
       cDl.appendChild(r1);
       if (jobActive || job.state === "done" || job.state === "error") {
-        const ji = document.createElement("div"); ji.className = "ts-hint";
+        const ji = document.createElement("div"); ji.className = "ts-hint"; ji.id = "ts-slsk-job-detail";
         ji.style.color = job.state === "error" ? "#fca5a5" : job.state === "done" ? "#86efac" : "rgba(255,255,255,0.80)";
         ji.textContent = job.error || job.detail || job.state; cDl.appendChild(ji);
-        if (jobActive) { const pr = document.createElement("div"); pr.className = "ts-prog"; pr.innerHTML = `<div class="ts-prog-bar" style="width:${Math.max(6, Math.round((job.progress || 0) * 100))}%"></div>`; cDl.appendChild(pr); }
+        if (jobActive) {
+          const pr = document.createElement("div"); pr.className = "ts-prog";
+          pr.innerHTML = `<div id="ts-slsk-prog-bar" class="ts-prog-bar" style="width:${Math.max(6, Math.round((job.progress || 0) * 100))}%"></div>`;
+          cDl.appendChild(pr);
+        }
       }
       const qr = document.createElement("div"); qr.className = "ts-wrap";
       const bEnq = document.createElement("button"); bEnq.className = "ts-btn"; bEnq.textContent = "Queue Active Playlist"; bEnq.disabled = !state.slsk.available || !state.slsk.configured;
@@ -687,7 +693,6 @@
       cDl.appendChild(qi);
       body.appendChild(cDl);
 
-      // Soulseek Account
       const cAcc = document.createElement("div"); cAcc.className = "ts-card";
       if (state.slsk.configured) {
         const r = document.createElement("div"); r.className = "ts-row";
@@ -705,7 +710,6 @@
       if (slskFeedback) { const fb = document.createElement("div"); fb.className = "ts-hint"; fb.style.color = "#fcd34d"; fb.textContent = slskFeedback; cAcc.appendChild(fb); }
       body.appendChild(cAcc);
 
-      // C3 Multi-Folder + C4 Tagger/Converter + C5 Offline FX Render + Local Library
       const cLib = document.createElement("div"); cLib.className = "ts-card";
       const lr = document.createElement("div"); lr.className = "ts-row";
       lr.innerHTML = `<div><div class="ts-label">Local Lossless Library (${state.losslessFiles.length})</div><div class="ts-hint">Primary + ${state.extraLosslessDirs.length} extra folder(s)</div></div>`;
@@ -740,9 +744,9 @@
         const bSpec = document.createElement("button"); bSpec.className = "ts-btn"; bSpec.textContent = "FFT"; bSpec.title = "Anti-Fake-FLAC Spectral Check";
         bSpec.onclick = async () => {
           Spicetify.showNotification?.("Analyzing FFT spectrum shelf...");
-          const r = await (await fetch(`${SLSK_API}/lossless/analyze?file=${encodeURIComponent(f.name)}`)).json();
-          if (r.ok) { spectralPreview = { ...r, file: f.name }; renderPanel(); }
-          else Spicetify.showNotification?.(r.error || "Analysis failed", true);
+          const res = await safeFetchJson(`${SLSK_API}/lossless/analyze?file=${encodeURIComponent(f.name)}`);
+          if (res.ok && res.data?.ok) { spectralPreview = { ...res.data, file: f.name }; renderPanel(); }
+          else Spicetify.showNotification?.(res.data?.error || "Analysis failed (helper offline?)", true);
         };
         const bCvt = document.createElement("button"); bCvt.className = "ts-btn"; bCvt.textContent = "Export"; bCvt.title = "Tag / Convert / Offline FX Render";
         bCvt.onclick = () => studioPro.openInputModal({
@@ -751,16 +755,17 @@
           initialValue: "alac", okLabel: "Run FFmpeg Job",
           onConfirm: async (act) => {
             const a = act.trim().toLowerCase();
-            let resp = { ok: false, error: "Unknown action" };
+            let res = { ok: false, data: { error: "Unknown action" } };
             if (a === "tag") {
               const cur = getCurrentTrack();
-              resp = await (await fetch(`${SLSK_API}/lossless/tag`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, title: cur?.rawTitle || "", artist: cur?.artist || "", album: cur?.album || "", coverUrl: state.motion.hdCover || cur?.cover || "" }) })).json();
+              res = await safeFetchJson(`${SLSK_API}/lossless/tag`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, title: cur?.rawTitle || "", artist: cur?.artist || "", album: cur?.album || "", coverUrl: state.motion.hdCover || cur?.cover || "" }) });
             } else if (["alac", "opus", "mp3", "wav"].includes(a)) {
-              resp = await (await fetch(`${SLSK_API}/lossless/convert`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, format: a }) })).json();
+              res = await safeFetchJson(`${SLSK_API}/lossless/convert`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, format: a }) });
             } else if (a === "slowed" || a === "fx") {
-              resp = await (await fetch(`${SLSK_API}/lossless/render-fx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, speed: a === "slowed" ? 0.85 : c.losslessSpeed, reverb: a === "slowed" ? true : c.reverbEnabled, karaoke: c.vocalEnabled && c.vocalLevel < 40, bassDb: c.bassEnabled ? c.bassGainDb : 0, peqBands: c.peqEnabled ? c.peqBands : [], format: "flac" }) })).json();
+              res = await safeFetchJson(`${SLSK_API}/lossless/render-fx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, speed: a === "slowed" ? 0.85 : c.losslessSpeed, reverb: a === "slowed" ? true : c.reverbEnabled, karaoke: c.vocalEnabled && c.vocalLevel < 40, bassDb: c.bassEnabled ? c.bassGainDb : 0, peqBands: c.peqEnabled ? c.peqBands : [], format: "flac" }) });
             }
-            Spicetify.showNotification?.(resp.ok ? `Done: ${resp.file} (in TaurusReverb\\exports)` : (resp.error || "Failed"), !resp.ok);
+            const ok = Boolean(res.ok && res.data?.ok);
+            Spicetify.showNotification?.(ok ? `Done: ${res.data.file} (in TaurusReverb\\exports)` : (res.data?.error || "Failed"), !ok);
           },
         });
         bs.append(bp, bSpec, bCvt);
@@ -772,18 +777,17 @@
       }
       body.appendChild(cLib);
 
-      // 24-bit WAV Stream Recorder
       const cRec = document.createElement("div"); cRec.className = "ts-card";
       const rr = document.createElement("div"); rr.className = "ts-row";
-      rr.innerHTML = `<div><div class="ts-label">Internal 24-bit WAV Recorder</div><div class="ts-hint">${escHtml(sys.recording ? `Recording ${sys.recordFile} (${sys.recordSec.toFixed(1)}s)` : "TaurusReverb\\recordings\\")}</div></div>`;
+      rr.innerHTML = `<div><div class="ts-label">Internal 24-bit WAV Recorder</div><div class="ts-hint">${escHtml(sys.recording ? `Recording ${sys.recordFile} (${Number(sys.recordSec || 0).toFixed(1)}s)` : "TaurusReverb\\recordings\\")}</div></div>`;
       if (sys.recording) {
         const bSt = document.createElement("button"); bSt.className = "ts-btn ts-btn-danger"; bSt.textContent = "Stop REC";
-        bSt.onclick = () => fetch(`${API}/api/record/stop`, { method: "POST" }).then(() => fetchState(true)); rr.appendChild(bSt);
+        bSt.onclick = () => fetch(`${API}/api/record/stop`, { method: "POST" }).catch(() => {}).then(() => fetchState(true)); rr.appendChild(bSt);
       } else {
         const bPost = document.createElement("button"); bPost.className = "ts-btn ts-btn-pri"; bPost.textContent = "REC Post-DSP";
-        bPost.onclick = () => fetch(`${API}/api/record/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: tr?.rawTitle ? `${tr.artist} - ${tr.rawTitle}` : "Spotify-Mix", postDsp: true }) }).then(() => fetchState(true));
+        bPost.onclick = () => fetch(`${API}/api/record/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: tr?.rawTitle ? `${tr.artist} - ${tr.rawTitle}` : "Spotify-Mix", postDsp: true }) }).catch(() => {}).then(() => fetchState(true));
         const bDry = document.createElement("button"); bDry.className = "ts-btn"; bDry.textContent = "REC Dry";
-        bDry.onclick = () => fetch(`${API}/api/record/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: tr?.rawTitle ? `${tr.artist} - ${tr.rawTitle} (Dry)` : "Spotify-Dry", postDsp: false }) }).then(() => fetchState(true));
+        bDry.onclick = () => fetch(`${API}/api/record/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: tr?.rawTitle ? `${tr.artist} - ${tr.rawTitle} (Dry)` : "Spotify-Dry", postDsp: false }) }).catch(() => {}).then(() => fetchState(true));
         rr.append(bPost, bDry);
       }
       cRec.appendChild(rr); body.appendChild(cRec);
@@ -791,17 +795,18 @@
     // ==================== TAB 4: AMBIENT / FOCUS / SLEEP ====================
     } else if (activeTab === "ambient") {
       const cAmb = document.createElement("div"); cAmb.className = "ts-card";
-      cAmb.appendChild(makeOptRow("Ambient Sounds (Native WASAPI Mixer)", state.connected ? "Synthesized in C++ audio engine" : "Standalone WebAudio Mode", local.ambientEnabled, (v) => { local.ambientEnabled = v; saveLocalPrefs(); ambientEngine.sync(); syncButton(); renderPanel(); }));
+      cAmb.appendChild(makeOptRow("Ambient Sounds (Native WASAPI Mixer)", state.connected ? "Synthesized in C++ audio engine" : "Standalone WebAudio Mode", local.ambientEnabled, (v) => { local.ambientEnabled = v; saveLocalPrefs(); ambientEngine.sync(); syncButton(); renderPanel(); }, "ts-sw-amb"));
       cAmb.appendChild(makeSlider("Ambient Master", Math.round(local.ambientMaster * 100), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => { local.ambientMaster = v / 100; saveLocalPrefs(); ambientEngine.sync(); }));
       for (const [key, label] of [["rain", "Rain"], ["fire", "Crackling Fire"], ["ocean", "Ocean Waves"], ["brown", "Brown Noise (Focus)"], ["cafe", "Coffee Shop Murmur"]]) {
         cAmb.appendChild(makeSlider(label, Math.round((local.ambientLevels[key] || 0) * 100), 0, 100, 1, (v) => `${Math.round(v)}%`, (v) => {
-          local.ambientLevels[key] = v / 100; if (v > 0 && !local.ambientEnabled) local.ambientEnabled = true; saveLocalPrefs(); ambientEngine.sync(); syncButton();
+          local.ambientLevels[key] = v / 100;
+          if (v > 0 && !local.ambientEnabled) { local.ambientEnabled = true; setToggleVisual("ts-sw-amb", true); }
+          saveLocalPrefs(); ambientEngine.sync(); syncButton();
         }));
       }
       cAmb.appendChild(makeOptRow("Pause ambient during podcasts", "", local.ambientPodcastPause, (v) => { local.ambientPodcastPause = v; saveLocalPrefs(); renderPanel(); }));
       body.appendChild(cAmb);
 
-      // A10: Binaural Beats Focus Engine
       const cBin = document.createElement("div"); cBin.className = "ts-card";
       cBin.appendChild(makeOptRow("Binaural Beats Focus Engine (Headphones)", "Pure stereo L/R phase-locked oscillators in C++", c.binauralEnabled, (v) => pushConfig({ binauralEnabled: v })));
       const bg = document.createElement("div"); bg.className = "ts-grid5";
@@ -817,10 +822,10 @@
       );
       body.appendChild(cBin);
 
-      // D4: Smart Sleep Timer (Mins / End-of-Track / End-of-Album + Fade + PC Sleep)
       const cSlp = document.createElement("div"); cSlp.className = "ts-card";
       const rem = ambientEngine.remainingText();
-      cSlp.innerHTML = `<div class="ts-label">Smart Sleep Timer (with ${local.sleepFadeSec || 30}s Fade-Out)</div><div class="ts-hint">${rem ? `Active: ${rem}` : "Select minutes or end-of-track/album"}</div>`;
+      const safeFade = Math.max(5, Math.min(120, Math.round(Number(local.sleepFadeSec) || 30)));
+      cSlp.innerHTML = `<div class="ts-label">Smart Sleep Timer (with ${safeFade}s Fade-Out)</div><div class="ts-hint">${rem ? `Active: ${escHtml(rem)}` : "Select minutes or end-of-track/album"}</div>`;
       const sg = document.createElement("div"); sg.className = "ts-grid4";
       [[0, "mins", "Off"], [15, "mins", "15 min"], [30, "mins", "30 min"], [60, "mins", "60 min"], [0, "endTrack", "End Track"], [0, "endAlbum", "End Album"]].forEach(([m, md, lbl]) => {
         const b = document.createElement("button"); b.className = "ts-pill" + ((md === "mins" ? (local.sleepMode === "mins" && local.sleepMinutes === m) : local.sleepMode === md) ? " sel" : "");
@@ -831,26 +836,24 @@
 
     // ==================== TAB 5: DJ / PLAY / PRACTICE ====================
     } else if (activeTab === "dj") {
-      // B3 + J3: Live Audiophile & Musical Key/Chord Meters
       const cM = document.createElement("div"); cM.className = "ts-card";
       const mt = state.meters;
       cM.innerHTML = `<div class="ts-label">Live Audiophile & Musical Meters</div>
         <div class="ts-grid4">
           <div class="ts-pill" style="cursor:default">BPM<small id="ts-m-bpm">${mt.bpm > 0 ? Math.round(mt.bpm) + " BPM" : "..."}</small></div>
           <div class="ts-pill" style="cursor:default">Chord/Key<small id="ts-m-chord">${escHtml(studioPro.detectLiveChord(mt.chroma))}</small></div>
-          <div class="ts-pill" style="cursor:default">LUFS<small id="ts-m-lufs">${mt.lufs > -65 ? mt.lufs.toFixed(1) : "-∞"}</small></div>
-          <div class="ts-pill" style="cursor:default">Int LUFS<small id="ts-m-lufs-int">${mt.lufsIntegrated > -65 ? mt.lufsIntegrated.toFixed(1) : "-∞"}</small></div>
-          <div class="ts-pill" style="cursor:default">True Peak<small id="ts-m-peak">${mt.truePeakDb > -80 ? mt.truePeakDb.toFixed(1) + " dBTP" : "-∞"}</small></div>
-          <div class="ts-pill" style="cursor:default">Dynamic DR<small id="ts-m-dr">${mt.dynamicRangeDb > 0.1 ? "DR " + mt.dynamicRangeDb.toFixed(1) : "--"}</small></div>
+          <div class="ts-pill" style="cursor:default">LUFS<small id="ts-m-lufs">${mt.lufs > -65 ? Number(mt.lufs).toFixed(1) : "-∞"}</small></div>
+          <div class="ts-pill" style="cursor:default">Int LUFS<small id="ts-m-lufs-int">${mt.lufsIntegrated > -65 ? Number(mt.lufsIntegrated).toFixed(1) : "-∞"}</small></div>
+          <div class="ts-pill" style="cursor:default">True Peak<small id="ts-m-peak">${mt.truePeakDb > -80 ? Number(mt.truePeakDb).toFixed(1) + " dBTP" : "-∞"}</small></div>
+          <div class="ts-pill" style="cursor:default">Dynamic DR<small id="ts-m-dr">${mt.dynamicRangeDb > 0.1 ? "DR " + Number(mt.dynamicRangeDb).toFixed(1) : "--"}</small></div>
           <div class="ts-pill" style="cursor:default">Phase<small id="ts-m-phase">${mt.phaseCorr >= 0 ? "+" : ""}${Number(mt.phaseCorr || 0).toFixed(2)}</small></div>
           <div class="ts-pill" style="cursor:default">Limiter<small id="ts-m-clip" style="color:${mt.clipping ? "#f87171" : "#86efac"}">${mt.clipping ? "CLIP!" : "CLEAN"}</small></div>
         </div>`;
       body.appendChild(cM);
 
-      // D1/D2: Harmonic AutoMix + DJ-Set Queue Sorter
       const cDj = document.createElement("div"); cDj.className = "ts-card";
       cDj.append(
-        makeOptRow("Harmonic AutoMix (220 Hz Bass-Swap)", "Smooth bass-cut outro into next track bass drop", local.autoMixEnabled, (v) => { local.autoMixEnabled = v; saveLocalPrefs(); djTools.resetAutoMixDsp(); djTools.ensureAutoMixLoop(); syncButton(); renderPanel(); }),
+        makeOptRow("Harmonic AutoMix (220 Hz Bass-Swap)", "Smooth bass-cut outro into next track bass drop", local.autoMixEnabled, (v) => { local.autoMixEnabled = v; saveLocalPrefs(); djTools.resetAutoMixDsp(); syncButton(); renderPanel(); }),
         makeSlider("AutoMix Window", local.autoMixSec || 6, 3, 12, 1, (v) => `${Math.round(v)} s`, (v) => { local.autoMixSec = v; saveLocalPrefs(); })
       );
       const amRow = document.createElement("div"); amRow.className = "ts-row";
@@ -870,7 +873,6 @@
       );
       body.appendChild(cDj);
 
-      // D3: CDJ Hot-Cues 1-4 + J4 Metronome & Tap Tempo + J5 Speed-Ramp A-B Loop + J6 Micro-Sampler
       const cLp = document.createElement("div"); cLp.className = "ts-card";
       const curTr = getCurrentTrack();
       const cues = (curTr?.uri && local.hotCues?.[curTr.uri]) || [null, null, null, null];
@@ -895,20 +897,18 @@
       const bCl = document.createElement("button"); bCl.className = "ts-btn ts-btn-danger"; bCl.textContent = "Clear"; bCl.onclick = djTools.clearLoop;
       lpBtns.append(bA, bB, bRamp, bCl); cLp.appendChild(lpBtns);
 
-      // Micro-Sampler 24-bit WAV Loop Chopper
       const smpRow = document.createElement("div"); smpRow.className = "ts-wrap";
       [4, 8, 16].forEach((bars) => {
         const b = document.createElement("button"); b.className = "ts-btn"; b.textContent = `Chop ${bars}-Bar WAV`;
         b.onclick = async () => {
           const bpm = state.meters.bpm > 55 ? state.meters.bpm : (c.metronomeBpm || 120);
-          const r = await (await fetch(`${API}/api/sample/capture`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bars, bpm, name: curTr?.title || "Loop" }) })).json();
-          Spicetify.showNotification?.(r.ok ? `Captured 24-bit zero-crossing loop: ${r.file}` : "Need audio playing to capture loop", !r.ok);
+          const res = await safeFetchJson(`${API}/api/sample/capture`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bars, bpm, name: curTr?.title || "Loop" }) });
+          Spicetify.showNotification?.(res.ok && res.data?.ok ? `Captured 24-bit zero-crossing loop: ${res.data.file}` : "Need audio playing to capture loop", !(res.ok && res.data?.ok));
         };
         smpRow.appendChild(b);
       });
       cLp.appendChild(smpRow);
 
-      // J4 Sample-Accurate Metronome & Tap Tempo
       cLp.append(
         makeOptRow("Sample-Accurate Metronome", `Click track in C++ (${Math.round(c.metronomeBpm || 120)} BPM)`, c.metronomeEnabled, (v) => pushConfig({ metronomeEnabled: v })),
         makeSlider("Metronome BPM", Math.round(c.metronomeBpm || 120), 40, 240, 1, (v) => `${Math.round(v)} BPM`, (v) => pushConfig({ metronomeBpm: v }, false))
@@ -919,7 +919,6 @@
       bSub.onclick = () => pushConfig({ metronomeSubdiv: c.metronomeSubdiv === 2 ? 1 : 2 });
       metBtns.append(bTap, bSub); cLp.appendChild(metBtns); body.appendChild(cLp);
 
-      // D6 Smart Radio Filter Rules + K4 Fatigue Cooldown + Blocklist
       const cBlk = document.createElement("div"); cBlk.className = "ts-card";
       cBlk.innerHTML = `<div class="ts-label">Smart Queue Rules, Fatigue Cooldown & Blocklist</div>`;
       const rr = local.radioRules;
@@ -945,9 +944,9 @@
 
     // ==================== TAB 6: LYRICS / VISUALS / UI ====================
     } else if (activeTab === "lyrics") {
-      // Animated Art, B2 WebGL Shader, L1 Custom Override, L5 Theater, L7 Cover Flow, B6 Deck Mode
       const cMot = document.createElement("div"); cMot.className = "ts-card";
       cMot.append(
+        makeOptRow("Spotify Performance Mode (Low RAM / GPU)", "Disables glass blur, video wallpapers & WebGL for max speed", local.perfMode, (v) => { local.perfMode = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); }),
         makeOptRow("Animated Artwork (Apple Music + Canvas)", "", local.animatedArtwork, (v) => { local.animatedArtwork = v; saveLocalPrefs(); coverEngine.syncVisuals(); renderPanel(); }),
         makeOptRow("Animated Wallpaper Backdrop", "", local.animatedWallpaper, (v) => { local.animatedWallpaper = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); renderPanel(); }),
         makeOptRow("WebGL Audio-Reactive Liquid Mesh Shader", "GPU procedural fluid mesh driven by real sub-bass energy", local.webglMesh, (v) => { local.webglMesh = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); })
@@ -966,16 +965,16 @@
         const fi = document.createElement("input"); fi.type = "file"; fi.accept = "image/*,video/webm,video/mp4";
         fi.onchange = async () => {
           const f = fi.files?.[0]; if (!f) return;
+          if (f.size > 25 * 1024 * 1024) { Spicetify.showNotification?.("Cover/video file too large (>25 MB)", true); return; }
           const b64 = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result || "")); r.readAsDataURL(f); });
-          const resp = await (await fetch(`${SLSK_API}/artwork/custom`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trackKey: cur.uri, dataBase64: b64, mime: f.type || "image/jpeg" }) })).json();
-          if (resp.ok) { state.customArt = resp.items || {}; coverEngine.loadMotionForTrack(cur); Spicetify.showNotification?.("Custom local cover/video applied!"); }
-          else Spicetify.showNotification?.(resp.error || "Upload failed", true);
+          const res = await safeFetchJson(`${SLSK_API}/artwork/custom`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trackKey: cur.uri, dataBase64: b64, mime: f.type || "image/jpeg" }) });
+          if (res.ok && res.data?.ok) { state.customArt = res.data.items || {}; coverEngine.loadMotionForTrack(cur); Spicetify.showNotification?.("Custom local cover/video applied!"); }
+          else Spicetify.showNotification?.(res.data?.error || "Upload failed (helper offline?)", true);
         };
         fi.click();
       };
       motBtns.append(bPip, bFs, bCf, bTh, bL1); cMot.appendChild(motBtns); body.appendChild(cMot);
 
-      // E1-E5: Lyrics Engine, Language Study, LRC Offset, Tap-to-Sync, Lyric Card, Dossier
       const cLy = document.createElement("div"); cLy.className = "ts-card";
       cLy.append(
         makeOptRow("Word-by-Word Synced Lyrics (ELRC / LRCLIB)", "", local.lyricsEnabled, (v) => { local.lyricsEnabled = v; saveLocalPrefs(); if (v) lyricsEngine.loadForTrack(getCurrentTrack(), true); lyricsEngine.renderOverlay(); renderPanel(); }),
@@ -1009,7 +1008,6 @@
       }
       body.appendChild(cLy);
 
-      // B1/B4: 60 FPS Visualizer (6 Modes)
       const cViz = document.createElement("div"); cViz.className = "ts-card";
       cViz.appendChild(makeOptRow("Live 60 FPS Visualizer", "FFT, Oscilloscope, VU, Stereo Vectorscope & Waterfall Spectrogram", local.visualizer, (v) => { local.visualizer = v; saveLocalPrefs(); visualizer.sync(); renderPanel(); }));
       const vm = document.createElement("div"); vm.className = "ts-grid3";
@@ -1019,7 +1017,6 @@
       });
       cViz.appendChild(vm); body.appendChild(cViz);
 
-      // Theme Studio + Layout Presets + Modular Bloat Cleaner
       const cTh = document.createElement("div"); cTh.className = "ts-card";
       cTh.innerHTML = `<div class="ts-label">Themes, Layouts, Theme Studio & Bloat Cleaner</div>`;
       const tg = document.createElement("div"); tg.className = "ts-grid3";
@@ -1037,13 +1034,13 @@
       );
       if (local.themeStudio.enabled) {
         cTh.append(
-          makeSlider("Glass Blur", local.themeStudio.blurPx, 0, 48, 2, (v) => `${v} px`, (v) => { local.themeStudio.blurPx = v; saveLocalPrefs(); applyUiTweaks(); }),
-          makeSlider("Surface Opacity", Math.round(local.themeStudio.opacity * 100), 30, 96, 2, (v) => `${v}%`, (v) => { local.themeStudio.opacity = v / 100; saveLocalPrefs(); applyUiTweaks(); }),
-          makeSlider("Corner Radius", local.themeStudio.radiusPx, 0, 26, 2, (v) => `${v} px`, (v) => { local.themeStudio.radiusPx = v; saveLocalPrefs(); applyUiTweaks(); })
+          makeSlider("Glass Blur", local.themeStudio.blurPx, 0, 48, 2, (v) => `${v} px`, (v) => { local.themeStudio.blurPx = v; saveLocalPrefs(); scheduleUiTweaks(); }),
+          makeSlider("Surface Opacity", Math.round(local.themeStudio.opacity * 100), 30, 96, 2, (v) => `${v}%`, (v) => { local.themeStudio.opacity = v / 100; saveLocalPrefs(); scheduleUiTweaks(); }),
+          makeSlider("Corner Radius", local.themeStudio.radiusPx, 0, 26, 2, (v) => `${v} px`, (v) => { local.themeStudio.radiusPx = v; saveLocalPrefs(); scheduleUiTweaks(); })
         );
         const tsRow = document.createElement("div"); tsRow.className = "ts-row";
         const cPick = document.createElement("input"); cPick.type = "color"; cPick.value = local.themeStudio.accentHex || "#1ed760";
-        cPick.oninput = () => { local.themeStudio.accentHex = cPick.value; saveLocalPrefs(); applyUiTweaks(); };
+        cPick.oninput = () => { local.themeStudio.accentHex = cPick.value; saveLocalPrefs(); scheduleUiTweaks(); };
         const bExpCss = document.createElement("button"); bExpCss.className = "ts-btn"; bExpCss.textContent = "Export Theme .css";
         bExpCss.onclick = () => {
           const blob = new Blob([buildThemeStudioCss()], { type: "text/css" });
@@ -1052,7 +1049,6 @@
         };
         tsRow.append(cPick, bExpCss); cTh.appendChild(tsRow);
       }
-      // O1 Modular Bloat Cleaner pills
       const bl = local.bloat;
       const blG = document.createElement("div"); blG.className = "ts-grid4";
       [["Merch", "merch"], ["Concerts", "concerts"], ["Videos", "videos"], ["Home Chips", "homeChips"], ["Podcasts", "podcasts"], ["Audiobooks", "audiobooks"], ["SmartShuf", "smartShuffle"], ["RightBar", "nowPlayingRight"]].forEach(([lbl, k]) => {
@@ -1067,7 +1063,6 @@
 
     // ==================== TAB 7: STATS / LIBRARY ====================
     } else if (activeTab === "stats") {
-      // K7: Wrapped + 52-Week Annual Heatmap
       const sum = playStats.computeSummary();
       const cWr = document.createElement("div"); cWr.className = "ts-card";
       cWr.innerHTML = `<div class="ts-label">Live Local Wrapped & Activity Heatmap</div>
@@ -1084,7 +1079,6 @@
       }
       body.appendChild(cWr);
 
-      // K8: 1-5 Star Ratings & Private Track Notes + Mood Tags
       const cRate = document.createElement("div"); cRate.className = "ts-card";
       const curTr = getCurrentTrack();
       const curRec = (curTr?.uri && local.ratings?.[curTr.uri]) || { stars: 0, note: "" };
@@ -1113,7 +1107,6 @@
       if (curRec.note) { const nt = document.createElement("div"); nt.className = "ts-preview"; nt.style.fontSize = "11.5px"; nt.textContent = curRec.note; cRate.appendChild(nt); }
       body.appendChild(cRate);
 
-      // K1-K6: Library Super-Tools (Smart Playlists, Ghost Fixer, Set Ops, Universal Importer, Clean Releases)
       const cPl = document.createElement("div"); cPl.className = "ts-card";
       cPl.innerHTML = `<div class="ts-label">Playlist & Discovery Power Tools</div>`;
       const pb = document.createElement("div"); pb.className = "ts-wrap";
@@ -1142,7 +1135,6 @@
       }
       body.appendChild(cPl);
 
-      // Extended History Search (live focus-safe filtering)
       const cHi = document.createElement("div"); cHi.className = "ts-card";
       const hIn = document.createElement("input"); hIn.className = "ts-sel-input"; hIn.placeholder = "Search local play history (up to 10,000 plays)...";
       hIn.value = historyQuery;
@@ -1150,11 +1142,16 @@
       const drawHistory = () => {
         hList.innerHTML = "";
         const qLow = historyQuery.trim().toLowerCase();
-        for (const h of playStats.loadLog().slice().reverse().filter((e) => !qLow || `${e.artist} ${e.title}`.toLowerCase().includes(qLow)).slice(0, 12)) {
+        const log = playStats.loadLog();
+        let shown = 0;
+        for (let i = log.length - 1; i >= 0 && shown < 12; i--) {
+          const h = log[i];
+          if (qLow && !`${h.artist} ${h.title}`.toLowerCase().includes(qLow)) continue;
           const row = document.createElement("div"); row.className = "ts-ll-item";
           const dt = new Date(h.ts).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
           row.innerHTML = `<div style="min-width:0"><div class="ts-ll-name">${escHtml(h.artist)} — ${escHtml(h.title)}</div><div class="ts-ll-meta">${dt}${h.lossless ? " · LOSSLESS" : ""}</div></div>`;
           hList.appendChild(row);
+          shown++;
         }
       };
       hIn.oninput = () => { historyQuery = hIn.value; drawHistory(); };
@@ -1164,7 +1161,6 @@
 
     // ==================== TAB 8: SYSTEM / SOCIAL / DIAGNOSTICS ====================
     } else if (activeTab === "system") {
-      // Audio Output Switcher + Exclusive Mode + Auto-Device Profile
       const cAud = document.createElement("div"); cAud.className = "ts-card";
       cAud.innerHTML = `<div class="ts-label">Audio Output & Bit-Perfect Exclusive</div>`;
       if (state.audioDevices.length) {
@@ -1178,7 +1174,7 @@
       }
       cAud.append(
         makeOptRow("Bit-Perfect WASAPI Exclusive Mode", t.exclusiveActive ? "ACTIVE: Hardware exclusive stream locked" : "Bypasses Windows mixer on next device/track switch", c.exclusiveMode, (v) => pushConfig({ exclusiveMode: v })),
-        makeOptRow("Auto-Switch DSP per Output Device", `Current: ${sys.audioDeviceName || "Detecting..."}`, local.autoDeviceProfiles, (v) => { local.autoDeviceProfiles = v; saveLocalPrefs(); renderPanel(); })
+        makeOptRow("Auto-Switch DSP per Output Device", `Current: ${sys.audioDeviceName || "Detecting..."}`, local.autoDeviceProfiles, (v) => { local.autoDeviceProfiles = v; saveLocalPrefs(); syncBackgroundPolling(); renderPanel(); })
       );
       if (sys.audioDeviceName) {
         const dSel = document.createElement("select"); dSel.className = "ts-sel-input";
@@ -1189,10 +1185,9 @@
       }
       body.appendChild(cAud);
 
-      // Native Windows Desktop Integrations
       const cSys = document.createElement("div"); cSys.className = "ts-card";
       cSys.append(
-        makeOptRow("Gaming & Low-RAM Mode", sys.gamingFullscreenActive ? "Fullscreen game detected -> visuals paused!" : "Auto-pauses animated video & visualizer during fullscreen games", c.gamingModeEnabled, (v) => pushConfig({ gamingModeEnabled: v })),
+        makeOptRow("Gaming & Low-RAM Mode", sys.gamingFullscreenActive ? "Fullscreen game detected -> visuals paused!" : "Auto-pauses animated video & visualizer during fullscreen games", c.gamingModeEnabled, (v) => { pushConfig({ gamingModeEnabled: v }); setTimeout(() => { coverEngine.syncVisuals(); visualizer.sync(); }, 100); }),
         makeOptRow("Dynamic Desktop Wallpaper Sync", "Blurs current album cover onto Windows wallpaper (restores on disable)", c.wallpaperSyncEnabled, (v) => pushConfig({ wallpaperSyncEnabled: v })),
         makeOptRow("Win11 Reactive Album Window Border", "", c.windowAccentBorder, (v) => pushConfig({ windowAccentBorder: v })),
         makeOptRow("Windows Taskbar Playback Progress Bar", "Shows live track progress directly on Spotify taskbar icon", c.taskbarProgressEnabled, (v) => pushConfig({ taskbarProgressEnabled: v })),
@@ -1208,12 +1203,11 @@
       bdSel.onchange = () => pushConfig({ windowBackdropMode: Number(bdSel.value) });
       cSys.appendChild(bdSel); body.appendChild(cSys);
 
-      // Multi-Platform Scrobbler
       const cSoc = document.createElement("div"); cSoc.className = "ts-card";
       const sc = state.slsk.scrobble || {};
       cSoc.appendChild(
         makeOptRow("Multi-Platform Scrobbling", `Last.fm: ${sc.lastfmConfigured ? "ON" : "Off"} · ListenBrainz: ${sc.lbConfigured ? "ON" : "Off"} · Queued: ${sc.queuedCount || 0}`, Boolean(sc.enabled), async (v) => {
-          await fetch(`${SLSK_API}/scrobble/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: v }) }).catch(() => {});
+          await safeFetchJson(`${SLSK_API}/scrobble/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: v }) });
           losslessMgr.fetchSlsk().then(renderPanel);
         })
       );
@@ -1223,23 +1217,26 @@
         hint: "Enter ListenBrainz User Token (or JSON: {\"lbToken\":\"...\",\"lastfmUser\":\"...\",\"lastfmApiKey\":\"...\",\"lastfmApiSecret\":\"...\",\"lastfmPassword\":\"...\"})",
         placeholder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", okLabel: "Save Scrobbler",
         onConfirm: async (val) => {
-          let payload = { enabled: true, lbEnabled: true, lbToken: val.trim() };
-          if (val.trim().startsWith("{")) {
-            try { payload = { enabled: true, ...JSON.parse(val) }; } catch {}
+          const trimmed = val.trim();
+          if (!trimmed) return;
+          let payload = { enabled: true, lbEnabled: true, lbToken: trimmed };
+          if (trimmed.startsWith("{")) {
+            try { payload = { enabled: true, ...JSON.parse(trimmed) }; }
+            catch { Spicetify.showNotification?.("Invalid JSON format for Scrobbler config", true); return; }
           }
-          const r = await (await fetch(`${SLSK_API}/scrobble/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).json();
-          Spicetify.showNotification?.(r.ok ? "Scrobbler credentials saved!" : (r.error || "Auth failed"), !r.ok);
+          const res = await safeFetchJson(`${SLSK_API}/scrobble/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          const ok = Boolean(res.ok && res.data?.ok);
+          Spicetify.showNotification?.(ok ? "Scrobbler credentials saved!" : (res.data?.error || "Auth failed (helper offline?)"), !ok);
           losslessMgr.fetchSlsk().then(renderPanel);
         },
       });
       cSoc.appendChild(bScrCfg); body.appendChild(cSoc);
 
-      // Listen Together (LAN + Cloudflare Quick Tunnel + Live PCM Stream + Chat) + OBS
       const cNet = document.createElement("div"); cNet.className = "ts-card";
       const tun = state.slsk.tunnel || {};
       const jamRow = makeOptRow("Web Jam Listen Together + Live Room Chat", "", c.webJamEnabled, (v) => {
         pushConfig({ webJamEnabled: v });
-        if (v) { lyricsEngine.loadForTrack(getCurrentTrack(), true); setTimeout(() => webJamBridge.pushTrackState(), 250); }
+        if (v) { lyricsEngine.loadForTrack(getCurrentTrack(), true); setTimeout(() => webJamBridge.pushTrackState(true), 250); }
       });
       const jamSub = document.createElement("div"); jamSub.className = "ts-hint"; jamSub.id = "ts-jam-clients";
       jamSub.style.color = "#86efac";
@@ -1255,25 +1252,19 @@
         bTun.disabled = true;
         try {
           if (!tun.running) {
-            // Ensure Web Jam & Party Audio Stream are bound on 49732 BEFORE launching cloudflared!
-            await fetch(`${API}/api/config`, {
-              method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ webJamEnabled: true, lanStreamEnabled: true }),
-            }).catch(() => {});
-            state.config.webJamEnabled = true; state.config.lanStreamEnabled = true;
+            pushConfig({ webJamEnabled: true, lanStreamEnabled: true }, false);
             lyricsEngine.loadForTrack(getCurrentTrack(), true);
             webJamBridge.sync();
-            await new Promise((res) => setTimeout(res, 350));
+            await new Promise((res) => setTimeout(res, 400));
           }
           const ep = tun.running ? "/jam/tunnel/stop" : "/jam/tunnel/start";
           Spicetify.showNotification?.(tun.running ? "Stopping Cloudflare Tunnel..." : "Starting Cloudflare Tunnel (auto-downloads cloudflared on first use)...");
-          const r = await (await fetch(`${SLSK_API}${ep}`, { method: "POST" })).json();
-          Spicetify.showNotification?.(r.url ? `Public room live: ${r.url}` : (r.error || "Tunnel stopped"), !r.ok);
+          const res = await safeFetchJson(`${SLSK_API}${ep}`, { method: "POST" });
+          const r = res.data || {};
+          Spicetify.showNotification?.(r.url ? `Public room live: ${r.url}` : (r.error || (res.ok ? "Tunnel stopped" : "Helper daemon offline")), !r.ok);
           await fetchState(false);
           await losslessMgr.fetchSlsk();
           renderPanel();
-        } catch {
-          Spicetify.showNotification?.("Helper daemon offline — restart Spotify to start tunnel", true);
         } finally {
           bTun.disabled = false;
         }
@@ -1290,7 +1281,7 @@
         cNet.appendChild(ub);
       }
       if (c.webJamEnabled) {
-        const chatBox = document.createElement("div"); chatBox.className = "ts-preview";
+        const chatBox = document.createElement("div"); chatBox.className = "ts-preview"; chatBox.id = "ts-jam-chat-box";
         chatBox.innerHTML = jamChatMessages.length
           ? jamChatMessages.slice(-6).map((m) => `<div style="font-size:10.5px"><b style="color:#86efac">${escHtml(m.user || "Guest")}:</b> ${escHtml(m.text || "")}</div>`).join("")
           : `<div class="ts-hint">Room Chat active — share the LAN or Cloudflare Tunnel URL so friends can chat & control queue.</div>`;
@@ -1300,7 +1291,7 @@
         const sendChat = async () => {
           const txt = jamChatDraft.trim(); if (!txt) return;
           jamChatDraft = "";
-          await fetch(`${API}/api/jam/chat`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user: "Host", text: txt }) }).catch(() => {});
+          await safeFetchJson(`${API}/api/jam/chat`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user: "Host", text: txt }) });
           await refreshJamChat(); renderPanel();
         };
         chatInp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); sendChat(); } });
@@ -1314,41 +1305,53 @@
       cNet.appendChild(obsBox);
       body.appendChild(cNet);
 
-      // O2/O3/O4/G5: Pipeline Inspector, Auto-Updater, Safe Boot & Repair, Full Snapshot
       const cMnt = document.createElement("div"); cMnt.className = "ts-card";
       cMnt.append(
-        makeOptRow("Auto RAM Trimmer on Minimize", sys.lastTrimFreedMb > 0 ? `Last freed: -${sys.lastTrimFreedMb.toFixed(0)} MB` : "", c.ramTrimmerEnabled, (v) => pushConfig({ ramTrimmerEnabled: v })),
+        makeOptRow("Auto RAM Trimmer & EcoQoS on Minimize", sys.lastTrimFreedMb > 0 ? `Last freed: -${Number(sys.lastTrimFreedMb).toFixed(0)} MB` : "Trims Spotify renderer/GPU RAM & enables Win11 EcoQoS when minimized", c.ramTrimmerEnabled, (v) => pushConfig({ ramTrimmerEnabled: v })),
+        makeOptRow("Spotify Performance Mode (Low RAM / GPU)", "Disables glass blur & live background video/WebGL", local.perfMode, (v) => { local.perfMode = v; saveLocalPrefs(); applyUiTweaks(); coverEngine.syncVisuals(); visualizer.sync(); renderPanel(); }),
         makeOptRow("Clean Links (?si=) + Telemetry Blocker", "", local.cleanLinks, (v) => { local.cleanLinks = v; local.telemetryBlock = v; saveLocalPrefs(); renderPanel(); }),
         makeOptRow("SponsorBlock (Podcasts)", `${local.sponsorSkips || 0} skipped`, local.sponsorBlock, (v) => { local.sponsorBlock = v; saveLocalPrefs(); renderPanel(); })
       );
       const mActs = document.createElement("div"); mActs.className = "ts-wrap";
       const addM = (lbl, cls, fn) => { const b = document.createElement("button"); b.className = "ts-btn " + cls; b.textContent = lbl; b.onclick = fn; mActs.appendChild(b); };
       addM("Audio Pipeline Inspector", "ts-btn-pri", async () => {
-        try { state.pipeline = await (await fetch(`${API}/api/pipeline`)).json(); renderPanel(); } catch {}
+        const res = await safeFetchJson(`${API}/api/pipeline`);
+        if (res.ok && res.data) { state.pipeline = res.data; renderPanel(); }
+        else Spicetify.showNotification?.("Native engine offline", true);
       });
       addM("Check Updates", "", async () => {
-        try {
-          const r = await (await fetch(`${SLSK_API}/system/check-update`)).json();
-          updateAvailable = Boolean(r.ok && r.updateAvailable);
-          updateStatus = r.ok ? (r.updateAvailable ? `Update v${r.latestVersion} available!` : `Up to date (v${r.currentVersion})`) : (r.error || "Check failed");
-        } catch { updateStatus = "Update check failed (helper offline)"; updateAvailable = false; }
+        const res = await safeFetchJson(`${SLSK_API}/system/check-update`);
+        const r = res.data || {};
+        updateAvailable = Boolean(res.ok && r.ok && r.updateAvailable);
+        updateStatus = res.ok && r.ok
+          ? (r.updateAvailable ? `Update v${r.latestVersion} available!` : `Up to date (v${r.currentVersion})`)
+          : (r.error || "Update check failed (helper offline)");
         renderPanel();
       });
       if (updateAvailable) {
         addM("Install Update Now", "ts-btn-pri", async () => {
           Spicetify.showNotification?.("Starting Taurus Suite 1-click updater...");
-          const r = await (await fetch(`${SLSK_API}/system/apply-update`, { method: "POST" })).json().catch(() => ({ ok: false }));
-          Spicetify.showNotification?.(r.ok ? "Updater launched!" : (r.error || "Update failed"), !r.ok);
+          const res = await safeFetchJson(`${SLSK_API}/system/apply-update`, { method: "POST" });
+          Spicetify.showNotification?.(res.ok && res.data?.ok ? "Updater launched!" : (res.data?.error || "Update failed"), !(res.ok && res.data?.ok));
         });
       }
       addM("1-Click Repair", "", async () => {
-        const r = await (await fetch(`${SLSK_API}/system/repair`, { method: "POST" })).json();
-        await fetch(`${API}/api/safemode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: false }) }).catch(() => {});
-        Spicetify.showNotification?.(`Repair: ${(r.actions || []).join(" · ")}`); fetchState(true);
+        const res = await safeFetchJson(`${SLSK_API}/system/repair`, { method: "POST" });
+        await safeFetchJson(`${API}/api/safemode`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: false }) });
+        Spicetify.showNotification?.(res.ok && res.data ? `Repair: ${(res.data.actions || []).join(" · ")}` : "Repair finished (safe mode cleared)");
+        fetchState(true);
       });
       addM("Full Account Backup", "", () => librarySocial.exportFullAccountSnapshot());
-      addM("Trim RAM", "", async () => { const r = await (await fetch(`${API}/api/system/trim-ram`, { method: "POST" })).json(); Spicetify.showNotification?.(`RAM trimmed: -${Number(r.freedMb || 0).toFixed(0)} MB`); fetchState(true); });
-      addM("Clean Cache", "", async () => { const r = await (await fetch(`${API}/api/system/clean-cache`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ maxMb: 512 }) })).json(); Spicetify.showNotification?.(`Cache freed: ${Number(r.freedMb || 0).toFixed(0)} MB`); fetchState(true); });
+      addM("Trim RAM", "", async () => {
+        const res = await safeFetchJson(`${API}/api/system/trim-ram`, { method: "POST" });
+        if (res.ok && res.data) { Spicetify.showNotification?.(`RAM trimmed: -${Number(res.data.freedMb || 0).toFixed(0)} MB`); fetchState(true); }
+        else Spicetify.showNotification?.("Native engine offline", true);
+      });
+      addM("Clean Cache", "", async () => {
+        const res = await safeFetchJson(`${API}/api/system/clean-cache`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ maxMb: 512 }) });
+        if (res.ok && res.data) { Spicetify.showNotification?.(`Cache freed: ${Number(res.data.freedMb || 0).toFixed(0)} MB`); fetchState(true); }
+        else Spicetify.showNotification?.("Native engine offline", true);
+      });
       addM("Export Config", "", exportAllConfigJson);
       addM("Import Config", "", importAllConfigJson);
       cMnt.appendChild(mActs);
@@ -1364,7 +1367,7 @@
 
     panelEl.appendChild(body);
     const foot = document.createElement("div"); foot.className = "ts-foot";
-    foot.innerHTML = `<span>Taurus Suite v4.0 · Ctrl+K Palette · Ctrl+Shift+C Cover Flow</span><span id="ts-live-blks">${t.callbackCount ? t.callbackCount + " blks" : (state.connected ? "idle" : "standalone")}</span>`;
+    foot.innerHTML = `<span>Taurus Suite v${TAURUS_VER} · Ctrl+K Palette · Ctrl+Shift+C Cover Flow</span><span id="ts-live-blks">${t.callbackCount ? t.callbackCount + " blks" : (state.connected ? "idle" : "standalone")}</span>`;
     panelEl.appendChild(foot);
 
     if (prevScroll > 0) {
@@ -1378,6 +1381,7 @@
     buildPanel();
     panelEl.classList.toggle("open", isOpen);
     visualizer.sync();
+    syncBackgroundPolling();
     if (isOpen) {
       renderPanel(false);
       fetchState(false);
@@ -1385,14 +1389,11 @@
         Promise.all([losslessMgr.refreshFiles(), losslessMgr.fetchSlsk(), librarySocial.refreshAudioDevices(), refreshJamChat()]).then(() => safeRenderPanel());
       }
       if (activeTab === "lyrics") lyricsEngine.loadForTrack(getCurrentTrack());
-      if (!pollTimer) pollTimer = setInterval(() => fetchState(false), 1600);
-    } else if (pollTimer) {
-      clearInterval(pollTimer); pollTimer = null;
     }
   }
 
   // =========================================================================
-  // MOUNT & GLOBAL SPOTIFY EVENT HOOKS (All Shortcuts Active Immediately!)
+  // MOUNT & GLOBAL SPOTIFY EVENT HOOKS (Power-Aware & Shortcut-Complete)
   // =========================================================================
   function mount() {
     if (!window.Spicetify || !Spicetify.Playbar || !Spicetify.Playbar.Button) {
@@ -1408,14 +1409,20 @@
     webglBackdrop.sync();
     djTools.ensureAutoMixLoop();
     losslessMgr.ensureWatcher();
+    syncBackgroundPolling();
 
-    // Global safety reset so slider dragging never gets stuck if pointer leaves the element!
     const clearDrag = () => { dragging = false; };
     window.addEventListener("pointerup", clearDrag);
     window.addEventListener("pointercancel", clearDrag);
     window.addEventListener("blur", clearDrag);
 
-    // Bind global shortcuts directly in mount() so Shift+F, Ctrl+K, Ctrl+Shift+C, and Alt+1..4 work immediately!
+    document.addEventListener("visibilitychange", () => {
+      coverEngine.syncPlaybackMediaState();
+      visualizer.sync();
+      webglBackdrop.sync();
+      syncBackgroundPolling();
+    });
+
     document.addEventListener("keydown", (e) => {
       const ae = document.activeElement;
       const inEditable = Boolean(ae && (/^(INPUT|TEXTAREA|SELECT)$/i.test(ae.tagName) || ae.isContentEditable));
@@ -1426,21 +1433,23 @@
         e.preventDefault(); librarySocial.coverFlow.open(); return;
       }
       if (e.key === "Escape") {
-        if (studioPro.commandPalette.isOpen()) studioPro.commandPalette.close();
+        lyricsEngine.closeWordPopup();
+        if (studioPro.isModalOpen()) studioPro.closeModal();
+        else if (studioPro.commandPalette.isOpen()) studioPro.commandPalette.close();
         else if (librarySocial.coverFlow.isOpen()) librarySocial.coverFlow.close();
         else if (fullscreenView.isOpen()) fullscreenView.setOpen(false);
         else if (isOpen) setOpen(false);
         return;
       }
       if (inEditable) return;
-      if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "f") {
+      if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat && e.key.toLowerCase() === "f") {
         fullscreenView.setOpen(!fullscreenView.isOpen());
-      } else if (e.altKey && !e.ctrlKey && !e.metaKey && ["1", "2", "3", "4"].includes(e.key)) {
-        e.preventDefault(); djTools.triggerHotCue(Number(e.key) - 1, e.shiftKey);
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && /^Digit[1-4]$/.test(e.code)) {
+        e.preventDefault(); djTools.triggerHotCue(Number(e.code.slice(5)) - 1, e.shiftKey);
       }
     });
 
-    playbarBtn = new Spicetify.Playbar.Button("Taurus Audio Suite v4.0", ICON_SVG, () => setOpen(!isOpen), false, false);
+    playbarBtn = new Spicetify.Playbar.Button(`Taurus Audio Suite v${TAURUS_VER}`, ICON_SVG, () => setOpen(!isOpen), false, false);
     if (playbarBtn.element) {
       playbarBtn.element.addEventListener("click", (e) => e.stopPropagation());
       playbarBtn.element.addEventListener("pointerdown", (e) => e.stopPropagation());
@@ -1467,16 +1476,30 @@
       applyDomTitleCleaner();
       fullscreenView.refresh();
       floatingPipBar.refresh();
-      webJamBridge.pushTrackState();
+      webJamBridge.pushTrackState(true);
+    };
+
+    const handlePlayPause = () => {
+      coverEngine.syncPlaybackMediaState();
+      visualizer.sync();
+      webglBackdrop.sync();
+      djTools.ensureAutoMixLoop();
+      losslessMgr.onPlayPause();
+      playStats.onPlayPause();
+      fullscreenView.refresh();
+      floatingPipBar.refresh();
+      webJamBridge.pushTrackState(true);
     };
 
     if (Spicetify.Player?.addEventListener) {
       Spicetify.Player.addEventListener("songchange", handleTrackChange);
+      Spicetify.Player.addEventListener("onplaypause", handlePlayPause);
       Spicetify.Player.addEventListener("onprogress", (ev) => {
         const pos = typeof ev?.data === "number" ? ev.data : Spicetify.Player.getProgress?.() || 0;
         sponsorBlock.onProgress(pos);
         losslessMgr.onProgress(pos);
         djTools.onProgress(pos);
+        playStats.onProgress();
         if (local.lyricsEnabled || local.lyricsRomanize || local.lyricsTranslate || state.config.webJamEnabled || fullscreenView.isOpen() || floatingPipBar.isOpen() || librarySocial.isTheaterOpen() || (isOpen && activeTab === "lyrics")) {
           lyricsEngine.onProgress(pos);
         }

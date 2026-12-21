@@ -2,7 +2,7 @@
 
 [![1-Line Windows Installer](https://img.shields.io/badge/1--Line_Windows_Installer-PowerShell-1ed760?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/blob/main/web-install.ps1)
 [![1-Line macOS Installer](https://img.shields.io/badge/1--Line_macOS_14.2%2B_Installer-CoreAudio-0ea5e9?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/blob/main/web-install.sh)
-[![Download Windows Suite](https://img.shields.io/badge/Download_Windows_Suite-v4.0_ZIP-111827?style=for-the-badge&logo=github&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/releases/latest/download/taurus-suite-win64.zip)
+[![Download Windows Suite](https://img.shields.io/badge/Download_Windows_Suite-v4.1_ZIP-111827?style=for-the-badge&logo=github&logoColor=white)](https://github.com/ChampagneLuk/Taurus-Suite/releases/latest/download/taurus-suite-win64.zip)
 
 A complete, lightweight studio & audiophile suite for Spotify Desktop that runs both as a **Spicetify Marketplace extension** (Windows / macOS / Linux) and paired with optional **native zero-latency C++20 audio engines** — Windows x64 in-process WASAPI (`version.dll`) or macOS 14.2+ CoreAudio Process Tap (`taurus-audio-daemon`, Apple Silicon + Intel universal binary, no SIP disable).
 
@@ -61,7 +61,12 @@ curl -fsSL https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-## What's New in Taurus Suite v4.0
+## What's New in Taurus Suite v4.1
+
+### Extreme Performance, Low-RAM & Stability Engine (v4.1)
+- **Zero-Allocation Hot-Path C++20 DSP (`/O2 /Ob3 /GL /LTCG`)**: Hardware SSE FTZ+DAZ denormal flushing (`_MM_SET_FLUSH_ZERO_MODE`), 256-phase × 16-tap polyphase Lanczos sinc resampler LUT, zero-overhead bypass fast-paths when DSP stages are flat/disabled, atomic lock-free `ReverbEngine` parameter snapshots, and `TCP_NODELAY` HTTP/1.1 keep-alive servers.
+- **Spotify Desktop RAM & CPU Booster**: Built-in **Spotify Performance Mode** (disables heavy blur/video/WebGL/canvas compositing while keeping native audio DSP untouched), Windows 10/11 **EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) + Smart RAM Trimmer** applied automatically to minimized Spotify CEF renderer/GPU child processes, zero-idle-wakeup extension timers when hidden/paused, Spicetify telemetry/Sentry/RTL stripping, and bounded `storage.size=1024` cache.
+- **Hardened Security & Concurrency**: Strict CORS Origin parsing across Windows DLL, macOS daemon, and Python helper; redirect-validated HTTPS allowlisting; deadlock-free Scrobbler queue; bounded worker concurrency; and clean resource teardown on unload/shutdown.
 
 ### Studio Audiophile DSP
 - **10-Band True Biquad AutoEQ / REW PEQ + Live 8,850+ Online AutoEQ Search**: Full PK/LS/HS biquad parametric EQ with preamp & A/B bypass, live search & 1-click download across the entire official AutoEQ headphone/IEM database (8,850+ models), built-in offline presets, and a **CEF Copy/Paste-Safe Import Modal** supporting AutoEQ `ParametricEQ.txt`, `GraphicEQ.txt`, and Room EQ Wizard (REW) files with Paste Clipboard + `.txt` upload buttons.

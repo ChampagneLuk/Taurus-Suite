@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -182,18 +183,29 @@ struct TaurusAudioConfig {
     uint32_t generation = 1;
 };
 
-// Seqlock-protected config container: lock-free, tear-free reads on real-time audio thread.
+// Wait-free/lock-free tear-free config container for real-time audio threads with serialized writers.
 class AtomicAudioConfig {
 public:
     AtomicAudioConfig();
     TaurusAudioConfig Load() const;
     void Store(const TaurusAudioConfig& cfg);
+    template <typename Fn>
+    TaurusAudioConfig Update(Fn&& mutator) {
+        std::lock_guard<std::mutex> lk(writeMutex_);
+        TaurusAudioConfig cur = data_;
+        mutator(cur);
+        StoreLocked(cur);
+        return data_;
+    }
+    uint32_t Generation() const { return gen_.load(std::memory_order_acquire); }
     void RequestReset();
     uint32_t ResetEpoch() const { return resetEpoch_.load(std::memory_order_acquire); }
 
 private:
     static TaurusAudioConfig Sanitize(TaurusAudioConfig c);
+    void StoreLocked(const TaurusAudioConfig& cfg);
 
+    mutable std::mutex writeMutex_;
     mutable std::atomic<uint32_t> seq_{0};
     TaurusAudioConfig data_{};
     std::atomic<uint32_t> gen_{1};

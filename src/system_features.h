@@ -32,8 +32,7 @@ struct TrackMetadata {
     std::string title;
     std::string artist;
     std::string album;
-    std::string trackUrl;       // F5: https://open.spotify.com/track/...
-    std::string lyric;          // F5: optional live synced lyric line
+    std::string lyric;
     std::string cover;
     std::string motionStripUrl;
     std::string qualityBadge;
@@ -44,7 +43,7 @@ struct TrackMetadata {
 };
 
 // Starts background system manager (Hotkeys, Device monitor, Auto-Ducking, Mini-HUD/OSD,
-// Discord RPC Pro, RAM Trimmer, Gaming Mode, Wallpaper Sync, Win11 Mica/Border, Taskbar Progress).
+// Smart RAM Trimmer + EcoQoS, Gaming Mode, Wallpaper Sync, Win11 Mica/Border, Taskbar Progress).
 void StartSystemFeatures(AtomicAudioConfig* cfg);
 void StopSystemFeatures();
 

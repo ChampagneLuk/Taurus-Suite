@@ -1,6 +1,6 @@
   const API = "http://127.0.0.1:49731";
   const SLSK_API = "http://127.0.0.1:49733";
-  const TAURUS_VER = "4.0.0";
+  const TAURUS_VER = "4.1.0";
   const LS_KEY = "taurus_pc_suite_local_v40";
   const PLAYLOG_KEY = "taurus_pc_suite_playlog_v30";
   const STYLE_ID = "taurus-suite-style";
@@ -39,13 +39,80 @@
   // Clean base reset merged under every built-in DSP snapshot so omitted flags never leak across profile switches.
   const BASE_DSP_RESET = {
     masterEnabled: true, reverbEnabled: false, spatialEnabled: false, wideEnabled: false,
-    crossfeedEnabled: false, bassEnabled: false, eqEnabled: false, tubeEnabled: false,
-    pan8DEnabled: false, convolverEnabled: false, vocalEnabled: false, stemsEnabled: false,
+    crossfeedEnabled: false, bassEnabled: false, eqEnabled: false, peqEnabled: false, tubeEnabled: false,
+    pan8DEnabled: false, convolverEnabled: false, headTrackEnabled: false, vocalEnabled: false, stemsEnabled: false,
     pitchEnabled: false, pitchSemitones: 0, losslessSpeed: 1.0, timeStretchPreservePitch: false,
     nightModeEnabled: false, multibandEnabled: false, exciterEnabled: false,
     lofiEnabled: false, vintageMode: 0, subBassEnabled: false, deesserEnabled: false,
-    djFilter: 0, sideOnlyMode: false, monoMode: false,
+    smartGainEnabled: false, subsonicHz: 0, djFilter: 0,
+    sideOnlyMode: false, monoMode: false, swapLR: false, invertPhaseL: false, invertPhaseR: false,
+    binauralEnabled: false, metronomeEnabled: false, exclusiveMode: false,
+    duckEnabled: false, webJamEnabled: false, lanStreamEnabled: false,
   };
+
+  // Keys captured by Per-Track/Album DSP pins and Custom DSP Snapshots (excludes global system/network toggles).
+  const DSP_ONLY_KEYS = [
+    "masterEnabled", "reverbEnabled", "reverbPreset", "reverbAmount", "reverbDecayScale", "reverbDamping", "reverbWidth",
+    "spatialEnabled", "spatialWidth", "spatialDepth", "spatialVocalFocus", "wideEnabled", "wideLevel",
+    "crossfeedEnabled", "crossfeedPreset", "crossfeedFcut", "crossfeedFeed",
+    "bassEnabled", "bassGainDb", "eqEnabled", "eqGains", "peqEnabled", "peqPreampDb", "peqBands",
+    "tubeEnabled", "tubeDriveDb", "pan8DEnabled", "pan8DPattern", "pan8DSpeedHz", "pan8DDepth",
+    "convolverEnabled", "convolverFile", "convolverMix", "headTrackEnabled",
+    "vocalEnabled", "vocalLevel", "stemsEnabled", "stemVocals", "stemDrums", "stemBass", "stemOther",
+    "pitchEnabled", "pitchSemitones", "losslessSpeed", "timeStretchPreservePitch",
+    "nightModeEnabled", "nightModeAmount", "multibandEnabled", "multibandDrive", "djFilter",
+    "exciterEnabled", "exciterDrive", "exciterFreqHz",
+    "lofiEnabled", "vintageMode", "lofiWowFlutter", "lofiCrackle", "lofiWarmth",
+    "monoMode", "sideOnlyMode", "swapLR", "invertPhaseL", "invertPhaseR", "subsonicHz",
+    "deesserEnabled", "deesserAmount", "subBassEnabled", "subBassLevel",
+    "smartGainEnabled", "smartGainTargetLufs", "trackGainDb", "limiterCeilingDb",
+    "balance", "outputGainDb",
+  ];
+
+  function cloneDspConfig(src) {
+    const out = {};
+    for (const k of DSP_ONLY_KEYS) {
+      if (!(k in src)) continue;
+      const v = src[k];
+      if (k === "eqGains" && Array.isArray(v)) out[k] = v.slice(0, 15).map((x) => Number(x) || 0);
+      else if (k === "peqBands" && Array.isArray(v)) out[k] = v.slice(0, 10).map((b) => ({ ...b }));
+      else out[k] = v;
+    }
+    return out;
+  }
+
+  function lruSet(map, key, val, maxSize = 150) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+  }
+
+  function lruAddSet(set, key, maxSize = 200) {
+    if (set.has(key)) set.delete(key);
+    set.add(key);
+    while (set.size > maxSize) {
+      const oldest = set.values().next().value;
+      set.delete(oldest);
+    }
+  }
+
+  function localDateKey(d = new Date()) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  async function safeFetchJson(url, opts) {
+    try {
+      const res = await fetch(url, opts);
+      let data = null;
+      try { data = await res.json(); } catch {}
+      return { ok: res.ok, status: res.status, data };
+    } catch {
+      return { ok: false, status: 0, data: null };
+    }
+  }
 
   const BUILTIN_SNAPSHOTS = {
     "Pure Lossless": { ...BASE_DSP_RESET },
@@ -92,8 +159,9 @@
     return Array.from({ length: 10 }, () => ({ enabled: false, type: 0, freqHz: 1000, gainDb: 0, q: 1.414 }));
   }
 
-  function loadLocalPrefs() {
-    const def = {
+  function makeDefaultLocalPrefs() {
+    return {
+      perfMode: false,
       visualizer: false,
       vizMode: "bars", // bars | mirror | scope | vu | vector | waterfall
       webglMesh: false,
@@ -107,9 +175,6 @@
       customFont: "",
       zenMode: false,
       glassBackdrop: true,
-      hideHomeChips: false,
-      hideMerchConcerts: true,
-      hideVideosDj: false,
       bloat: {
         merch: true, concerts: true, videos: false, homeChips: false,
         podcasts: false, audiobooks: false, smartShuffle: false, nowPlayingRight: false,
@@ -164,49 +229,81 @@
       lastAutoEqName: "",
       peqBypassed: false,
     };
+  }
+
+  function mergeLocalPrefs(base, incoming) {
+    const saved = incoming && typeof incoming === "object" ? incoming : {};
+    // Migrate legacy v3 boolean flags into bloat.* once so unhiding Merch/Concerts works properly.
+    const migratedBloat = { ...base.bloat, ...(saved.bloat || {}) };
+    if (!saved.bloat) {
+      if (typeof saved.hideMerchConcerts === "boolean") {
+        migratedBloat.merch = saved.hideMerchConcerts;
+        migratedBloat.concerts = saved.hideMerchConcerts;
+      }
+      if (typeof saved.hideHomeChips === "boolean") migratedBloat.homeChips = saved.hideHomeChips;
+      if (typeof saved.hideVideosDj === "boolean") migratedBloat.videos = saved.hideVideosDj;
+    }
+    const merged = {
+      ...base,
+      ...saved,
+      sleepMinutes: 0,
+      stopAfterTrack: false,
+      sleepFadeSec: Math.max(5, Math.min(120, Number(saved.sleepFadeSec) || 30)),
+      customFont: ALLOWED_FONTS.has(saved.customFont || "") ? (saved.customFont || "") : "",
+      slskMaxGb: typeof saved.slskMaxGb === "number" && saved.slskMaxGb !== 10 ? saved.slskMaxGb : 0,
+      themeStudio: { ...base.themeStudio, ...(saved.themeStudio || {}) },
+      bloat: migratedBloat,
+      ambientLevels: { ...base.ambientLevels, ...(saved.ambientLevels || {}) },
+      radioRules: { ...base.radioRules, ...(saved.radioRules || {}) },
+      fatigueCooldown: { ...base.fatigueCooldown, ...(saved.fatigueCooldown || {}) },
+      rgb: { ...base.rgb, ...(saved.rgb || {}) },
+      deviceProfiles: { ...(saved.deviceProfiles || {}) },
+      perTrackDsp: { ...(saved.perTrackDsp || {}) },
+      customSnapshots: { ...(saved.customSnapshots || {}) },
+      hotCues: { ...(saved.hotCues || {}) },
+      trackTags: { ...(saved.trackTags || {}) },
+      ratings: { ...(saved.ratings || {}) },
+      lrcOffsets: { ...(saved.lrcOffsets || {}) },
+      customLrcs: { ...(saved.customLrcs || {}) },
+      bookmarks: { ...(saved.bookmarks || {}) },
+      glossary: Array.isArray(saved.glossary) ? saved.glossary.slice(-200) : base.glossary,
+      smartPlaylists: Array.isArray(saved.smartPlaylists) ? saved.smartPlaylists : base.smartPlaylists,
+      blockedArtists: Array.isArray(saved.blockedArtists) ? saved.blockedArtists : base.blockedArtists,
+      blockedKeywords: Array.isArray(saved.blockedKeywords) ? saved.blockedKeywords : base.blockedKeywords,
+    };
+    delete merged.hideMerchConcerts;
+    delete merged.hideHomeChips;
+    delete merged.hideVideosDj;
+    return merged;
+  }
+
+  function loadLocalPrefs() {
+    const def = makeDefaultLocalPrefs();
     try {
       const saved = JSON.parse(
         localStorage.getItem(LS_KEY) ||
         localStorage.getItem("taurus_pc_suite_local_v31") ||
         localStorage.getItem("taurus_pc_suite_local_v30") || "{}"
       );
-      return {
-        ...def,
-        ...saved,
-        // Never restore stale one-shot timers across Spotify restarts.
-        sleepMinutes: 0,
-        stopAfterTrack: false,
-        customFont: ALLOWED_FONTS.has(saved.customFont || "") ? (saved.customFont || "") : "",
-        slskMaxGb: typeof saved.slskMaxGb === "number" && saved.slskMaxGb !== 10 ? saved.slskMaxGb : 0,
-        themeStudio: { ...def.themeStudio, ...(saved.themeStudio || {}) },
-        bloat: { ...def.bloat, ...(saved.bloat || {}) },
-        ambientLevels: { ...def.ambientLevels, ...(saved.ambientLevels || {}) },
-        radioRules: { ...def.radioRules, ...(saved.radioRules || {}) },
-        fatigueCooldown: { ...def.fatigueCooldown, ...(saved.fatigueCooldown || {}) },
-        rgb: { ...def.rgb, ...(saved.rgb || {}) },
-        deviceProfiles: { ...(saved.deviceProfiles || {}) },
-        perTrackDsp: { ...(saved.perTrackDsp || {}) },
-        customSnapshots: { ...(saved.customSnapshots || {}) },
-        hotCues: { ...(saved.hotCues || {}) },
-        trackTags: { ...(saved.trackTags || {}) },
-        ratings: { ...(saved.ratings || {}) },
-        lrcOffsets: { ...(saved.lrcOffsets || {}) },
-        customLrcs: { ...(saved.customLrcs || {}) },
-        bookmarks: { ...(saved.bookmarks || {}) },
-        glossary: Array.isArray(saved.glossary) ? saved.glossary.slice(-200) : [],
-        smartPlaylists: Array.isArray(saved.smartPlaylists) ? saved.smartPlaylists : [],
-        blockedArtists: Array.isArray(saved.blockedArtists) ? saved.blockedArtists : [],
-        blockedKeywords: Array.isArray(saved.blockedKeywords) ? saved.blockedKeywords : [],
-      };
+      return mergeLocalPrefs(def, saved);
     } catch {
       return def;
     }
   }
 
   let local = loadLocalPrefs();
-  function saveLocalPrefs() {
+  let savePrefsTimer = null;
+  function flushLocalPrefsNow() {
+    if (savePrefsTimer) { clearTimeout(savePrefsTimer); savePrefsTimer = null; }
     try { localStorage.setItem(LS_KEY, JSON.stringify(local)); } catch {}
   }
+  function saveLocalPrefs(immediate = false) {
+    if (immediate) { flushLocalPrefsNow(); return; }
+    if (savePrefsTimer) return;
+    savePrefsTimer = setTimeout(flushLocalPrefsNow, 300);
+  }
+  window.addEventListener("pagehide", flushLocalPrefsNow);
+  window.addEventListener("beforeunload", flushLocalPrefsNow);
 
   let state = {
     connected: false,
@@ -282,6 +379,8 @@
   let configEpoch = 0;
   let configChain = Promise.resolve();
   let pollTimer = null;
+  let pollIntervalMs = 0;
+  let fetchInFlight = false;
   let slskUserDraft = "";
   let slskPassDraft = "";
   let slskFeedback = "";
@@ -353,7 +452,9 @@
       ["si", "pt", "pi", "context", "nd", "dlsi", "utm_source", "utm_medium", "utm_campaign"].forEach((k) => u.searchParams.delete(k));
       return u.toString();
     } catch {
-      return text.replace(/([?&])(si|pt|pi|nd|dlsi)=[^&\s]+/g, "").replace(/[?&]$/, "");
+      return text
+        .replace(/([?&])(si|pt|pi|context|nd|dlsi|utm_source|utm_medium|utm_campaign)=[^&\s#]+(&?)/g, (_, pre, _k, post) => (pre === "?" && post === "&" ? "?" : (pre === "&" && post === "&" ? "&" : "")))
+        .replace(/[?&](?=#|\s|$)/g, "");
     }
   }
 
@@ -390,10 +491,9 @@
     } catch {}
   }
 
+  // Attach non-passive wheel listener ONLY on .Root__now-playing-bar (preserves GPU compositor scrolling everywhere else!)
   function installWheelFineControl() {
-    if (window._taurusWheelInstalled) return;
-    window._taurusWheelInstalled = true;
-    window.addEventListener("wheel", (e) => {
+    const onBarWheel = (e) => {
       if (!local.wheelFineControl || !window.Spicetify?.Player) return;
       const target = e.target;
       if (!target || !target.closest) return;
@@ -414,17 +514,35 @@
           Spicetify.Player.seek(Math.max(0, Math.min(dur - 500, pos + (e.deltaY < 0 ? 5000 : -5000))));
         }
       }
-    }, { passive: false, capture: true });
+    };
+    const bindBar = () => {
+      const bar = document.querySelector(".Root__now-playing-bar, footer");
+      if (bar && !bar._taurusWheelBound) {
+        bar._taurusWheelBound = true;
+        bar.addEventListener("wheel", onBarWheel, { passive: false, capture: true });
+        return true;
+      }
+      return Boolean(bar?._taurusWheelBound);
+    };
+    if (!bindBar()) {
+      let tries = 0;
+      const retry = setInterval(() => {
+        if (bindBar() || ++tries > 20) clearInterval(retry);
+      }, 600);
+    }
   }
 
-  // ---- Themes, Theme Studio, Layout Presets, Modular Bloat Cleaner ----
+  // ---- Themes, Theme Studio, Layout Presets, Performance Mode, Modular Bloat Cleaner ----
   function buildThemeStudioCss() {
     const ts = local.themeStudio;
     if (!ts || !ts.enabled) return "";
-    const blur = Math.max(0, Math.min(60, Number(ts.blurPx) || 22));
+    const blur = Math.max(0, Math.min(48, Number(ts.blurPx) || 22));
     const op = Math.max(0.25, Math.min(0.98, Number(ts.opacity) || 0.72));
     const rad = Math.max(0, Math.min(28, Number(ts.radiusPx) || 14));
     const acc = /^#[0-9a-fA-F]{6}$/.test(ts.accentHex || "") ? ts.accentHex : "#1ed760";
+    // Apply backdrop-filter ONLY on the single playbar (never per-card!) so GPU VRAM stays minimal.
+    const barBlur = local.perfMode ? "backdrop-filter: none !important; -webkit-backdrop-filter: none !important;"
+      : `backdrop-filter: blur(${blur}px) saturate(165%) !important; -webkit-backdrop-filter: blur(${blur}px) saturate(165%) !important;`;
     return `
       :root {
         --taurus-glass-bg: rgba(14,16,22,${op.toFixed(2)}) !important;
@@ -432,11 +550,18 @@
         --spice-button: ${acc} !important; --spice-button-active: ${acc} !important;
         --text-bright-accent: ${acc} !important; --essential-bright-accent: ${acc} !important;
       }
-      .Root__now-playing-bar, .Root__nav-bar, .Root__right-sidebar, .main-card-card {
-        backdrop-filter: blur(${blur}px) saturate(165%) !important;
-        border-radius: ${rad}px !important;
-      }
+      .Root__now-playing-bar { ${barBlur} border-radius: ${rad}px !important; }
+      .Root__nav-bar, .Root__right-sidebar, .main-card-card { border-radius: ${rad}px !important; }
     `;
+  }
+
+  let uiTweaksRaf = 0;
+  function scheduleUiTweaks() {
+    if (uiTweaksRaf) return;
+    uiTweaksRaf = requestAnimationFrame(() => {
+      uiTweaksRaf = 0;
+      applyUiTweaks();
+    });
   }
 
   function applyUiTweaks() {
@@ -446,7 +571,10 @@
       el.id = UI_STYLE_ID;
       document.head.appendChild(el);
     }
-    const rules = [];
+    const rules = [
+      // Power-saver: halt all animations, transitions & GPU blurs while minimized/hidden
+      `html.taurus-hidden *, html.taurus-hidden *::before, html.taurus-hidden *::after { animation-play-state: paused !important; transition: none !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }`,
+    ];
 
     if (local.themePreset === "amoled") {
       rules.push(`
@@ -527,11 +655,10 @@
         body::before, #${BG_VIDEO_ID}, #${WEBGL_BG_ID} { opacity:0 !important; }
         .Root__now-playing-bar { backdrop-filter:none !important; background:#121212 !important; }
       `);
-    } else if (local.animatedWallpaper || local.webglMesh) {
+    } else if ((local.animatedWallpaper || local.webglMesh) && !local.perfMode) {
       rules.push(`:root { --taurus-glass-bg:rgba(12,14,20,0.62) !important; }`);
     }
 
-    // L6: Full Layout Presets
     if (local.layoutPreset === "appleMusic") {
       rules.push(`
         .Root__now-playing-bar { margin:8px 16px 10px !important; border-radius:18px !important; border:1px solid rgba(255,255,255,0.12) !important; }
@@ -557,33 +684,37 @@
       `);
     }
 
-    // G3: Theme Studio overrides
     const tsCss = buildThemeStudioCss();
     if (tsCss) rules.push(tsCss);
 
-    // Font allowlist (prevents CSS injection)
     if (local.customFont && ALLOWED_FONTS.has(local.customFont)) {
       rules.push(`body, button, input, select { font-family: "${local.customFont}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important; }`);
     }
     if (!local.glassBackdrop && local.themePreset === "taurusGlass") {
-      rules.push(`body::before { opacity:0 !important; } .Root__now-playing-bar { backdrop-filter:none !important; background:#121212 !important; }`);
+      rules.push(`body::before { opacity:0 !important; } .Root__now-playing-bar { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; background:#121212 !important; }`);
+    }
+    if (local.perfMode) {
+      rules.push(`
+        .Root__now-playing-bar, #${PANEL_ID}, #${LYRICS_ID} { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; }
+        #${BG_VIDEO_ID}, #${WEBGL_BG_ID} { display:none !important; }
+        .main-card-card, .view-homeShortcutsGrid-shortcut { transition:none !important; }
+      `);
     }
     if (local.zenMode) {
       rules.push(`.Root__nav-bar, .Root__right-sidebar, .Root__globalNav { display:none !important; }`);
     }
 
-    // O1: Modular Bloat & Clutter Cleaner
     const bl = local.bloat || {};
-    if (bl.homeChips || local.hideHomeChips) {
+    if (bl.homeChips) {
       rules.push(`[data-testid="home-page"] [role="list"][aria-label*="Filter"], .main-home-filterChipsContainer { display:none !important; }`);
     }
-    if (bl.merch || local.hideMerchConcerts) {
+    if (bl.merch) {
       rules.push(`[data-testid="merch-shelf"], [data-testid="artist-merch-card"], [aria-label*="Merch"], section[aria-label*="Merch"] { display:none !important; }`);
     }
-    if (bl.concerts || local.hideMerchConcerts) {
+    if (bl.concerts) {
       rules.push(`[aria-label*="On Tour"], [aria-label*="Concerts"], section[aria-label*="Events"], section[aria-label*="Live Events"] { display:none !important; }`);
     }
-    if (bl.videos || local.hideVideosDj) {
+    if (bl.videos) {
       rules.push(`[data-testid="canvas-video"], [aria-label*="Music Videos"], section[aria-label*="Music videos"], [data-testid="short-form-video-carousel"] { display:none !important; }`);
     }
     if (bl.podcasts) {
@@ -600,6 +731,7 @@
     }
 
     el.textContent = rules.join("\n");
+    if (typeof visualizer?.refreshAccent === "function") visualizer.refreshAccent();
   }
 
   function applyDomTitleCleaner() {
@@ -611,10 +743,10 @@
     }
   }
 
-  // ---- SponsorBlock for Podcasts ----
+  // ---- SponsorBlock for Podcasts (Race-Safe + LRU Capped) ----
   const sponsorBlock = (() => {
     const cache = new Map();
-    let currentUri = "", segments = [], lastSkipKey = "";
+    let currentUri = "", segments = [], lastSkipKey = "", fetchSeq = 0;
     async function loadSegmentsForEpisode(item) {
       const uri = item?.uri || "";
       if (!uri || uri === currentUri) return;
@@ -623,17 +755,20 @@
       if (cache.has(uri)) { segments = cache.get(uri); return; }
       const epId = uri.split(":")[2] || "";
       if (!epId) return;
+      const seq = ++fetchSeq;
+      let loaded = [];
       try {
         const res = await fetch(`https://sponsor.ajay.app/api/skipSegments?videoID=${encodeURIComponent(epId)}&categories=${encodeURIComponent(JSON.stringify(["sponsor", "intro", "outro", "selfpromo", "interaction"]))}`);
         if (res.ok) {
           const arr = await res.json();
           if (Array.isArray(arr)) {
-            segments = arr.filter((s) => Array.isArray(s.segment) && s.segment[1] > s.segment[0] + 1)
+            loaded = arr.filter((s) => Array.isArray(s.segment) && s.segment[1] > s.segment[0] + 1)
               .map((s) => ({ start: s.segment[0], end: s.segment[1], category: s.category || "sponsor" }));
           }
         }
       } catch {}
-      cache.set(uri, segments);
+      lruSet(cache, uri, loaded, 120);
+      if (seq === fetchSeq && currentUri === uri) segments = loaded;
     }
     function onProgress(posMs) {
       if (!local.sponsorBlock || !segments.length) return;
@@ -655,7 +790,7 @@
     return { loadSegmentsForEpisode, onProgress };
   })();
 
-  // ---- Config Export / Import (with Prototype-Pollution Guard) ----
+  // ---- Config Export / Import (with Prototype-Pollution Guard & Deep Merge) ----
   function stripUnsafeKeys(obj) {
     if (!obj || typeof obj !== "object") return {};
     const out = Array.isArray(obj) ? [] : {};
@@ -676,7 +811,7 @@
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `taurus-suite-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `taurus-suite-backup-${localDateKey()}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     Spicetify.showNotification?.("Taurus Suite backup exported (.json)");
@@ -687,13 +822,19 @@
     inp.type = "file"; inp.accept = ".json,application/json";
     inp.onchange = async () => {
       const f = inp.files?.[0]; if (!f) return;
+      if (f.size > 4 * 1024 * 1024) { Spicetify.showNotification?.("Backup file too large (>4 MB)", true); return; }
       try {
         const parsed = stripUnsafeKeys(JSON.parse(await f.text()));
         if (parsed.localPrefs && typeof parsed.localPrefs === "object") {
-          const clean = parsed.localPrefs;
-          if (!ALLOWED_FONTS.has(clean.customFont || "")) clean.customFont = "";
-          local = { ...local, ...clean, sleepMinutes: 0, stopAfterTrack: false };
-          saveLocalPrefs(); applyUiTweaks(); visualizer.sync();
+          local = mergeLocalPrefs(local, parsed.localPrefs);
+          saveLocalPrefs(true);
+          applyUiTweaks();
+          ambientEngine.sync();
+          coverEngine.syncVisuals();
+          webglBackdrop.sync();
+          djTools.ensureAutoMixLoop();
+          lyricsEngine.renderOverlay();
+          visualizer.sync();
         }
         if (parsed.dspConfig && typeof parsed.dspConfig === "object") pushConfig(parsed.dspConfig);
         Spicetify.showNotification?.("Taurus Suite backup restored");
@@ -714,7 +855,7 @@
     Spicetify.showNotification?.(`DSP Profile: ${name}`);
   }
 
-  // ---- Non-destructive live header/meter updater (NEVER resets panel scroll!) ----
+  // ---- Non-destructive live header/meter/progress updater (NEVER resets panel scroll!) ----
   function updateLivePanelIndicators() {
     if (!isOpen || !panelEl) return;
     const t = state.telemetry;
@@ -737,22 +878,31 @@
       if (t.exclusiveActive) h += `<span class="ts-badge-ll">BIT-PERFECT</span>`;
       if (ll.active) h += `<span class="ts-badge-ll">LOSSLESS ${ll.fileBitDepth || 16}b/${Math.round((ll.fileSampleRate || 44100) / 1000)}k</span>`;
       if (sys.recording) h += `<span class="ts-badge-rec">REC ${Math.round(sys.recordSec)}s</span>`;
-      badgesEl.innerHTML = h;
+      if (badgesEl.dataset.h !== h) { badgesEl.dataset.h = h; badgesEl.innerHTML = h; }
     }
     const footEl = panelEl.querySelector("#ts-live-blks");
     if (footEl) footEl.textContent = t.callbackCount ? `${t.callbackCount} blks` : (state.connected ? "idle" : "standalone");
 
-    // Live Audiophile & DJ meters update in-place without rebuilding DOM
+    // In-place Soulseek progress update without destroying panel DOM!
+    const job = state.slsk.job || {};
+    const progBar = panelEl.querySelector("#ts-slsk-prog-bar");
+    if (progBar) progBar.style.width = `${Math.max(6, Math.round((job.progress || 0) * 100))}%`;
+    const jobDet = panelEl.querySelector("#ts-slsk-job-detail");
+    if (jobDet) jobDet.textContent = job.error || job.detail || job.state || "";
+
     const m = state.meters;
-    const setT = (sel, txt) => { const el = panelEl.querySelector(sel); if (el) el.textContent = txt; };
+    const setT = (sel, txt) => { const el = panelEl.querySelector(sel); if (el && el.textContent !== txt) el.textContent = txt; };
     setT("#ts-m-bpm", m.bpm > 0 ? `${Math.round(m.bpm)} BPM` : "Detecting...");
-    setT("#ts-m-lufs", m.lufs > -65 ? `${m.lufs.toFixed(1)} LUFS` : "-∞");
-    setT("#ts-m-lufs-int", m.lufsIntegrated > -65 ? `${m.lufsIntegrated.toFixed(1)} LUFS` : "-∞");
-    setT("#ts-m-peak", m.truePeakDb > -80 ? `${m.truePeakDb.toFixed(1)} dBTP` : "-∞");
-    setT("#ts-m-dr", m.dynamicRangeDb > 0.1 ? `DR ${m.dynamicRangeDb.toFixed(1)} dB` : "--");
+    setT("#ts-m-lufs", m.lufs > -65 ? `${Number(m.lufs).toFixed(1)} LUFS` : "-∞");
+    setT("#ts-m-lufs-int", m.lufsIntegrated > -65 ? `${Number(m.lufsIntegrated).toFixed(1)} LUFS` : "-∞");
+    setT("#ts-m-peak", m.truePeakDb > -80 ? `${Number(m.truePeakDb).toFixed(1)} dBTP` : "-∞");
+    setT("#ts-m-dr", m.dynamicRangeDb > 0.1 ? `DR ${Number(m.dynamicRangeDb).toFixed(1)} dB` : "--");
     setT("#ts-m-phase", `${m.phaseCorr >= 0 ? "+" : ""}${Number(m.phaseCorr || 0).toFixed(2)}`);
     const clipEl = panelEl.querySelector("#ts-m-clip");
-    if (clipEl) { clipEl.textContent = m.clipping ? "CLIP!" : "CLEAN"; clipEl.style.color = m.clipping ? "#f87171" : "#86efac"; }
+    if (clipEl) {
+      const txt = m.clipping ? "CLIP!" : "CLEAN";
+      if (clipEl.textContent !== txt) { clipEl.textContent = txt; clipEl.style.color = m.clipping ? "#f87171" : "#86efac"; }
+    }
     if (typeof studioPro?.detectLiveChord === "function") {
       setT("#ts-m-chord", studioPro.detectLiveChord(m.chroma));
     }
@@ -760,11 +910,41 @@
     setT("#ts-jam-clients", `Room: ${state.webJam.onlineGuests || 0} online · ${state.webJam.streamClients || 0} listening`);
     if (typeof coverEngine?.getMotionStatusText === "function") setT("#ts-motion-status", coverEngine.getMotionStatusText());
     const lyPrev = panelEl.querySelector("#ts-lyrics-preview");
-    if (lyPrev && typeof lyricsEngine?.renderPreviewHtml === "function") lyPrev.innerHTML = lyricsEngine.renderPreviewHtml();
+    if (lyPrev && typeof lyricsEngine?.renderPreviewHtml === "function") {
+      const html = lyricsEngine.renderPreviewHtml();
+      if (lyPrev.dataset.h !== html) { lyPrev.dataset.h = html; lyPrev.innerHTML = html; }
+    }
   }
 
-  // ---- DSP API Sync (Epoch-Guarded) + A2 Auto-Device Profile Switching (including on launch!) ----
+  // ---- Adaptive State Poller (works even while panel is closed for Gaming Mode, Device Profiles & Soulseek!) ----
+  function syncBackgroundPolling() {
+    const slskBusyJob = ["searching", "queued", "downloading"].includes(state.slsk.job?.state) ||
+      (state.slsk.queue?.remaining > 0 && !state.slsk.queue?.paused) ||
+      state.slsk.demucs?.running;
+    const needBg = Boolean(
+      isOpen || slskBusyJob ||
+      (state.connected && (state.config.gamingModeEnabled || local.autoDeviceProfiles || state.config.webJamEnabled || state.system.recording))
+    );
+    let desiredMs = 0;
+    if (isOpen) {
+      desiredMs = document.hidden ? 6000 : 1800;
+    } else if (!state.connected) {
+      desiredMs = document.hidden ? 0 : 12000;
+    } else if (needBg) {
+      desiredMs = slskBusyJob ? 2500 : (document.hidden ? (state.config.gamingModeEnabled ? 5000 : 0) : 5000);
+    }
+    if (desiredMs === pollIntervalMs) return;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    pollIntervalMs = desiredMs;
+    if (desiredMs > 0) {
+      pollTimer = setInterval(() => fetchState(false), desiredMs);
+    }
+  }
+
+  // ---- DSP API Sync (Epoch-Guarded + In-Flight Guarded) + Auto-Device Profile Switching ----
   async function fetchState(forceRender = false) {
+    if (fetchInFlight && !forceRender) return;
+    fetchInFlight = true;
     const startEpoch = configEpoch;
     const prevLlState = state.lossless.state;
     const prevLlActive = state.lossless.active;
@@ -773,7 +953,6 @@
     const prevJamStream = state.webJam.streamClients || 0;
     const prevGame = state.system.gamingFullscreenActive;
     const prevJobState = state.slsk.job?.state;
-    const prevJobProg = Math.round((state.slsk.job?.progress || 0) * 100);
     const prevConnected = state.connected;
 
     try {
@@ -782,7 +961,6 @@
       const d = await res.json();
       state.connected = true;
       if (d.version) state.version = d.version;
-      // Only merge polled config if no newer local pushConfig() occurred while GET was in flight.
       if (d.config && !dragging && startEpoch === configEpoch && !pendingPatch) {
         state.config = { ...state.config, ...d.config };
       }
@@ -810,6 +988,8 @@
       state.connected = false;
       webJamBridge.sync();
       visualizer.sync();
+    } finally {
+      fetchInFlight = false;
     }
 
     const slskBusyJob = ["searching", "queued", "downloading"].includes(state.slsk.job?.state) ||
@@ -818,7 +998,11 @@
     if ((isOpen && (activeTab === "lossless" || activeTab === "system" || activeTab === "reverb")) || slskBusyJob) {
       await losslessMgr.fetchSlsk();
     }
+    if (isOpen && activeTab === "system" && state.connected && state.config.webJamEnabled && typeof refreshJamChat === "function") {
+      await refreshJamChat();
+    }
     syncButton();
+    syncBackgroundPolling();
 
     const structuralChange =
       forceRender ||
@@ -827,7 +1011,7 @@
       prevLlActive !== state.lossless.active ||
       prevRec !== state.system.recording ||
       (activeTab === "system" && (prevJamGuests !== (state.webJam.onlineGuests || 0) || prevJamStream !== (state.webJam.streamClients || 0))) ||
-      (activeTab === "lossless" && (prevJobState !== state.slsk.job?.state || prevJobProg !== Math.round((state.slsk.job?.progress || 0) * 100)));
+      (activeTab === "lossless" && prevJobState !== state.slsk.job?.state);
 
     if (structuralChange) safeRenderPanel();
     else updateLivePanelIndicators();
@@ -847,7 +1031,6 @@
       pendingPatch = null;
       const sendEpoch = configEpoch;
       if (!body) return;
-      // Serialize POSTs through configChain so rapid tweaks arrive in exact causal order.
       configChain = configChain.then(async () => {
         try {
           const res = await fetch(`${API}/api/config`, {
@@ -865,6 +1048,7 @@
             if (d.webJam) state.webJam = d.webJam;
             if (d.lossless) state.lossless = { ...state.lossless, ...d.lossless };
             webJamBridge.sync();
+            syncBackgroundPolling();
           }
         } catch {
           state.connected = false;

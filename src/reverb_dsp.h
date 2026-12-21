@@ -56,10 +56,14 @@ public:
     void Configure(double sampleRate);
     void Reset();
 
-    // Processes interleaved or planar stereo floats in-place.
+    // Processes interleaved stereo floats in-place.
     // Returns true if the wet tail still carries audible energy (> -90 dBFS).
     bool ProcessStereoInterleaved(float* interleaved, uint32_t frames, uint32_t strideChannels,
                                   const ReverbConfig& cfg, bool inputIsSilent);
+
+    // Zero-copy planar stereo processing (used inside TaurusDspChain; skips redundant interleave & internal limiter).
+    bool ProcessPlanar(float* left, float* right, uint32_t frames,
+                       const ReverbConfig& cfg, bool inputIsSilent, bool applyInternalLimiter = false);
 
     double SampleRate() const { return sampleRate_; }
     bool TailActive() const { return tailEnergy_ > 1e-9f; }
@@ -73,14 +77,23 @@ private:
         float lpState = 0.0f;
         float g0 = 0.5f;   // DC feedback gain
         float pole = 0.2f; // 1-pole absorption coefficient
-        float lfoPhase = 0.0f;
-        float lfoInc = 0.0f;
+        // Quadrature rotation oscillator state (zero sin() calls per sample)
+        float lfoSin = 0.0f;
+        float lfoCos = 1.0f;
+        float lfoDs = 0.0f;
+        float lfoDc = 1.0f;
         float lfoDepth = 0.0f;
 
         void Init(uint32_t maxSamples);
         void Clear();
         inline float ReadFrac(float delay) const;
+        inline float ReadFixed(uint32_t iDelay, float frac) const;
         inline void Write(float x);
+    };
+
+    struct FixedTap {
+        uint32_t iDelay = 1;
+        float frac = 0.0f;
     };
 
     struct AllPass {
@@ -100,6 +113,9 @@ private:
     static constexpr int kNumEarlyTaps = 6;
 
     void UpdateParams(const ReverbConfig& cfg);
+    template <bool IsPlanar>
+    bool ProcessImpl(float* leftOrInterleaved, float* rightPlanar, uint32_t frames, uint32_t strideChannels,
+                     const ReverbConfig& cfg, bool inputIsSilent, bool applyInternalLimiter);
 
     double sampleRate_ = 48000.0;
     uint32_t appliedGen_ = 0;
@@ -107,10 +123,10 @@ private:
     // Pre-delay + early reflections stereo buffer
     DelayLine preDelayL_;
     DelayLine preDelayR_;
-    float earlyDelaysL_[kNumEarlyTaps]{};
-    float earlyDelaysR_[kNumEarlyTaps]{};
+    FixedTap earlyTapsL_[kNumEarlyTaps]{};
+    FixedTap earlyTapsR_[kNumEarlyTaps]{};
     float earlyGains_[kNumEarlyTaps]{};
-    float preDelaySamples_ = 240.0f;
+    FixedTap preDelayTap_{};
 
     // Cascaded input diffusers (4 per channel)
     AllPass diffL_[kNumDiffusers];
@@ -125,6 +141,7 @@ private:
     float wetStepPerSample_ = 0.001f;
     float currentWidth_ = 1.0f;
     float targetWidth_ = 1.0f;
+    float widthAlpha_ = 0.002f;
     float dcInL_ = 0.0f, dcOutL_ = 0.0f;
     float dcInR_ = 0.0f, dcOutR_ = 0.0f;
     float dcCoeff_ = 0.999f;

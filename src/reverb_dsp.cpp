@@ -113,13 +113,18 @@ AtomicReverbConfig::AtomicReverbConfig() {
 
 ReverbConfig AtomicReverbConfig::Load() const {
     ReverbConfig c;
+    for (int tries = 0; tries < 8; ++tries) {
+        uint32_t g1 = generation_.load(std::memory_order_acquire);
+        c.enabled    = enabled_.load(std::memory_order_relaxed) != 0;
+        c.preset     = preset_.load(std::memory_order_relaxed);
+        c.amount     = BitsToFloat(amountBits_.load(std::memory_order_relaxed));
+        c.decayScale = BitsToFloat(decayScaleBits_.load(std::memory_order_relaxed));
+        c.damping    = BitsToFloat(dampingBits_.load(std::memory_order_relaxed));
+        c.width      = BitsToFloat(widthBits_.load(std::memory_order_relaxed));
+        uint32_t g2 = generation_.load(std::memory_order_acquire);
+        if (g1 == g2) { c.generation = g1; return c; }
+    }
     c.generation = generation_.load(std::memory_order_acquire);
-    c.enabled    = enabled_.load(std::memory_order_relaxed) != 0;
-    c.preset     = preset_.load(std::memory_order_relaxed);
-    c.amount     = BitsToFloat(amountBits_.load(std::memory_order_relaxed));
-    c.decayScale = BitsToFloat(decayScaleBits_.load(std::memory_order_relaxed));
-    c.damping    = BitsToFloat(dampingBits_.load(std::memory_order_relaxed));
-    c.width      = BitsToFloat(widthBits_.load(std::memory_order_relaxed));
     return c;
 }
 
@@ -157,7 +162,6 @@ void FdnReverb::DelayLine::Clear() {
 }
 
 inline float FdnReverb::DelayLine::ReadFrac(float delay) const {
-    if (buf.size() < 4 || !std::isfinite(delay)) return 0.0f;
     float maxD = static_cast<float>(mask - 2);
     if (delay < 1.0f) delay = 1.0f;
     if (delay > maxD) delay = maxD;
@@ -165,7 +169,15 @@ inline float FdnReverb::DelayLine::ReadFrac(float delay) const {
     float frac = delay - static_cast<float>(iDelay);
     uint32_t idx0 = (writePos - iDelay) & mask;
     uint32_t idx1 = (idx0 - 1) & mask;
-    return buf[idx0] + frac * (buf[idx1] - buf[idx0]);
+    const float* p = buf.data();
+    return p[idx0] + frac * (p[idx1] - p[idx0]);
+}
+
+inline float FdnReverb::DelayLine::ReadFixed(uint32_t iDelay, float frac) const {
+    uint32_t idx0 = (writePos - iDelay) & mask;
+    uint32_t idx1 = (idx0 - 1) & mask;
+    const float* p = buf.data();
+    return p[idx0] + frac * (p[idx1] - p[idx0]);
 }
 
 inline void FdnReverb::DelayLine::Write(float x) {
@@ -209,8 +221,8 @@ void FdnReverb::Configure(double sampleRate) {
     sampleRate_ = sampleRate;
     appliedGen_ = 0;
 
-    // Pre-delay / early reflections buffer up to 250 ms
-    uint32_t preMax = static_cast<uint32_t>(std::ceil(sampleRate_ * 0.250)) + 32;
+    // Pre-delay / early reflections buffer up to 140 ms (covers Cathedral 120 ms max with 50% less RAM)
+    uint32_t preMax = static_cast<uint32_t>(std::ceil(sampleRate_ * 0.140)) + 32;
     preDelayL_.Init(preMax);
     preDelayR_.Init(preMax);
 
@@ -225,13 +237,18 @@ void FdnReverb::Configure(double sampleRate) {
     for (int i = 0; i < kNumLines; ++i) {
         float maxSec = (kFdnBaseMs[i] * 0.001f) * 1.65f + 0.004f;
         lines_[i].Init(static_cast<uint32_t>(std::ceil(maxSec * sampleRate_)) + 16);
-        lines_[i].lfoPhase = static_cast<float>(i) * (kTwoPi / kNumLines);
-        lines_[i].lfoInc = kTwoPi * kFdnLfoHz[i] / static_cast<float>(sampleRate_);
+        float initPhase = static_cast<float>(i) * (kTwoPi / kNumLines);
+        float inc = kTwoPi * kFdnLfoHz[i] / static_cast<float>(sampleRate_);
+        lines_[i].lfoSin = std::sin(initPhase);
+        lines_[i].lfoCos = std::cos(initPhase);
+        lines_[i].lfoDs = std::sin(inc);
+        lines_[i].lfoDc = std::cos(inc);
         lines_[i].lfoDepth = 0.00035f * static_cast<float>(sampleRate_); // +/- 0.35 ms subtle chorus
     }
 
-    // 30 ms click-free wet ramp
+    // 30 ms click-free wet ramp & sample-rate-invariant 12 ms width smoother
     wetStepPerSample_ = 1.0f / std::max(1.0f, static_cast<float>(sampleRate_ * 0.030));
+    widthAlpha_ = 1.0f - static_cast<float>(std::exp(-1.0 / (0.012 * sampleRate_)));
     // 10 Hz high-pass DC blocker
     dcCoeff_ = static_cast<float>(std::exp(-2.0 * kPi * 10.0 / sampleRate_));
     // 60 ms peak limiter release
@@ -271,14 +288,20 @@ void FdnReverb::UpdateParams(const ReverbConfig& cfg) {
     int idx = (cfg.preset < 0) ? 0 : (cfg.preset >= kReverbPresetCount ? kReverbPresetCount - 1 : cfg.preset);
     float roomScale = kRoomScale[idx];
 
-    // Pre-delay & 6 early reflection taps spread across [minDelaySec, maxDelaySec]
-    preDelaySamples_ = std::max(1.0f, p.minDelaySec * static_cast<float>(sampleRate_));
+    // Pre-delay & 6 early reflection taps spread across [minDelaySec, maxDelaySec] (precomputed integer + frac)
+    auto makeTap = [](float delaySamp, uint32_t mask) -> FixedTap {
+        float maxD = static_cast<float>(mask - 2);
+        float d = ClampF(delaySamp, 1.0f, maxD);
+        uint32_t id = static_cast<uint32_t>(d);
+        return FixedTap{ id, d - static_cast<float>(id) };
+    };
+    preDelayTap_ = makeTap(p.minDelaySec * static_cast<float>(sampleRate_), preDelayL_.mask);
     static constexpr float kTapFracL[kNumEarlyTaps] = { 0.08f, 0.23f, 0.41f, 0.59f, 0.77f, 0.96f };
     static constexpr float kTapFracR[kNumEarlyTaps] = { 0.13f, 0.29f, 0.47f, 0.65f, 0.83f, 1.00f };
     float span = std::max(0.001f, p.maxDelaySec - p.minDelaySec);
     for (int t = 0; t < kNumEarlyTaps; ++t) {
-        earlyDelaysL_[t] = (p.minDelaySec + span * kTapFracL[t]) * static_cast<float>(sampleRate_);
-        earlyDelaysR_[t] = (p.minDelaySec + span * kTapFracR[t]) * static_cast<float>(sampleRate_);
+        earlyTapsL_[t] = makeTap((p.minDelaySec + span * kTapFracL[t]) * static_cast<float>(sampleRate_), preDelayL_.mask);
+        earlyTapsR_[t] = makeTap((p.minDelaySec + span * kTapFracR[t]) * static_cast<float>(sampleRate_), preDelayR_.mask);
         float decayTap = std::pow(0.76f, static_cast<float>(t));
         earlyGains_[t] = decayTap * ((t & 1) ? -0.14f : 0.14f);
     }
@@ -313,9 +336,10 @@ void FdnReverb::UpdateParams(const ReverbConfig& cfg) {
     appliedGen_ = cfg.generation;
 }
 
-bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, uint32_t strideChannels,
-                                         const ReverbConfig& cfg, bool inputIsSilent) {
-    if (!interleaved || frames == 0 || strideChannels < 1) return false;
+template <bool IsPlanar>
+bool FdnReverb::ProcessImpl(float* leftOrInterleaved, float* rightPlanar, uint32_t frames, uint32_t strideChannels,
+                            const ReverbConfig& cfg, bool inputIsSilent, bool applyInternalLimiter) {
+    if (!leftOrInterleaved || frames == 0 || (!IsPlanar && strideChannels < 1)) return false;
     if (cfg.generation != appliedGen_) {
         UpdateParams(cfg);
     }
@@ -333,63 +357,66 @@ bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, ui
         return false;
     }
 
-    const bool stereo = (strideChannels >= 2);
+    const bool stereo = IsPlanar ? (rightPlanar != nullptr) : (strideChannels >= 2);
     float blockEnergy = 0.0f;
     bool fault = false;
 
     for (uint32_t n = 0; n < frames; ++n) {
-        // Smooth wet/dry & width interpolation (click-free toggle & preset changes)
         if (currentWet_ < targetWet_) {
             currentWet_ = std::min(targetWet_, currentWet_ + wetStepPerSample_);
         } else if (currentWet_ > targetWet_) {
             currentWet_ = std::max(targetWet_, currentWet_ - wetStepPerSample_);
         }
-        currentWidth_ += (targetWidth_ - currentWidth_) * 0.002f;
+        currentWidth_ += (targetWidth_ - currentWidth_) * widthAlpha_;
 
-        float* framePtr = interleaved + static_cast<size_t>(n) * strideChannels;
-        float inL = inputIsSilent ? 0.0f : framePtr[0];
-        float inR = inputIsSilent ? 0.0f : (stereo ? framePtr[1] : inL);
+        float inL, inR;
+        if constexpr (IsPlanar) {
+            inL = inputIsSilent ? 0.0f : leftOrInterleaved[n];
+            inR = inputIsSilent ? 0.0f : (stereo ? rightPlanar[n] : inL);
+        } else {
+            float* framePtr = leftOrInterleaved + static_cast<size_t>(n) * strideChannels;
+            inL = inputIsSilent ? 0.0f : framePtr[0];
+            inR = inputIsSilent ? 0.0f : (stereo ? framePtr[1] : inL);
+        }
         if (!std::isfinite(inL)) inL = 0.0f;
         if (!std::isfinite(inR)) inR = 0.0f;
 
-        // Write into pre-delay & collect early reflections
         preDelayL_.Write(inL);
         preDelayR_.Write(inR);
 
         float earlyL = 0.0f, earlyR = 0.0f;
         for (int t = 0; t < kNumEarlyTaps; ++t) {
-            earlyL += earlyGains_[t] * preDelayL_.ReadFrac(earlyDelaysL_[t]);
-            earlyR += earlyGains_[t] * preDelayR_.ReadFrac(earlyDelaysR_[t]);
+            const float eg = earlyGains_[t];
+            earlyL += eg * preDelayL_.ReadFixed(earlyTapsL_[t].iDelay, earlyTapsL_[t].frac);
+            earlyR += eg * preDelayR_.ReadFixed(earlyTapsR_[t].iDelay, earlyTapsR_[t].frac);
         }
 
-        // Pre-delayed signal into 4-stage cascaded input diffusion all-passes
-        float diffL = preDelayL_.ReadFrac(preDelaySamples_);
-        float diffR = preDelayR_.ReadFrac(preDelaySamples_);
+        float diffL = preDelayL_.ReadFixed(preDelayTap_.iDelay, preDelayTap_.frac);
+        float diffR = preDelayR_.ReadFixed(preDelayTap_.iDelay, preDelayTap_.frac);
         for (int d = 0; d < kNumDiffusers; ++d) {
             diffL = diffL_[d].Process(diffL);
             diffR = diffR_[d].Process(diffR);
         }
 
-        // Read 8 modulated FDN lines + apply per-line frequency-dependent damping
         float tapped[kNumLines];
         for (int i = 0; i < kNumLines; ++i) {
             DelayLine& dl = lines_[i];
-            dl.lfoPhase += dl.lfoInc;
-            if (dl.lfoPhase >= kTwoPi) dl.lfoPhase -= kTwoPi;
-            float modDelay = dl.delaySamples + std::sin(dl.lfoPhase) * dl.lfoDepth;
+            // Quadrature rotation LFO: 0 sin()/cos() per sample
+            float nextSin = dl.lfoSin * dl.lfoDc + dl.lfoCos * dl.lfoDs;
+            float nextCos = dl.lfoCos * dl.lfoDc - dl.lfoSin * dl.lfoDs;
+            dl.lfoSin = nextSin;
+            dl.lfoCos = nextCos;
+            float modDelay = dl.delaySamples + nextSin * dl.lfoDepth;
             float s = dl.ReadFrac(modDelay);
-            // 1-pole low-pass absorption filter
             float damped = (1.0f - dl.pole) * s + dl.pole * dl.lpState;
             dl.lpState = FlushDenormal(damped);
             tapped[i] = dl.lpState * dl.g0;
         }
 
-        // Orthogonal 8x8 Hadamard mixing
         float mixed[kNumLines];
         for (int i = 0; i < kNumLines; ++i) mixed[i] = tapped[i];
         Hadamard8(mixed);
 
-        // Inject diffused L/R symmetrically across FDN lines with alternating polarity
         const float injL = diffL * 0.35355339f;
         const float injR = diffR * 0.35355339f;
         lines_[0].Write(FlushDenormal(mixed[0] + injL));
@@ -401,7 +428,6 @@ bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, ui
         lines_[6].Write(FlushDenormal(mixed[6] - injL));
         lines_[7].Write(FlushDenormal(mixed[7] + injR));
 
-        // Decorrelated stereo tap summation from late FDN + early reflections
         float lateL = 0.25f * (tapped[0] - tapped[2] + tapped[4] - tapped[6]
                              + 0.5f * (tapped[1] - tapped[5]));
         float lateR = 0.25f * (tapped[1] - tapped[3] + tapped[5] - tapped[7]
@@ -410,7 +436,6 @@ bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, ui
         float wetL = (earlyL * 0.45f + lateL) * kWetHeadroomGain;
         float wetR = (earlyR * 0.45f + lateR) * kWetHeadroomGain;
 
-        // DC blocker on wet path
         float yL = wetL - dcInL_ + dcCoeff_ * dcOutL_;
         dcInL_ = wetL;
         dcOutL_ = FlushDenormal(yL);
@@ -418,7 +443,6 @@ bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, ui
         dcInR_ = wetR;
         dcOutR_ = FlushDenormal(yR);
 
-        // Stereo width shaping on wet output
         float wMid  = 0.5f * (yL + yR);
         float wSide = 0.5f * (yL - yR) * currentWidth_;
         float finalWetL = wMid + wSide;
@@ -426,19 +450,19 @@ bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, ui
 
         blockEnergy += finalWetL * finalWetL + finalWetR * finalWetR;
 
-        // Equal-energy-preserving dry/wet blend (slight dry compensation at high wet)
         float dryGain = 1.0f - currentWet_ * 0.55f;
         float outL = inL * dryGain + finalWetL * currentWet_;
         float outR = inR * dryGain + finalWetR * currentWet_;
 
-        // Smooth peak limiter at -0.3 dBFS (0.966)
-        float peak = std::max(std::fabs(outL), std::fabs(outR));
-        float targetLim = (peak > 0.966f) ? (0.966f / peak) : 1.0f;
-        limiterEnv_ = (targetLim < limiterEnv_)
-            ? targetLim
-            : (targetLim + (limiterEnv_ - targetLim) * limiterRelease_);
-        outL *= limiterEnv_;
-        outR *= limiterEnv_;
+        if (applyInternalLimiter) {
+            float peak = std::max(std::fabs(outL), std::fabs(outR));
+            float targetLim = (peak > 0.966f) ? (0.966f / peak) : 1.0f;
+            limiterEnv_ = (targetLim < limiterEnv_)
+                ? targetLim
+                : (targetLim + (limiterEnv_ - targetLim) * limiterRelease_);
+            outL *= limiterEnv_;
+            outR *= limiterEnv_;
+        }
 
         if (!std::isfinite(outL) || !std::isfinite(outR)) {
             fault = true;
@@ -446,8 +470,25 @@ bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, ui
             outR = inR;
         }
 
-        framePtr[0] = outL;
-        if (stereo) framePtr[1] = outR;
+        if constexpr (IsPlanar) {
+            leftOrInterleaved[n] = outL;
+            if (stereo) rightPlanar[n] = outR;
+        } else {
+            float* framePtr = leftOrInterleaved + static_cast<size_t>(n) * strideChannels;
+            framePtr[0] = outL;
+            if (stereo) framePtr[1] = outR;
+        }
+    }
+
+    // Renormalize quadrature oscillators once per block to prevent floating-point amplitude drift
+    for (int i = 0; i < kNumLines; ++i) {
+        DelayLine& dl = lines_[i];
+        float r2 = dl.lfoSin * dl.lfoSin + dl.lfoCos * dl.lfoCos;
+        if (r2 > 0.5f) {
+            float invR = 1.5f - 0.5f * r2; // 1-step Newton-Raphson for 1/sqrt(r2)
+            dl.lfoSin *= invR;
+            dl.lfoCos *= invR;
+        }
     }
 
     if (fault) {
@@ -455,10 +496,23 @@ bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, ui
         return false;
     }
 
+    // Sample-rate & block-size invariant tail energy smoothing (~25 ms time constant)
     float avgEnergy = blockEnergy / static_cast<float>(frames * 2);
-    tailEnergy_ = tailEnergy_ * 0.6f + avgEnergy * 0.4f;
+    float dt = static_cast<float>(frames) / static_cast<float>(sampleRate_);
+    float tailAlpha = 1.0f - std::exp(-dt / 0.025f);
+    tailEnergy_ += (avgEnergy - tailEnergy_) * tailAlpha;
     if (tailEnergy_ < 1e-12f) tailEnergy_ = 0.0f;
     return tailEnergy_ > 1e-9f;
+}
+
+bool FdnReverb::ProcessStereoInterleaved(float* interleaved, uint32_t frames, uint32_t strideChannels,
+                                         const ReverbConfig& cfg, bool inputIsSilent) {
+    return ProcessImpl<false>(interleaved, nullptr, frames, strideChannels, cfg, inputIsSilent, true);
+}
+
+bool FdnReverb::ProcessPlanar(float* left, float* right, uint32_t frames,
+                              const ReverbConfig& cfg, bool inputIsSilent, bool applyInternalLimiter) {
+    return ProcessImpl<true>(left, right, frames, 2, cfg, inputIsSilent, applyInternalLimiter);
 }
 
 } // namespace taurus

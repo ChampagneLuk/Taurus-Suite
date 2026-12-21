@@ -9,11 +9,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,6 +30,19 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Verify PowerShell installers syntax
+        shell: pwsh
+        run: |
+          foreach ($f in @("install.ps1", "web-install.ps1", "uninstall.ps1")) {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error "$f`: $_" }
+              exit 1
+            }
+          }
+          Write-Host "PowerShell installer syntax check PASSED"
 
       - name: Bundle Spicetify extension & verify JS syntax + unit tests
         run: |
@@ -39,11 +57,11 @@ jobs:
         run: |
           if not exist build mkdir build
           ml64 /nologo /c /Fo build\version_proxy.obj src\version_proxy.asm
-          cl /nologo /O2 /MT /guard:cf /c /Fo:build\bs2b.obj vendor\libbs2b\bs2b.c
-          cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /WX- /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_MEAN /Fo:build\ /Fe:build\version.dll src\dllmain.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp src\lossless_engine.cpp src\system_features.cpp src\wasapi_hook.cpp src\web_jam.cpp src\control_server.cpp build\version_proxy.obj build\bs2b.obj /link /DLL /DEF:src\version.def /GUARD:CF /OPT:REF /OPT:ICF ole32.lib uuid.lib shell32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib gdiplus.lib winhttp.lib psapi.lib
-          cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_MEAN /Fo:build\ /Fe:build\test_dsp.exe tests\test_dsp.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp build\bs2b.obj
+          cl /nologo /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /fp:contract /DNDEBUG /MT /guard:cf /c /Fo:build\bs2b.obj vendor\libbs2b\bs2b.c
+          cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /fp:contract /DNDEBUG /MT /EHsc /W4 /WX- /wd4324 /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_MEAN /Fo:build\ /Fe:build\version.dll src\dllmain.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp src\lossless_engine.cpp src\system_features.cpp src\wasapi_hook.cpp src\web_jam.cpp src\control_server.cpp build\version_proxy.obj build\bs2b.obj /link /DLL /LTCG /DEF:src\version.def /GUARD:CF /OPT:REF /OPT:ICF ole32.lib uuid.lib shell32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib gdiplus.lib winhttp.lib psapi.lib
+          cl /nologo /std:c++20 /O2 /Oi /Ot /fp:contract /DNDEBUG /MT /EHsc /W4 /wd4324 /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_MEAN /Fo:build\ /Fe:build\test_dsp.exe tests\test_dsp.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp build\bs2b.obj /link shell32.lib ole32.lib
           build\test_dsp.exe
-          cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_MEAN /Fo:build\ /Fe:build\test_lossless.exe tests\test_lossless.cpp src\log_util.cpp src\lossless_engine.cpp
+          cl /nologo /std:c++20 /O2 /Oi /Ot /fp:contract /DNDEBUG /MT /EHsc /W4 /wd4324 /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_MEAN /Fo:build\ /Fe:build\test_lossless.exe tests\test_lossless.cpp src\log_util.cpp src\lossless_engine.cpp /link shell32.lib ole32.lib
           build\test_lossless.exe
 
       - name: Run Python helper unit tests
@@ -57,10 +75,13 @@ jobs:
           Copy-Item -Force "build\version.dll" "$stage\build\version.dll"
           Copy-Item -Force "dist\taurus-suite.js" "$stage\dist\taurus-suite.js"
           Copy-Item -Force "scripts\soulseek_helper.py" "$stage\scripts\soulseek_helper.py"
+          Copy-Item -Force "scripts\gen_hrir.py" "$stage\scripts\gen_hrir.py"
           Copy-Item -Force "install.ps1","uninstall.ps1","README.md","LICENSE" "$stage\"
-          Copy-Item -Force "theme\TaurusGlass\*" "$stage\theme\TaurusGlass\"
+          Copy-Item -Recurse -Force "theme\TaurusGlass\*" "$stage\theme\TaurusGlass\"
           $irSrc = Join-Path $env:APPDATA "TaurusReverb\ir"
           if (Test-Path $irSrc) { Copy-Item -Force "$irSrc\*.wav" "$stage\ir\" }
+          $irCount = (Get-ChildItem "$stage\ir\*.wav" -ErrorAction SilentlyContinue | Measure-Object).Count
+          if ($irCount -lt 7) { throw "Expected 7 built-in HRIR .wav files in package, found $irCount" }
           Compress-Archive -Path "$stage\*" -DestinationPath "taurus-suite-win64.zip" -Force
 
       - uses: actions/upload-artifact@v4
@@ -70,6 +91,7 @@ jobs:
 
   build-macos:
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -79,8 +101,10 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Bundle Spicetify extension & run JS + Python unit tests
+      - name: Verify shell scripts & bundle JS + run Python/JS unit tests
         run: |
+          bash -n web-install.sh
+          bash -n macos/build_macos.sh
           python3 scripts/bundle_ext.py
           node tests/test_js.mjs
           python3 scripts/gen_hrir.py
@@ -98,38 +122,42 @@ jobs:
     needs: [build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release_assets
 
-      - name: Publish GitHub Release with Windows x64 + macOS Universal builds
+      - name: Publish GitHub Release with Windows x64 + macOS Universal builds & SHA256SUMS
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           WIN_ZIP="release_assets/taurus-suite-win64/taurus-suite-win64.zip"
           MAC_TAR="release_assets/taurus-suite-macos-universal/taurus-suite-macos-universal.tar.gz"
-          NOTES=$(cat <<'EOF'
-          ## Taurus Suite v4.0 — Full Windows x64 & Native macOS 14.2+ Release
+          (cd release_assets && sha256sum taurus-suite-win64/taurus-suite-win64.zip taurus-suite-macos-universal/taurus-suite-macos-universal.tar.gz | sed 's|.*/||') > SHA256SUMS.txt
+          NOTES=$(cat <<EOF
+          ## Taurus Suite $TAG — Full Windows x64 & Native macOS 14.2+ Release
 
           ### 1-Line Windows Installer (PowerShell)
-          ```powershell
+          \`\`\`powershell
           irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex
-          ```
+          \`\`\`
 
           ### 1-Line macOS 14.2+ Installer (Apple Silicon & Intel, Terminal)
-          ```bash
+          \`\`\`bash
           curl -fsSL https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.sh | bash
-          ```
+          \`\`\`
 
-          Includes native audio engines (`version.dll` WASAPI on Windows, `taurus-audio-daemon` CoreAudio Process Tap on macOS), Python Lossless/Motion/Scrobble/Tunnel helper, 7-room HRIRs, TaurusGlass theme, and the complete Spicetify v4.0 extension.
+          Includes native audio engines (\`version.dll\` WASAPI on Windows with LTCG/polyphase sinc/FTZ+DAZ/EcoQoS, \`taurus-audio-daemon\` CoreAudio Process Tap on macOS), Python Lossless/Motion/Scrobble/Tunnel helper, 7-room HRIRs, TaurusGlass theme, Spotify Desktop Performance optimizations, and the complete Spicetify $TAG extension.
           EOF
           )
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$WIN_ZIP" "$MAC_TAR" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release upload "$TAG" "$WIN_ZIP" "$MAC_TAR" SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "$TAG" "$WIN_ZIP" "$MAC_TAR" \
+            gh release create "$TAG" "$WIN_ZIP" "$MAC_TAR" SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Taurus Suite $TAG" \
               --notes "$NOTES" \

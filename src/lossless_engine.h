@@ -68,4 +68,7 @@ void NotifyLosslessSourceReset(uint64_t newEpoch);
 // Thread-safe status snapshot for GET /api/state.
 LosslessStatus ReadLosslessStatus();
 
+// Lock-free fast check for audio thread (gates timeStretchPreservePitch).
+bool IsLosslessPlaying();
+
 } // namespace taurus

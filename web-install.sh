@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Taurus Suite v4.0 — 1-Line Full macOS (14.2+ Apple Silicon & Intel) Installer
+# Taurus Suite v4.1 — 1-Line Full macOS (14.2+ Apple Silicon & Intel) Installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.sh | bash
 set -euo pipefail
 
@@ -10,7 +10,7 @@ LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
 PLIST_PATH="$LAUNCH_AGENTS/com.taurus.suite.daemon.plist"
 
 echo "=================================================================="
-echo "  Taurus Suite v4.0 — Native macOS CoreAudio + Lossless Installer "
+echo "  Taurus Suite v4.1 — Native macOS CoreAudio + Lossless Installer "
 echo "=================================================================="
 
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -46,7 +46,7 @@ cp -f "$TMP_DIR/dist/taurus-suite.js" "$SP_USERDATA/Extensions/taurus-suite.js"
 cp -f "$TMP_DIR/theme/TaurusGlass/"* "$SP_USERDATA/Themes/TaurusGlass/"
 
 spicetify config extensions taurus-suite.js >/dev/null
-spicetify config current_theme TaurusGlass color_scheme TaurusDark inject_css 1 inject_theme_js 1 replace_colors 1 >/dev/null
+spicetify config current_theme TaurusGlass color_scheme TaurusDark inject_css 1 inject_theme_js 1 replace_colors 1 disable_sentry 1 disable_ui_logging 1 remove_rtl_rule 1 expose_apis 1 >/dev/null
 
 echo "==> Applying Spicetify..."
 if ! spicetify apply >/dev/null 2>&1; then
@@ -95,7 +95,7 @@ launchctl bootout "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
 
 echo ""
-echo "==> Taurus Suite v4.0 installed on macOS!"
+echo "==> Taurus Suite v4.1 installed on macOS!"
 echo "    Note: On first Spotify launch, allow 'System Audio Recording Only' when macOS prompts"
 echo "    for CoreAudio Process Tap audio routing."
 open -a Spotify || true

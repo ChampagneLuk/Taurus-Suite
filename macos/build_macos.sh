@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build-macos"
 
-echo "==> Configuring Taurus Suite v4.0 macOS Universal Build (arm64 + x86_64, macOS 14.2+)..."
+echo "==> Configuring Taurus Suite v4.1 macOS Universal Build (arm64 + x86_64, macOS 14.2+)..."
 cmake -S "$ROOT_DIR/macos" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=14.2 \
@@ -33,6 +33,11 @@ cp "$ROOT_DIR/README.md" "$ROOT_DIR/LICENSE" "$STAGE/"
 IR_DIR="$HOME/Library/Application Support/TaurusReverb/ir"
 if [ -d "$IR_DIR" ]; then
   cp "$IR_DIR/"*.wav "$STAGE/ir/" 2>/dev/null || true
+fi
+IR_COUNT="$(ls -1 "$STAGE/ir/"*.wav 2>/dev/null | wc -l | tr -d ' ')"
+if [ "${IR_COUNT:-0}" -lt 7 ]; then
+  echo "ERROR: Expected 7 built-in HRIR .wav files, found ${IR_COUNT:-0}" >&2
+  exit 1
 fi
 
 tar -czf "$ROOT_DIR/taurus-suite-macos-universal.tar.gz" -C "$STAGE" .

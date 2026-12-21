@@ -2,10 +2,13 @@
 /* Cover image is pre-blurred once per song change on a tiny 96x96 canvas in theme.js,
    eliminating per-frame full-viewport blur and per-card backdrop-filter GPU allocations. */
 :root {
-  --taurus-cover-url: none;
   --taurus-glass-bg: rgba(16, 18, 24, 0.72);
   --taurus-glass-card: rgba(255, 255, 255, 0.06);
   --taurus-glass-border: rgba(255, 255, 255, 0.10);
+}
+
+body {
+  --taurus-cover-url: none;
 }
 
 body::before {
@@ -20,6 +23,14 @@ body::before {
   opacity: 0.92;
   transition: background-image 500ms ease;
   contain: strict;
+}
+
+/* Pause GPU backdrop blurs & transitions automatically while minimized/hidden */
+html.taurus-hidden body::before,
+html.taurus-hidden .Root__now-playing-bar {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition: none !important;
 }
 
 .Root__top-container {

@@ -1,13 +1,21 @@
   // =========================================================================
-  // ANIMATED ARTWORK, L1 CUSTOM OVERRIDES & ANIMATED WALLPAPER ENGINE (G4 Gaming-Aware)
+  // ANIMATED ARTWORK, CUSTOM OVERRIDES & ANIMATED WALLPAPER ENGINE (Power-Saver + 360p/1080p Smart Scaling)
   // =========================================================================
   const coverEngine = (() => {
     const motionCache = new Map();
     const hdCache = new Map();
+    const prefetchedKeys = new Set();
     let dominantRgb = [30, 215, 96];
     let lastMotionKey = "", activeTrackCoverSuffix = "";
-    let activeSquareVideo = "", activeTallVideo = "", activeHudStripUrl = "", activeHdCover = "", activeSource = "";
-    let bgWrapEl = null, bgStyleInjected = false, coverObserver = null, coverObsTimer = null, colorGen = 0;
+    let activeSquareVideo = "", activeTallVideo = "", activeLowSqVideo = "", activeLowTallVideo = "";
+    let activeHudStripUrl = "", activeHdCover = "", activeSource = "";
+    let bgWrapEl = null, bgStyleInjected = false, coverObserver = null, coverIntObs = null;
+    let coverObsTimer = null, colorGen = 0;
+
+    // Persistent 16x16 color-extraction canvas (zero GC allocations per track)
+    const colorCanvas = document.createElement("canvas");
+    colorCanvas.width = 16; colorCanvas.height = 16;
+    const colorCtx = colorCanvas.getContext?.("2d", { willReadFrequently: true }) || null;
 
     const CAN_PLAY_H264 = (() => {
       try {
@@ -17,11 +25,18 @@
     })();
 
     function isGamingPaused() {
-      return Boolean(state.config.gamingModeEnabled && state.system.gamingFullscreenActive);
+      return Boolean((state.config.gamingModeEnabled && state.system.gamingFullscreenActive) || local.perfMode);
+    }
+
+    function isPlaybackRunning() {
+      return Boolean(!document.hidden && window.Spicetify?.Player?.isPlaying?.());
     }
 
     function toPlayableVideoUrl(mp4Url, webmUrl, size = 1080) {
-      if (webmUrl) return webmUrl;
+      if (webmUrl) {
+        if (size <= 480 && webmUrl.includes("size=")) return webmUrl.replace(/size=\d+/, `size=${size}`);
+        return webmUrl;
+      }
       if (!mp4Url) return "";
       if (!CAN_PLAY_H264 && !mp4Url.startsWith(SLSK_API)) {
         return `${SLSK_API}/artwork/video?url=${encodeURIComponent(mp4Url)}&size=${size}`;
@@ -36,7 +51,16 @@
 
     function releaseVideo(v) {
       if (!v) return;
-      try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
+      try {
+        if (coverIntObs) coverIntObs.unobserve(v);
+        v.pause(); v.removeAttribute("src"); v.load();
+      } catch {}
+    }
+
+    function safePlayVideo(v) {
+      if (!v || !isPlaybackRunning() || isGamingPaused()) return;
+      if (v.dataset.offscreen === "1") return;
+      if (v.paused) v.play().catch(() => {});
     }
 
     function ensureMotionCss() {
@@ -63,15 +87,16 @@
 
     function shouldShowAnimatedBackdrop() {
       return Boolean(
-        local.animatedWallpaper && !local.webglMesh && !isGamingPaused() &&
-        (activeTallVideo || activeSquareVideo) &&
+        local.animatedWallpaper && !local.webglMesh && !isGamingPaused() && !fullscreenView.isOpen() &&
+        (activeLowTallVideo || activeLowSqVideo || activeTallVideo || activeSquareVideo) &&
         local.themePreset !== "amoled" && local.themePreset !== "appleLight" && local.themePreset !== "spotifyClean"
       );
     }
 
     function applyAnimatedBackdrop() {
       ensureMotionCss();
-      const vidUrl = activeTallVideo || activeSquareVideo;
+      // Blurred backdrop uses 360p stream (9x cheaper decode than 1080p with identical blurred look!)
+      const vidUrl = activeLowTallVideo || activeLowSqVideo || activeTallVideo || activeSquareVideo;
       if (!shouldShowAnimatedBackdrop() || !vidUrl) {
         if (bgWrapEl) {
           releaseVideo(bgWrapEl.querySelector("video"));
@@ -91,7 +116,7 @@
         if (vid) releaseVideo(vid);
         bgWrapEl.innerHTML = "";
         vid = document.createElement("video");
-        vid.autoplay = true; vid.loop = true; vid.muted = true; vid.playsInline = true;
+        vid.loop = true; vid.muted = true; vid.playsInline = true;
         vid.dataset.src = vidUrl;
         vid.style.cssText = "width:100%;height:100%;object-fit:cover;transform:scale(1.14);filter:blur(24px) saturate(165%) brightness(0.46);opacity:0;transition:opacity 550ms ease;";
         vid.addEventListener("loadeddata", () => { vid.style.opacity = "0.96"; }, { once: true });
@@ -99,9 +124,10 @@
         vid.addEventListener("error", () => { if (bgWrapEl) bgWrapEl.style.display = "none"; }, { once: true });
         vid.src = vidUrl;
         bgWrapEl.appendChild(vid);
-        vid.play().catch(() => {});
-      } else if (!document.hidden && vid.paused) {
-        vid.play().catch(() => {});
+        safePlayVideo(vid);
+      } else {
+        if (isPlaybackRunning()) safePlayVideo(vid);
+        else try { vid.pause(); } catch {}
       }
     }
 
@@ -112,12 +138,12 @@
     }
 
     function applyCinemaBgVideo() {
-      const bgVidUrl = activeTallVideo || activeSquareVideo;
+      const bgVidUrl = activeLowTallVideo || activeLowSqVideo || activeTallVideo || activeSquareVideo;
       const bgHosts = new Set();
       document.querySelectorAll('.f5IimFOcWI6VZcJ1ilua, [style*="--cinema-mode-bg-color-from"] > div:first-child').forEach((el) => {
         if (el.offsetWidth >= 300 && el.offsetHeight >= 200) bgHosts.add(el);
       });
-      if (!local.animatedWallpaper || isGamingPaused() || !bgVidUrl || !bgHosts.size) {
+      if (!local.animatedWallpaper || isGamingPaused() || fullscreenView.isOpen() || !bgVidUrl || !bgHosts.size) {
         document.querySelectorAll(".taurus-cinema-bg-vid").forEach((v) => { releaseVideo(v); v.remove(); });
         return;
       }
@@ -129,20 +155,21 @@
         if (cs.overflow !== "hidden") host.style.overflow = "hidden";
         const existing = host.querySelector(":scope > .taurus-cinema-bg-vid");
         if (existing && existing.dataset.src === bgVidUrl) {
-          if (!document.hidden && existing.paused) existing.play().catch(() => {});
+          if (isPlaybackRunning()) safePlayVideo(existing);
+          else try { existing.pause(); } catch {}
           return;
         }
         if (existing) { releaseVideo(existing); existing.remove(); }
         const v = document.createElement("video");
         v.className = "taurus-cinema-bg-vid";
-        v.autoplay = true; v.loop = true; v.muted = true; v.playsInline = true;
+        v.loop = true; v.muted = true; v.playsInline = true;
         v.dataset.src = bgVidUrl;
         v.addEventListener("loadeddata", () => v.classList.add("ready"), { once: true });
         v.addEventListener("playing", () => v.classList.add("ready"), { once: true });
         v.addEventListener("error", () => v.remove(), { once: true });
         v.src = bgVidUrl;
         host.appendChild(v);
-        v.play().catch(() => {});
+        safePlayVideo(v);
       });
     }
 
@@ -150,7 +177,8 @@
       if (!container) return;
       const existing = container.querySelector(":scope > .taurus-motion-cover-vid");
       if (existing && existing.dataset.src === vidUrl) {
-        if (!document.hidden && existing.paused) existing.play().catch(() => {});
+        if (isPlaybackRunning() && !fullscreenView.isOpen()) safePlayVideo(existing);
+        else try { existing.pause(); } catch {}
         return;
       }
       if (existing) { releaseVideo(existing); existing.remove(); }
@@ -160,21 +188,23 @@
 
       const v = document.createElement("video");
       v.className = "taurus-motion-cover-vid";
-      v.autoplay = true; v.loop = true; v.muted = true; v.playsInline = true;
+      v.loop = true; v.muted = true; v.playsInline = true;
       v.dataset.src = vidUrl;
       v.addEventListener("loadeddata", () => v.classList.add("ready"), { once: true });
       v.addEventListener("playing", () => v.classList.add("ready"), { once: true });
-      v.addEventListener("error", () => v.remove(), { once: true });
+      v.addEventListener("error", () => { if (coverIntObs) coverIntObs.unobserve(v); v.remove(); }, { once: true });
       v.src = vidUrl;
       container.appendChild(v);
-      v.play().catch(() => {});
+      if (coverIntObs) coverIntObs.observe(v);
+      if (!fullscreenView.isOpen()) safePlayVideo(v);
     }
 
     function applyAppCoverVideos() {
       ensureMotionCss();
-      const squareUrl = activeSquareVideo || activeTallVideo;
+      const hiUrl = activeSquareVideo || activeTallVideo;
+      const loUrl = activeLowSqVideo || activeLowTallVideo || hiUrl;
       applyCinemaBgVideo();
-      if (!local.animatedArtwork || isGamingPaused() || !squareUrl) {
+      if (!local.animatedArtwork || isGamingPaused() || !hiUrl) {
         document.querySelectorAll(".taurus-motion-cover-vid").forEach((el) => { releaseVideo(el); el.remove(); });
         return;
       }
@@ -205,7 +235,6 @@
           if (extractSpotifyImgSuffix(img.currentSrc || img.src) !== activeTrackCoverSuffix) return;
           const w = img.offsetWidth, h = img.offsetHeight;
           const inPlaybarOrNpv = Boolean(img.closest('.Root__now-playing-bar, footer, .Root__right-sidebar, aside'));
-          // Scope large header replacement strictly to Entity Header or Cinema Mode (never home/album grid cards!)
           const inEntityHeader = Boolean(img.closest('.main-entityHeader-imageContainer, [data-testid="entity-header"], [style*="--cinema-mode-bg-color-from"]'));
           if ((inPlaybarOrNpv && w >= 32 && h >= 32) || (inEntityHeader && w >= 120 && h >= 120)) {
             if (img.parentElement) rawTargets.add(img.parentElement);
@@ -213,7 +242,6 @@
         });
       }
 
-      // Prune ancestor containers when a more specific descendant is already targeted (prevents stacked 1080p decoders!).
       const targets = new Set();
       for (const box of rawTargets) {
         let hasChildTarget = false;
@@ -226,43 +254,89 @@
       document.querySelectorAll(".taurus-motion-cover-vid").forEach((v) => {
         if (!targets.has(v.parentElement)) { releaseVideo(v); v.remove(); }
       });
-      targets.forEach((box) => attachVideoToContainer(box, squareUrl));
+      targets.forEach((box) => {
+        // Use 360p for small <=120px thumbnails (playbar, sidebar mini) and 1080p for large hero artwork
+        const useUrl = (box.offsetWidth <= 120 && box.offsetHeight <= 120) ? loUrl : hiUrl;
+        attachVideoToContainer(box, useUrl);
+      });
+    }
+
+    // Pause/resume ALL videos (Taurus + Spotify native Canvas) on hide, pause, gaming mode, or fullscreen
+    function syncPlaybackMediaState() {
+      const hidden = Boolean(document.hidden);
+      document.documentElement.classList.toggle("taurus-hidden", hidden);
+      const playing = isPlaybackRunning();
+      const fsOpen = fullscreenView.isOpen();
+      const allowMain = playing && !isGamingPaused() && !fsOpen;
+      const allowFs = playing && !isGamingPaused() && fsOpen;
+
+      document.querySelectorAll(".taurus-motion-cover-vid, .taurus-cinema-bg-vid, #" + BG_VIDEO_ID + " video").forEach((v) => {
+        if (allowMain && v.dataset.offscreen !== "1") {
+          if (v.paused) v.play().catch(() => {});
+        } else {
+          try { if (!v.paused) v.pause(); } catch {}
+        }
+      });
+      // Also pause Spotify's own native Canvas video decoders when hidden, paused, or in perfMode!
+      document.querySelectorAll('[data-testid="canvas-video"] video, .canvasVideoContainer video').forEach((v) => {
+        if (allowMain) {
+          if (v.paused) v.play().catch(() => {});
+        } else {
+          try { if (!v.paused) v.pause(); } catch {}
+        }
+      });
+      const fsEl = document.getElementById(FULLSCREEN_ID);
+      if (fsEl) {
+        fsEl.querySelectorAll("video").forEach((v) => {
+          if (allowFs && v.getAttribute("src")) {
+            if (v.paused) v.play().catch(() => {});
+          } else {
+            try { if (!v.paused) v.pause(); } catch {}
+          }
+        });
+      }
     }
 
     function ensureCoverObserver() {
       if (coverObserver) return;
+      if (typeof IntersectionObserver === "function") {
+        coverIntObs = new IntersectionObserver((entries) => {
+          for (const ent of entries) {
+            const v = ent.target;
+            v.dataset.offscreen = ent.isIntersecting ? "0" : "1";
+            if (!ent.isIntersecting) { try { v.pause(); } catch {} }
+            else if (!fullscreenView.isOpen()) safePlayVideo(v);
+          }
+        }, { threshold: 0.05 });
+      }
       const scheduleSync = (delay = 360) => {
-        if ((!local.animatedArtwork && !local.animatedWallpaper) || isGamingPaused()) return;
+        if (document.hidden || (!local.animatedArtwork && !local.animatedWallpaper) || isGamingPaused()) return;
         if (!activeSquareVideo && !activeTallVideo) return;
         if (coverObsTimer) return;
         coverObsTimer = setTimeout(() => { coverObsTimer = null; applyAppCoverVideos(); }, delay);
       };
       coverObserver = new MutationObserver((muts) => {
-        // Ignore mutations triggered inside Taurus's own UI/overlays to avoid feedback loops.
         for (const m of muts) {
           const t = m.target;
-          if (t && t.closest && (t.closest("#" + PANEL_ID) || t.closest("#" + FULLSCREEN_ID) || t.closest("#" + LYRICS_ID))) continue;
+          if (!t || t.nodeType !== 1) continue;
+          if (t.id?.startsWith("taurus-") || t.classList?.contains("taurus-motion-cover-vid") ||
+              t.closest?.("#" + PANEL_ID + ",#" + FULLSCREEN_ID + ",#" + LYRICS_ID)) continue;
           scheduleSync(380);
           return;
         }
       });
-      coverObserver.observe(document.body, { childList: true, subtree: true });
+      const roots = [".Root__now-playing-bar", ".Root__right-sidebar", ".Root__main-view"]
+        .map((sel) => document.querySelector(sel)).filter(Boolean);
+      if (roots.length) {
+        roots.forEach((r) => coverObserver.observe(r, { childList: true, subtree: true }));
+      } else {
+        coverObserver.observe(document.body, { childList: true, subtree: true });
+      }
       document.addEventListener("fullscreenchange", () => {
         setTimeout(applyAppCoverVideos, 120);
         setTimeout(applyAppCoverVideos, 650);
       });
       window.addEventListener("resize", () => scheduleSync(250));
-      setInterval(() => {
-        if (!document.hidden && !isGamingPaused() && (activeSquareVideo || activeTallVideo) && (local.animatedArtwork || local.animatedWallpaper)) {
-          applyAppCoverVideos();
-        }
-      }, 1500);
-      document.addEventListener("visibilitychange", () => {
-        document.querySelectorAll(".taurus-motion-cover-vid, .taurus-cinema-bg-vid, #" + BG_VIDEO_ID + " video").forEach((v) => {
-          if (document.hidden || isGamingPaused()) { try { v.pause(); } catch {} }
-          else { v.play().catch(() => {}); }
-        });
-      });
     }
 
     async function refreshCustomArtIndex() {
@@ -293,7 +367,7 @@
           if (art) best = art.replace(/100x100bb/i, "1400x1400bb");
         }
       } catch {}
-      hdCache.set(key, best);
+      lruSet(hdCache, key, best, 120);
       return best;
     }
 
@@ -301,8 +375,9 @@
       ensureCoverObserver();
       if (!tr || !tr.rawTitle || tr.isEpisode) {
         lastMotionKey = ""; activeTrackCoverSuffix = "";
-        activeSquareVideo = ""; activeTallVideo = ""; activeHudStripUrl = ""; activeHdCover = ""; activeSource = "";
-        state.motion = { squareMp4: "", tallMp4: "", hudStripUrl: "", hdCover: "", source: "" };
+        activeSquareVideo = ""; activeTallVideo = ""; activeLowSqVideo = ""; activeLowTallVideo = "";
+        activeHudStripUrl = ""; activeHdCover = ""; activeSource = "";
+        state.motion = { squareMp4: "", tallMp4: "", lowSq: "", lowTall: "", hudStripUrl: "", hdCover: "", source: "" };
         applyAnimatedBackdrop(); clearAppCoverVideos(); updateLivePanelIndicators();
         return;
       }
@@ -311,71 +386,73 @@
       lastMotionKey = key;
       activeTrackCoverSuffix = extractSpotifyImgSuffix(tr.cover);
 
-      // L1: Check user's Custom Local Cover/Video Override first!
       const custom = state.customArt?.[tr.uri] || state.customArt?.[tr.albumUri];
       if (custom && custom.url) {
         activeSquareVideo = custom.isVideo ? custom.url : "";
         activeTallVideo = custom.isVideo ? custom.url : "";
+        activeLowSqVideo = activeSquareVideo; activeLowTallVideo = activeTallVideo;
         activeHudStripUrl = "";
         activeHdCover = !custom.isVideo ? custom.url : (tr.cover || "");
         activeSource = "Custom Local";
-        state.motion = { squareMp4: activeSquareVideo, tallMp4: activeTallVideo, hudStripUrl: "", hdCover: activeHdCover, source: activeSource };
+        state.motion = { squareMp4: activeSquareVideo, tallMp4: activeTallVideo, lowSq: activeLowSqVideo, lowTall: activeLowTallVideo, hudStripUrl: "", hdCover: activeHdCover, source: activeSource };
         applyAnimatedBackdrop(); applyAppCoverVideos(); fullscreenView.refresh(); floatingPipBar.refresh();
-        webJamBridge.pushTrackState(); updateLivePanelIndicators();
+        webJamBridge.pushTrackState(true); updateLivePanelIndicators();
         return;
       }
 
-      const canvasPlayable = tr.canvasUrl ? toPlayableVideoUrl(tr.canvasUrl, "", 1080) : "";
+      const canvasHi = tr.canvasUrl ? toPlayableVideoUrl(tr.canvasUrl, "", 1080) : "";
+      const canvasLo = tr.canvasUrl ? toPlayableVideoUrl(tr.canvasUrl, "", 360) : "";
       const canvasHudStrip = tr.canvasUrl ? `${SLSK_API}/artwork/hud-frames?url=${encodeURIComponent(tr.canvasUrl)}` : "";
-      let sq = canvasPlayable, tl = canvasPlayable, hudStrip = canvasHudStrip, hd = tr.cover || "";
-      let src = canvasPlayable ? "Spotify Canvas" : "";
+      let sq = canvasHi, tl = canvasHi, loSq = canvasLo, loTl = canvasLo, hudStrip = canvasHudStrip, hd = tr.cover || "";
+      let src = canvasHi ? "Spotify Canvas" : "";
 
-      if (motionCache.has(key)) {
-        const c = motionCache.get(key);
+      const applyCachedRecord = (c) => {
         const aSq = toPlayableVideoUrl(c.squareMp4, c.squareWebm, 1080);
         const aTl = toPlayableVideoUrl(c.tallMp4 || c.squareMp4, c.tallWebm || c.squareWebm, 1080);
-        sq = aSq || canvasPlayable;
-        tl = aTl || aSq || canvasPlayable;
+        const aLoSq = toPlayableVideoUrl(c.squareMp4, c.squareWebm, 360);
+        const aLoTl = toPlayableVideoUrl(c.tallMp4 || c.squareMp4, c.tallWebm || c.squareWebm, 360);
+        sq = aSq || canvasHi;
+        tl = aTl || aSq || canvasHi;
+        loSq = aLoSq || canvasLo;
+        loTl = aLoTl || aLoSq || canvasLo;
         hudStrip = c.hudStripUrl || (c.squareMp4 ? `${SLSK_API}/artwork/hud-frames?url=${encodeURIComponent(c.squareMp4)}` : canvasHudStrip);
         hd = c.hdCover || tr.cover || "";
-        src = (aSq || aTl) ? (c.source || "Apple Music") : (canvasPlayable ? "Spotify Canvas" : "");
+        src = (aSq || aTl) ? (c.source || "Apple Music") : (canvasHi ? "Spotify Canvas" : "");
+      };
+
+      if (motionCache.has(key)) {
+        applyCachedRecord(motionCache.get(key));
       } else {
-        activeSquareVideo = sq; activeTallVideo = tl; activeHudStripUrl = hudStrip; activeHdCover = hd; activeSource = src;
-        state.motion = { squareMp4: sq, tallMp4: tl, hudStripUrl: hudStrip, hdCover: hd, source: src };
-        applyAnimatedBackdrop(); applyAppCoverVideos(); webJamBridge.pushTrackState();
+        activeSquareVideo = sq; activeTallVideo = tl; activeLowSqVideo = loSq; activeLowTallVideo = loTl;
+        activeHudStripUrl = hudStrip; activeHdCover = hd; activeSource = src;
+        state.motion = { squareMp4: sq, tallMp4: tl, lowSq: loSq, lowTall: loTl, hudStripUrl: hudStrip, hdCover: hd, source: src };
+        applyAnimatedBackdrop(); applyAppCoverVideos(); webJamBridge.pushTrackState(true);
 
         try {
           const qs = new URLSearchParams({ artist: (tr.artist || "").split(",")[0].trim(), album: tr.album || "", title: tr.rawTitle || "" });
           const res = await fetch(`${SLSK_API}/artwork/motion?${qs.toString()}`, { cache: "no-store" });
           if (res.ok) {
             const d = await res.json();
-            motionCache.set(key, d);
+            lruSet(motionCache, key, d, 120);
             if (lastMotionKey !== key) return;
-            const aSq = toPlayableVideoUrl(d.squareMp4, d.squareWebm, 1080);
-            const aTl = toPlayableVideoUrl(d.tallMp4 || d.squareMp4, d.tallWebm || d.squareWebm, 1080);
-            sq = aSq || canvasPlayable;
-            tl = aTl || aSq || canvasPlayable;
-            hudStrip = d.hudStripUrl || (d.squareMp4 ? `${SLSK_API}/artwork/hud-frames?url=${encodeURIComponent(d.squareMp4)}` : canvasHudStrip);
-            hd = d.hdCover || tr.cover || "";
-            src = (aSq || aTl) ? (d.source || "Apple Music") : (canvasPlayable ? "Spotify Canvas" : "");
+            applyCachedRecord(d);
           }
         } catch {
-          // Helper offline during startup — fetch HD cover via iTunes without permanently negative-caching motion!
           const itunesCov = await getHdCover(tr);
           if (lastMotionKey !== key) return;
           hd = itunesCov || tr.cover || "";
         }
       }
 
-      activeSquareVideo = sq; activeTallVideo = tl; activeHudStripUrl = hudStrip; activeHdCover = hd; activeSource = src;
-      state.motion = { squareMp4: sq, tallMp4: tl, hudStripUrl: hudStrip, hdCover: hd, source: src };
+      activeSquareVideo = sq; activeTallVideo = tl; activeLowSqVideo = loSq; activeLowTallVideo = loTl;
+      activeHudStripUrl = hudStrip; activeHdCover = hd; activeSource = src;
+      state.motion = { squareMp4: sq, tallMp4: tl, lowSq: loSq, lowTall: loTl, hudStripUrl: hudStrip, hdCover: hd, source: src };
 
       applyAnimatedBackdrop(); applyAppCoverVideos(); fullscreenView.refresh(); floatingPipBar.refresh();
-      webJamBridge.pushTrackState(); updateLivePanelIndicators(); scheduleQueuePrefetch();
+      webJamBridge.pushTrackState(true); updateLivePanelIndicators(); scheduleQueuePrefetch();
     }
 
     let prefetchTimer = null;
-    const prefetchedKeys = new Set();
     function scheduleQueuePrefetch() {
       if ((!local.animatedArtwork && !local.animatedWallpaper) || isGamingPaused()) return;
       if (prefetchTimer) clearTimeout(prefetchTimer);
@@ -389,12 +466,12 @@
           if (!artist || (!album && !title)) return;
           const pk = `${artist.toLowerCase()}||${(album || title).toLowerCase()}`;
           if (prefetchedKeys.has(pk) || motionCache.has(`${meta.artist_name || artist}::${album || title}`)) return;
-          prefetchedKeys.add(pk);
+          lruAddSet(prefetchedKeys, pk, 120);
           setTimeout(() => {
             const qs = new URLSearchParams({ artist, album, title, prefetch: "1" });
             fetch(`${SLSK_API}/artwork/motion?${qs.toString()}`, { cache: "no-store" })
               .then((r) => (r.ok ? r.json() : null))
-              .then((d) => { if (d) motionCache.set(`${meta.artist_name || artist}::${album || title}`, d); })
+              .then((d) => { if (d) lruSet(motionCache, `${meta.artist_name || artist}::${album || title}`, d, 120); })
               .catch(() => {});
           }, idx * 1400);
         });
@@ -407,21 +484,20 @@
       webglBackdrop.sync();
       fullscreenView.refresh();
       floatingPipBar.refresh();
+      syncPlaybackMediaState();
     }
 
     function extractColorAndPushRgb(imgUrl) {
-      if (!imgUrl) return;
+      if (!imgUrl || !colorCtx) return;
       const gen = ++colorGen;
       const img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = () => {
         if (gen !== colorGen) return;
         try {
-          const cv = document.createElement("canvas");
-          cv.width = 16; cv.height = 16;
-          const cx = cv.getContext("2d");
-          cx.drawImage(img, 0, 0, 16, 16);
-          const d = cx.getImageData(0, 0, 16, 16).data;
+          colorCtx.clearRect(0, 0, 16, 16);
+          colorCtx.drawImage(img, 0, 0, 16, 16);
+          const d = colorCtx.getImageData(0, 0, 16, 16).data;
           let r = 0, g = 0, b = 0, n = 0;
           for (let i = 0; i < d.length; i += 4) {
             const lum = d[i] + d[i + 1] + d[i + 2];
@@ -453,6 +529,7 @@
     }
 
     function getMotionStatusText() {
+      if (local.perfMode) return "Paused by Spotify Performance Mode";
       if (isGamingPaused()) return "Paused by Gaming / Low-RAM Mode";
       if (!local.animatedArtwork && !local.animatedWallpaper) return "Animated artwork disabled";
       if (activeSquareVideo || activeTallVideo) {
@@ -463,29 +540,41 @@
     }
 
     return {
-      getHdCover, loadMotionForTrack, syncVisuals, applyAppCoverVideos, applyAnimatedBackdrop,
+      getHdCover, loadMotionForTrack, syncVisuals, syncPlaybackMediaState, applyAppCoverVideos, applyAnimatedBackdrop,
       refreshCustomArtIndex, extractColorAndPushRgb, pushRgbColor, syncRgbConfig, getMotionStatusText,
       isGamingPaused, getRgb: () => dominantRgb,
-      getMotion: () => ({ squareMp4: activeSquareVideo, tallMp4: activeTallVideo, hudStripUrl: activeHudStripUrl, hdCover: activeHdCover, source: activeSource }),
+      getMotion: () => ({ squareMp4: activeSquareVideo, tallMp4: activeTallVideo, lowSq: activeLowSqVideo, lowTall: activeLowTallVideo, hudStripUrl: activeHudStripUrl, hdCover: activeHdCover, source: activeSource }),
     };
   })();
 
   // =========================================================================
-  // B2: AUDIO-REACTIVE WEBGL LIQUID MESH SHADER BACKGROUND
+  // AUDIO-REACTIVE WEBGL LIQUID MESH SHADER BACKGROUND (Frees GPU VRAM on Disable!)
   // =========================================================================
   const webglBackdrop = (() => {
-    let cv = null, gl = null, prog = null, rafId = 0, startTs = 0;
+    let cv = null, gl = null, prog = null, rafId = 0, startTs = 0, glFailed = false;
     let uTime = null, uBass = null, uCol = null;
 
+    function destroyGl() {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (gl) {
+        try { gl.getExtension("WEBGL_lose_context")?.loseContext(); } catch {}
+        gl = null;
+      }
+      prog = null; uTime = null; uBass = null; uCol = null;
+      if (cv) { cv.remove(); cv = null; }
+    }
+
     function initGl() {
-      if (cv && document.body.contains(cv) && gl) return true;
+      if (glFailed) return false;
+      if (cv && document.body.contains(cv) && gl && prog) return true;
+      destroyGl();
       cv = document.createElement("canvas");
       cv.id = WEBGL_BG_ID;
       cv.width = 480; cv.height = 270;
       cv.style.cssText = "position:fixed;inset:0;width:100vw;height:100vh;z-index:0;pointer-events:none;opacity:0.85;";
       document.body.prepend(cv);
       gl = cv.getContext("webgl", { alpha: false, antialias: false, powerPreference: "low-power" });
-      if (!gl) { cv.remove(); cv = null; return false; }
+      if (!gl) { glFailed = true; destroyGl(); return false; }
 
       const vsSrc = "attribute vec2 p; varying vec2 v; void main(){ v=p*0.5+0.5; gl_Position=vec4(p,0.0,1.0); }";
       const fsSrc = `
@@ -513,10 +602,10 @@
       };
       const vs = compile(gl.VERTEX_SHADER, vsSrc);
       const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-      if (!vs || !fs) return false;
+      if (!vs || !fs) { glFailed = true; destroyGl(); return false; }
       prog = gl.createProgram();
       gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { glFailed = true; destroyGl(); return false; }
       gl.useProgram(prog);
       const buf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -531,13 +620,23 @@
       return true;
     }
 
+    function wantEnabled() {
+      return Boolean(
+        local.webglMesh && !coverEngine.isGamingPaused() &&
+        local.themePreset !== "amoled" && local.themePreset !== "appleLight" && local.themePreset !== "spotifyClean"
+      );
+    }
+
+    function wantRunning() {
+      return wantEnabled() && !document.hidden && !fullscreenView.isOpen() && Boolean(window.Spicetify?.Player?.isPlaying?.());
+    }
+
     function frame(now) {
-      if (!local.webglMesh || coverEngine.isGamingPaused() || local.themePreset === "amoled" || local.themePreset === "appleLight") {
-        rafId = 0; if (cv) cv.style.display = "none"; return;
+      if (!wantRunning() || !gl || !prog) {
+        rafId = 0;
+        return;
       }
       rafId = requestAnimationFrame(frame);
-      if (document.hidden || !gl || !prog) return;
-      cv.style.display = "block";
       const rgb = coverEngine.getRgb();
       gl.uniform1f(uTime, (now - startTs) * 0.001);
       gl.uniform1f(uBass, Number(state.meters.subBassEnergy || 0));
@@ -546,24 +645,30 @@
     }
 
     function sync() {
-      const want = Boolean(local.webglMesh && !coverEngine.isGamingPaused() && local.themePreset !== "amoled" && local.themePreset !== "appleLight");
-      if (want) {
-        if (initGl() && !rafId) rafId = requestAnimationFrame(frame);
+      if (!wantEnabled()) {
+        destroyGl();
+        return;
+      }
+      if (wantRunning()) {
+        if (initGl()) {
+          cv.style.display = "block";
+          if (!rafId) rafId = requestAnimationFrame(frame);
+        }
       } else {
         if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-        if (cv) cv.style.display = "none";
       }
     }
     return { sync };
   })();
 
   // =========================================================================
-  // E1 WORD-BY-WORD SYNCED LYRICS + E2 LANGUAGE STUDY MODE + E3 LRC OFFSET & TAP-TO-SYNC
+  // WORD-BY-WORD SYNCED LYRICS + LANGUAGE STUDY MODE + LRC OFFSET & TAP-TO-SYNC
   // =========================================================================
   const lyricsEngine = (() => {
     const cache = new Map();
     let curUri = "", lines = [], activeIdx = -1, overlayEl = null, wordPopupEl = null;
     let statusText = "", processedKey = "", annotationVersion = 0;
+    let lastOverlaySig = "", inspectSeq = 0;
 
     const HANGUL_LEAD  = ["g","kk","n","d","tt","r","m","b","pp","s","ss","","j","jj","ch","k","t","p","h"];
     const HANGUL_VOWEL = ["a","ae","ya","yae","eo","e","yeo","ye","o","wa","wae","oe","yo","u","wo","we","wi","yu","eu","ui","i"];
@@ -603,14 +708,19 @@
       return out !== txt ? out : "";
     }
 
-    // E1: Supports both standard LRC [mm:ss.xx] AND Enhanced ELRC word timestamps <mm:ss.xx>word
+    // Supports multi-timestamp LRC ([mm:ss.xx][mm:ss.xx]Chorus) AND Enhanced ELRC word timestamps <mm:ss.xx>
     function parseLrc(lrcText) {
       const out = [];
       for (const raw of String(lrcText || "").split(/\r?\n/)) {
-        const m = raw.match(/\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)/);
-        if (!m) continue;
-        const ms = (parseInt(m[1], 10) * 60 + parseFloat(m[2])) * 1000;
-        const body = m[3].trim();
+        const tsRe = /\[(\d+):(\d+(?:\.\d+)?)\]/g;
+        const times = [];
+        let m, lastEnd = 0;
+        while ((m = tsRe.exec(raw)) !== null) {
+          times.push((parseInt(m[1], 10) * 60 + parseFloat(m[2])) * 1000);
+          lastEnd = tsRe.lastIndex;
+        }
+        if (!times.length) continue;
+        const body = raw.slice(lastEnd).trim();
         if (!body) continue;
         const words = [];
         const wRe = /<(\d+):(\d+(?:\.\d+)?)>([^<]+)/g;
@@ -621,7 +731,11 @@
           if (wt) words.push({ ms: wms, text: wt });
         }
         const cleanText = words.length ? words.map((w) => w.text).join(" ") : body.replace(/<\d+:\d+(?:\.\d+)?>/g, "").trim();
-        if (cleanText) out.push({ ms, text: cleanText, words, trans: "", rom: offlineRomanize(cleanText) });
+        if (!cleanText) continue;
+        const rom = offlineRomanize(cleanText);
+        for (const ms of times) {
+          out.push({ ms, text: cleanText, words: times.length === 1 ? words : [], trans: "", rom });
+        }
       }
       return out.sort((a, b) => a.ms - b.ms);
     }
@@ -633,6 +747,7 @@
       local.lrcOffsets[curUri] = Math.max(-15000, Math.min(15000, getOffsetMs() + deltaMs));
       saveLocalPrefs();
       syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
+      lastOverlaySig = "";
       renderOverlay(); fullscreenView.updateLyric(); updateLivePanelIndicators();
       Spicetify.showNotification?.(`Lyric sync offset: ${local.lrcOffsets[curUri] >= 0 ? "+" : ""}${local.lrcOffsets[curUri]} ms`);
     }
@@ -646,10 +761,14 @@
       if (tr && tr.uri === uri) loadForTrack(tr, true);
     }
 
-    // E2: Clickable word definition / translation popup + Glossary export
+    function closeWordPopup() {
+      if (wordPopupEl) wordPopupEl.style.display = "none";
+    }
+
     async function inspectWord(word) {
       const clean = String(word || "").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
       if (!clean) return;
+      const seq = ++inspectSeq;
       if (!wordPopupEl || !document.body.contains(wordPopupEl)) {
         wordPopupEl = document.createElement("div");
         wordPopupEl.style.cssText =
@@ -676,6 +795,7 @@
           }
         } catch {}
       }
+      if (seq !== inspectSeq) return;
       wordPopupEl.innerHTML =
         `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px">` +
         `<div><b style="font-size:14px">${escHtml(info.word)}</b> <span style="opacity:0.6;font-size:11px">${escHtml(info.phonetic || info.romanized || "")}</span></div>` +
@@ -683,7 +803,7 @@
         (info.translation ? `<div style="color:#86efac;margin-top:4px;font-weight:650">→ ${escHtml(info.translation)}</div>` : "") +
         (info.definition ? `<div style="opacity:0.82;margin-top:4px;font-size:11.5px"><i>${escHtml(info.partOfSpeech)}</i> ${escHtml(info.definition)}</div>` : "") +
         `<div style="margin-top:8px;display:flex;gap:6px"><button id="ts-wp-save" class="ts-btn ts-btn-pri">+ Save to Glossary</button></div>`;
-      wordPopupEl.querySelector("#ts-wp-x").onclick = () => { wordPopupEl.style.display = "none"; };
+      wordPopupEl.querySelector("#ts-wp-x").onclick = closeWordPopup;
       wordPopupEl.querySelector("#ts-wp-save").onclick = () => {
         local.glossary = local.glossary || [];
         if (!local.glossary.some((g) => g.word.toLowerCase() === info.word.toLowerCase())) {
@@ -691,14 +811,18 @@
           saveLocalPrefs();
         }
         Spicetify.showNotification?.(`Saved "${info.word}" to glossary (${local.glossary.length})`);
-        wordPopupEl.style.display = "none";
+        closeWordPopup();
       };
     }
 
     function exportGlossaryCsv() {
       const g = local.glossary || [];
       if (!g.length) { Spicetify.showNotification?.("Glossary is empty — enable Language Study Mode and click words", true); return; }
-      const esc = (s) => `"${String(s || "").replace(/"/g, '""')}"`;
+      const esc = (s) => {
+        let v = String(s || "").replace(/\r?\n/g, " ");
+        if (/^[=+\-@\t]/.test(v)) v = "'" + v;
+        return `"${v.replace(/"/g, '""')}"`;
+      };
       const csv = "Word,Romanized,Translation,Definition\n" + g.map((x) => `${esc(x.word)},${esc(x.romanized)},${esc(x.translation)},${esc(x.definition)}`).join("\n");
       const blob = new Blob([csv], { type: "text/csv" });
       const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "taurus-lyrics-glossary.csv"; a.click();
@@ -706,15 +830,15 @@
     }
 
     async function batchProcessLines(targetLines, wantRom, wantTr, lang) {
-      if (!targetLines.length || (!wantRom && !wantTr)) return;
+      if (!targetLines.length || (!wantRom && !wantTr)) return true;
       if (wantRom) {
         for (const ln of targetLines) { if (!ln.rom && hasNonLatin(ln.text)) ln.rom = offlineRomanize(ln.text); }
       }
       const texts = targetLines.map((l) => l.text);
       const needsServerRom = wantRom && texts.some((t) => hasNonLatin(t));
-      if (!wantTr && !needsServerRom) return;
+      if (!wantTr && !needsServerRom) return true;
 
-      let doneViaHelper = false;
+      let ok = false;
       try {
         const res = await fetch(`${SLSK_API}/lyrics/process`, {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -724,11 +848,12 @@
           const d = await res.json();
           if (Array.isArray(d.romanized)) d.romanized.forEach((v, i) => { if (v && targetLines[i]) targetLines[i].rom = v; });
           if (Array.isArray(d.translated)) d.translated.forEach((v, i) => { if (v && targetLines[i]) targetLines[i].trans = v; });
-          doneViaHelper = true;
+          ok = true;
         }
       } catch {}
 
-      if (!doneViaHelper) {
+      if (!ok) {
+        let anyChunkOk = false;
         for (let start = 0; start < targetLines.length; start += 16) {
           const chunk = targetLines.slice(start, start + 16);
           const joined = chunk.map((c) => c.text.replace(/\n/g, " ").replace(/§/g, " ")).join("\n§\n");
@@ -752,9 +877,12 @@
                 if (chunk[j] && v && hasNonLatin(chunk[j].text)) chunk[j].rom = v;
               });
             }
+            anyChunkOk = true;
           } catch {}
         }
+        ok = anyChunkOk;
       }
+      return ok;
     }
 
     async function processAnnotations(force = false) {
@@ -764,27 +892,31 @@
       if (!force && processedKey === key) return;
       processedKey = key;
       const uriSnap = curUri;
-      await batchProcessLines(lines, local.lyricsRomanize, local.lyricsTranslate, lang);
+      const ok = await batchProcessLines(lines, local.lyricsRomanize, local.lyricsTranslate, lang);
       if (curUri !== uriSnap) return;
+      if (!ok) { processedKey = ""; return; }
       annotationVersion++;
+      lastOverlaySig = "";
       renderOverlay(); fullscreenView.updateLyric(); floatingPipBar.updateLyric(); updateLivePanelIndicators();
     }
 
     async function loadForTrack(tr, force = false) {
       if (!tr || !tr.rawTitle || tr.isEpisode) {
-        curUri = ""; lines = []; activeIdx = -1; processedKey = ""; statusText = "No music track playing";
+        curUri = ""; lines = []; activeIdx = -1; processedKey = ""; lastOverlaySig = "";
+        statusText = "No music track playing";
         renderOverlay(); updateLivePanelIndicators(); return;
       }
       if (!force && tr.uri === curUri && lines.length) { await processAnnotations(false); return; }
       const sameUri = (tr.uri === curUri);
       curUri = tr.uri;
-      if (!sameUri) { activeIdx = -1; processedKey = ""; }
+      if (!sameUri) { activeIdx = -1; processedKey = ""; lastOverlaySig = ""; }
 
       if (local.customLrcs?.[curUri]) {
         lines = parseLrc(local.customLrcs[curUri]);
         statusText = `${lines.length} custom synced lines loaded`;
         syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
-        renderOverlay(); fullscreenView.updateLyric();
+        renderOverlay(); fullscreenView.updateLyric(); floatingPipBar.updateLyric();
+        if (state.config.webJamEnabled) webJamBridge.pushTrackState(true);
         await processAnnotations(true);
         return;
       }
@@ -792,7 +924,11 @@
         lines = cache.get(curUri);
         statusText = lines.length ? `${lines.length} synced lines loaded` : "No lyrics found on LRCLIB";
         syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
-        renderOverlay(); await processAnnotations(force); return;
+        lastOverlaySig = "";
+        renderOverlay(); fullscreenView.updateLyric(); floatingPipBar.updateLyric(); updateLivePanelIndicators();
+        if (state.config.webJamEnabled) webJamBridge.pushTrackState(true);
+        await processAnnotations(force);
+        return;
       }
 
       lines = []; statusText = "Fetching lyrics from LRCLIB...";
@@ -822,11 +958,12 @@
           ms: idx * 3500, text, words: [], trans: "", rom: offlineRomanize(text),
         }));
       }
-      cache.set(curUri, lines);
+      lruSet(cache, curUri, lines, 120);
       statusText = lines.length ? `${lines.length} lines loaded` : "No lyrics found on LRCLIB";
       syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
-      renderOverlay(); fullscreenView.updateLyric();
-      if (state.config.webJamEnabled) webJamBridge.pushTrackState();
+      lastOverlaySig = "";
+      renderOverlay(); fullscreenView.updateLyric(); floatingPipBar.updateLyric();
+      if (state.config.webJamEnabled) webJamBridge.pushTrackState(true);
       await processAnnotations(true);
       updateLivePanelIndicators();
     }
@@ -842,7 +979,20 @@
       return false;
     }
 
-    // E1: Compute smooth word-by-word highlight HTML for active line (ELRC exact or interpolated)
+    function computeLitWordCount(ln, lineIdx, posMs) {
+      if (lineIdx !== activeIdx) return -1;
+      const adj = posMs + getOffsetMs();
+      if (ln.words && ln.words.length) {
+        let lit = 0;
+        for (const w of ln.words) if (adj >= w.ms) lit++;
+        return lit;
+      }
+      const nonSpace = ln.text.split(/\s+/).filter(Boolean);
+      const nextMs = lines[lineIdx + 1]?.ms || (ln.ms + 3200);
+      const frac = Math.max(0, Math.min(1, (adj - ln.ms) / Math.max(400, nextMs - ln.ms)));
+      return Math.ceil(frac * nonSpace.length);
+    }
+
     function renderLineWordsHtml(ln, lineIdx, posMs) {
       const adj = posMs + getOffsetMs();
       const clickable = Boolean(local.langStudyMode);
@@ -859,10 +1009,7 @@
         if (!clickable) return escHtml(ln.text);
         return tokens.map((tok) => /\s+/.test(tok) ? tok : `<span class="${cls}" data-w="${escHtml(tok)}">${escHtml(tok)}</span>`).join("");
       }
-      const nextMs = lines[lineIdx + 1]?.ms || (ln.ms + 3200);
-      const frac = Math.max(0, Math.min(1, (adj - ln.ms) / Math.max(400, nextMs - ln.ms)));
-      const nonSpace = tokens.filter((t) => !/^\s+$/.test(t));
-      const litWords = Math.ceil(frac * nonSpace.length);
+      const litWords = computeLitWordCount(ln, lineIdx, posMs);
       let wi = 0;
       return tokens.map((tok) => {
         if (/^\s+$/.test(tok)) return tok;
@@ -893,18 +1040,18 @@
     function onProgress(posMs) {
       if (!lines.length) return;
       const changed = syncActiveIndex(posMs);
-      if (changed || (local.lyricsEnabled && activeIdx >= 0)) renderOverlay();
+      if (changed || (local.lyricsEnabled && activeIdx >= 0)) renderOverlay(posMs);
       if (changed) {
         fullscreenView.updateLyric();
         floatingPipBar.updateLyric();
         updateLivePanelIndicators();
-        if (state.config.webJamEnabled) webJamBridge.pushTrackState();
+        if (state.config.webJamEnabled) webJamBridge.pushTrackState(true);
       } else if (fullscreenView.isOpen() && activeIdx >= 0) {
         fullscreenView.updateWordHighlight(posMs);
       }
     }
 
-    function renderOverlay() {
+    function renderOverlay(posMsOverride) {
       if (!local.lyricsEnabled || fullscreenView.isOpen()) {
         if (overlayEl) overlayEl.style.display = "none";
         return;
@@ -912,8 +1059,12 @@
       ensureOverlay();
       if (!lines.length || activeIdx < 0) { overlayEl.style.display = "none"; return; }
       const cur = lines[activeIdx];
+      const posMs = typeof posMsOverride === "number" ? posMsOverride : (Spicetify.Player?.getProgress?.() || 0);
+      const litCnt = computeLitWordCount(cur, activeIdx, posMs);
+      const sig = `${curUri}|${activeIdx}|${litCnt}|${local.lyricsRomanize ? 1 : 0}|${local.lyricsTranslate ? 1 : 0}|${local.langStudyMode ? 1 : 0}|${annotationVersion}`;
+      if (sig === lastOverlaySig && overlayEl.style.display === "block") return;
+      lastOverlaySig = sig;
       const next = lines[activeIdx + 1]?.text || "";
-      const posMs = Spicetify.Player?.getProgress?.() || 0;
       let html = `<div style="font-size:16px;font-weight:750;line-height:1.3">${renderLineWordsHtml(cur, activeIdx, posMs)}</div>`;
       if (local.lyricsRomanize && cur.rom) html += `<div style="font-size:12.5px;color:#93c5fd;margin-top:2px">${escHtml(cur.rom)}</div>`;
       if (local.lyricsTranslate && cur.trans) html += `<div style="font-size:12.5px;color:#86efac;margin-top:2px">${escHtml(cur.trans)}</div>`;
@@ -939,8 +1090,10 @@
 
     return {
       loadForTrack, processAnnotations, onProgress, renderOverlay, renderPreviewHtml, parseLrc,
-      renderLineWordsHtml, inspectWord, exportGlossaryCsv, getOffsetMs, adjustOffsetMs, setCustomLrc,
+      renderLineWordsHtml, computeLitWordCount, inspectWord, closeWordPopup, exportGlossaryCsv,
+      getOffsetMs, adjustOffsetMs, setCustomLrc,
       getAnnotationVersion: () => annotationVersion,
+      getCurrentUri: () => curUri,
       currentLine: () => {
         if (activeIdx < 0 || !lines[activeIdx]) return "";
         const cur = lines[activeIdx];
@@ -957,7 +1110,7 @@
   })();
 
   // =========================================================================
-  // E4: TRACK DOSSIER (Samples, Credits, Releases & Wikipedia via Python Helper / MusicBrainz)
+  // TRACK DOSSIER (Samples, Credits, Releases & Wikipedia via Python Helper / MusicBrainz)
   // =========================================================================
   async function fetchTrackDossierData(tr) {
     if (!tr || !tr.rawTitle) return { ok: false, summary: "No track currently playing." };
@@ -969,7 +1122,8 @@
       } catch {}
     }
     try {
-      const q = encodeURIComponent(`recording:"${tr.rawTitle}" AND artist:"${(tr.artist || "").split(",")[0]}"`);
+      const escLucene = (s) => String(s || "").replace(/[\\"]/g, " ");
+      const q = encodeURIComponent(`recording:"${escLucene(tr.rawTitle)}" AND artist:"${escLucene((tr.artist || "").split(",")[0])}"`);
       const res = await fetch(`https://musicbrainz.org/ws/2/recording/?query=${q}&fmt=json&limit=1`, { headers: { Accept: "application/json" } });
       if (res.ok) {
         const d = await res.json();
@@ -990,11 +1144,12 @@
   }
 
   // =========================================================================
-  // APPLE SPLIT-SCREEN + B6 INTERACTIVE VINTAGE DECK FULLSCREEN (Vinyl / CD / Cassette)
+  // APPLE SPLIT-SCREEN + INTERACTIVE VINTAGE DECK FULLSCREEN (Vinyl / CD / Cassette)
   // =========================================================================
   const fullscreenView = (() => {
     let el = null, open = false, timer = null, progTimer = null, idleTimer = null;
     let lastBgSrc = "", lastCovSrc = "", renderedLinesSig = "", lastScrolledIdx = -999;
+    let lastPlayingIcon = null, lastWordHighlightKey = "", refreshSeq = 0;
     let styleInjected = false, fsListenerBound = false;
 
     const SVG_PREV = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2.2v12H6V6zm3.5 6l9.5 6.5V5.5L9.5 12z"/></svg>';
@@ -1061,7 +1216,6 @@
         }
         #${FULLSCREEN_ID} .tfs-art img, #${FULLSCREEN_ID} .tfs-art video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:block; }
         #${FULLSCREEN_ID} .tfs-art video { opacity:0; transition:opacity 360ms ease; }
-        /* B6: Interactive Vintage Deck Modes (Vinyl / CD / Cassette) */
         #${FULLSCREEN_ID}.mode-vinyl .tfs-art {
           border-radius:50%; background:radial-gradient(circle, #111 0%, #111 32%, #1a1a1f 34%, #0c0c10 48%, #1a1a1f 52%, #0a0a0d 72%, #1d1d22 76%, #09090b 100%);
           padding:24%; box-shadow:0 32px 90px rgba(0,0,0,0.75), inset 0 0 0 8px rgba(255,255,255,0.05);
@@ -1156,7 +1310,7 @@
       el.innerHTML = `
         <div class="tfs-bg">
           <img id="tfs-bg-img" src=""/>
-          <video id="tfs-bg-vid" autoplay loop muted playsinline></video>
+          <video id="tfs-bg-vid" loop muted playsinline></video>
           <div id="tfs-bg-wash" class="tfs-bg-wash"></div>
         </div>
         <div class="tfs-topbar">
@@ -1170,7 +1324,7 @@
           <div class="tfs-left">
             <div class="tfs-art">
               <img id="tfs-cover" src=""/>
-              <video id="tfs-cover-vid" autoplay loop muted playsinline></video>
+              <video id="tfs-cover-vid" loop muted playsinline></video>
               <div class="tfs-cassette-reels"><div class="tfs-reel"></div><div class="tfs-reel"></div></div>
             </div>
             <div class="tfs-timeline">
@@ -1213,7 +1367,6 @@
       });
       if (!fsListenerBound) {
         fsListenerBound = true;
-        // Sync ESC native fullscreen exit so overlay closes cleanly in one keypress!
         document.addEventListener("fullscreenchange", () => {
           if (open && !document.fullscreenElement) setOpen(false);
         });
@@ -1232,11 +1385,15 @@
       el.querySelector("#tfs-remain").textContent = dur > 0 ? `-${fmtTime(Math.max(0, dur - pos))}` : "-0:00";
       const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;
       el.querySelector("#tfs-bar-fill").style.width = `${pct.toFixed(2)}%`;
-      el.querySelector("#tfs-play").innerHTML = playing ? SVG_PAUSE : SVG_PLAY;
+      if (playing !== lastPlayingIcon) {
+        lastPlayingIcon = playing;
+        el.querySelector("#tfs-play").innerHTML = playing ? SVG_PAUSE : SVG_PLAY;
+      }
     }
 
     async function refresh() {
       if (!open || !el) return;
+      const seq = ++refreshSeq;
       applyDeckModeClass();
       const tr = getCurrentTrack();
       const mot = coverEngine.getMotion();
@@ -1247,6 +1404,7 @@
         el.querySelector("#tfs-ll-pill").style.display = state.lossless.active ? "inline-block" : "none";
 
         const covUrl = mot.hdCover || (await coverEngine.getHdCover(tr)) || tr.cover;
+        if (seq !== refreshSeq || !open || !el) return;
         const imgEl = el.querySelector("#tfs-cover");
         const bgImg = el.querySelector("#tfs-bg-img");
         if (covUrl) {
@@ -1257,6 +1415,7 @@
         el.querySelector("#tfs-bg-wash").style.background =
           `radial-gradient(ellipse at 30% 42%, rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.22), rgba(5,10,22,0.58) 78%)`;
 
+        const canPlay = Boolean(!document.hidden && tr.isPlaying && !coverEngine.isGamingPaused());
         const covVid = el.querySelector("#tfs-cover-vid");
         const wantCovVid = local.animatedArtwork && !coverEngine.isGamingPaused() ? (mot.squareMp4 || mot.tallMp4) : "";
         if (wantCovVid) {
@@ -1264,22 +1423,24 @@
             lastCovSrc = wantCovVid; covVid.style.opacity = "0"; covVid.src = wantCovVid;
             covVid.onloadeddata = () => { covVid.style.opacity = "1"; };
             covVid.onplaying = () => { covVid.style.opacity = "1"; };
-            covVid.play().catch(() => {});
-          } else if (covVid.paused) covVid.play().catch(() => {});
+            if (canPlay) covVid.play().catch(() => {});
+          } else if (canPlay && covVid.paused) covVid.play().catch(() => {});
+          else if (!canPlay && !covVid.paused) covVid.pause();
         } else if (lastCovSrc) {
           lastCovSrc = ""; covVid.pause(); covVid.removeAttribute("src"); covVid.load(); covVid.style.opacity = "0";
         }
 
-        // Crossfade bgVid over bgImg on playing (eliminates black flash while WebM streams!)
+        // Blurred fullscreen background uses 360p stream for 9x lower decode cost
         const bgVid = el.querySelector("#tfs-bg-vid");
-        const wantBgVid = local.animatedWallpaper && !coverEngine.isGamingPaused() ? (mot.tallMp4 || mot.squareMp4) : "";
+        const wantBgVid = local.animatedWallpaper && !coverEngine.isGamingPaused() ? (mot.lowTall || mot.lowSq || mot.tallMp4 || mot.squareMp4) : "";
         if (wantBgVid) {
           if (lastBgSrc !== wantBgVid) {
             lastBgSrc = wantBgVid; bgVid.classList.remove("ready"); bgVid.src = wantBgVid;
             bgVid.onplaying = () => bgVid.classList.add("ready");
             bgVid.onloadeddata = () => bgVid.classList.add("ready");
-            bgVid.play().catch(() => {});
-          } else if (bgVid.paused) bgVid.play().catch(() => {});
+            if (canPlay) bgVid.play().catch(() => {});
+          } else if (canPlay && bgVid.paused) bgVid.play().catch(() => {});
+          else if (!canPlay && !bgVid.paused) bgVid.pause();
         } else if (lastBgSrc) {
           lastBgSrc = ""; bgVid.classList.remove("ready"); bgVid.pause(); bgVid.removeAttribute("src"); bgVid.load();
         }
@@ -1293,6 +1454,10 @@
       const all = lyricsEngine.getLines();
       const idx = lyricsEngine.getActiveIdx();
       if (idx < 0 || !all[idx]) return;
+      const litCnt = lyricsEngine.computeLitWordCount(all[idx], idx, posMs);
+      const key = `${lyricsEngine.getCurrentUri()}|${idx}|${litCnt}|${local.langStudyMode ? 1 : 0}`;
+      if (key === lastWordHighlightKey) return;
+      lastWordHighlightKey = key;
       const node = el.querySelector(`#tfs-lyrics-col .tfs-line[data-i="${idx}"] .tfs-line-main`);
       if (node) node.innerHTML = lyricsEngine.renderLineWordsHtml(all[idx], idx, posMs);
     }
@@ -1309,9 +1474,9 @@
         return;
       }
 
-      const sig = `${all.length}|${all[0]?.text || ""}|${local.lyricsRomanize ? 1 : 0}|${local.lyricsTranslate ? 1 : 0}|${local.langStudyMode ? 1 : 0}|${lyricsEngine.getAnnotationVersion()}`;
+      const sig = `${lyricsEngine.getCurrentUri()}|${all.length}|${all[0]?.text || ""}|${local.lyricsRomanize ? 1 : 0}|${local.lyricsTranslate ? 1 : 0}|${local.langStudyMode ? 1 : 0}|${lyricsEngine.getAnnotationVersion()}`;
       if (sig !== renderedLinesSig) {
-        renderedLinesSig = sig; lastScrolledIdx = -999;
+        renderedLinesSig = sig; lastScrolledIdx = -999; lastWordHighlightKey = "";
         const posMs = Spicetify.Player?.getProgress?.() || 0;
         col.innerHTML = all.map((ln, i) => {
           const romHtml = (local.lyricsRomanize && ln.rom) ? `<div class="tfs-line-rom">${escHtml(ln.rom)}</div>` : "";
@@ -1350,20 +1515,24 @@
       open = next;
       el.style.display = open ? "flex" : "none";
       lyricsEngine.renderOverlay();
+      coverEngine.syncPlaybackMediaState();
+      webglBackdrop.sync();
       if (open) {
-        renderedLinesSig = ""; lastScrolledIdx = -999; bumpIdle();
+        renderedLinesSig = ""; lastScrolledIdx = -999; lastPlayingIcon = null; lastWordHighlightKey = "";
+        bumpIdle();
         lyricsEngine.loadForTrack(getCurrentTrack(), false);
         refresh();
-        if (!timer) timer = setInterval(refresh, 1600);
+        if (!timer) timer = setInterval(refresh, 1800);
         if (!progTimer) progTimer = setInterval(updateTimeline, 250);
-        try { document.documentElement.requestFullscreen?.(); } catch {}
+        try { document.documentElement.requestFullscreen?.()?.catch?.(() => {}); } catch {}
       } else {
+        refreshSeq++;
         if (timer) { clearInterval(timer); timer = null; }
         if (progTimer) { clearInterval(progTimer); progTimer = null; }
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
         lastBgSrc = ""; lastCovSrc = "";
         el.querySelectorAll("video").forEach((v) => { try { v.pause(); v.removeAttribute("src"); v.load(); } catch {} });
-        try { if (document.fullscreenElement) document.exitFullscreen?.(); } catch {}
+        try { if (document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {}); } catch {}
       }
     }
 
@@ -1371,11 +1540,11 @@
   })();
 
   // =========================================================================
-  // ANIMATED FLOATING MINI-BAR + B5 LIVE MINI-VISUALIZER (Leak-Free AbortController)
+  // ANIMATED FLOATING MINI-BAR + LIVE MINI-VISUALIZER (Leak-Free + 360p Smart Decode)
   // =========================================================================
   const floatingPipBar = (() => {
     let pipWin = null, fallbackEl = null, fallbackShadow = null, dragAC = null;
-    let tickTimer = null, lastVidUrl = "", lastBgUrl = "";
+    let tickTimer = null, lastVidUrl = "", lastBgUrl = "", lastPipPlaying = null, pipVizCtx = null, pipVizCv = null;
 
     const PIP_CSS = `
       * { box-sizing:border-box; margin:0; padding:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; user-select:none; }
@@ -1412,8 +1581,8 @@
     function buildInnerHtml() {
       return `
         <div class="wrap">
-          <div class="bg-layer"><img id="tp-bg-img" src=""/><video id="tp-bg-vid" autoplay loop muted playsinline style="display:none"></video><div class="bg-tint"></div></div>
-          <div class="art"><img id="tp-cov-img" src=""/><video id="tp-cov-vid" autoplay loop muted playsinline></video></div>
+          <div class="bg-layer"><img id="tp-bg-img" src=""/><video id="tp-bg-vid" loop muted playsinline style="display:none"></video><div class="bg-tint"></div></div>
+          <div class="art"><img id="tp-cov-img" src=""/><video id="tp-cov-vid" loop muted playsinline></video></div>
           <div class="info">
             <div class="title-row"><span id="tp-title" class="title">Spotify</span><span id="tp-ll" class="pill">LOSSLESS</span></div>
             <div id="tp-artist" class="artist"></div>
@@ -1434,6 +1603,8 @@
       root.querySelector("#tp-prev")?.addEventListener("click", () => Spicetify.Player?.back?.());
       root.querySelector("#tp-play")?.addEventListener("click", () => Spicetify.Player?.togglePlay?.());
       root.querySelector("#tp-next")?.addEventListener("click", () => Spicetify.Player?.next?.());
+      pipVizCv = root.querySelector("#tp-viz");
+      pipVizCtx = pipVizCv ? pipVizCv.getContext("2d") : null;
     }
 
     function updateLyric() {
@@ -1443,21 +1614,15 @@
       if (el) el.textContent = lyricsEngine.currentLine() || (state.motion.source ? `✦ ${state.motion.source}` : "");
     }
 
-    // B5: Draw 16-bar live spectrum inside Floating PiP Bar
     function drawPipSpectrum(bands) {
-      const root = getRootDoc();
-      if (!root) return;
-      const cv = root.querySelector("#tp-viz");
-      if (!cv) return;
-      const cx = cv.getContext("2d");
-      if (!cx) return;
-      cx.clearRect(0, 0, cv.width, cv.height);
-      cx.fillStyle = "rgba(30,215,96,0.85)";
-      const n = 16, bw = cv.width / n;
+      if (!pipVizCtx || !pipVizCv || !getRootDoc()) return;
+      pipVizCtx.clearRect(0, 0, pipVizCv.width, pipVizCv.height);
+      pipVizCtx.fillStyle = "rgba(30,215,96,0.85)";
+      const n = 16, bw = pipVizCv.width / n;
       for (let i = 0; i < n; i++) {
         const v = Number.isFinite(bands[i * 2]) ? Math.max(0, Math.min(1, bands[i * 2])) : 0;
-        const h = Math.max(1.5, v * cv.height);
-        cx.fillRect(i * bw + 1, cv.height - h, Math.max(2, bw - 2.5), h);
+        const h = Math.max(1.5, v * pipVizCv.height);
+        pipVizCtx.fillRect(i * bw + 1, pipVizCv.height - h, Math.max(2, bw - 2.5), h);
       }
     }
 
@@ -1471,9 +1636,12 @@
         const pBtn = root.querySelector("#tp-play"), prEl = root.querySelector("#tp-prog"), llEl = root.querySelector("#tp-ll");
         if (tEl) tEl.textContent = tr.title || "Spotify";
         if (aEl) aEl.textContent = tr.artist || "";
-        if (pBtn) pBtn.innerHTML = tr.isPlaying
-          ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>'
-          : '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 4.8l12.2 7.2-12.2 7.2V4.8z"/></svg>';
+        if (pBtn && tr.isPlaying !== lastPipPlaying) {
+          lastPipPlaying = tr.isPlaying;
+          pBtn.innerHTML = tr.isPlaying
+            ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>'
+            : '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 4.8l12.2 7.2-12.2 7.2V4.8z"/></svg>';
+        }
         if (prEl && tr.durationMs > 0) prEl.style.width = `${Math.max(0, Math.min(100, (tr.positionMs / tr.durationMs) * 100)).toFixed(1)}%`;
         if (llEl) llEl.style.display = state.lossless.active ? "inline-block" : "none";
 
@@ -1483,7 +1651,8 @@
           if (covImg && covImg.src !== covUrl) covImg.src = covUrl;
           if (bgImg && bgImg.src !== covUrl) bgImg.src = covUrl;
         }
-        const wantVid = local.animatedArtwork && !coverEngine.isGamingPaused() ? (mot.squareMp4 || mot.tallMp4) : "";
+        // Use 360p stream for 74px PiP cover and blurred background
+        const wantVid = local.animatedArtwork && !coverEngine.isGamingPaused() ? (mot.lowSq || mot.lowTall || mot.squareMp4 || mot.tallMp4) : "";
         const covVid = root.querySelector("#tp-cov-vid");
         if (covVid) {
           if (wantVid) {
@@ -1491,22 +1660,24 @@
               lastVidUrl = wantVid; covVid.classList.remove("ready"); covVid.src = wantVid;
               covVid.onloadeddata = () => covVid.classList.add("ready");
               covVid.onplaying = () => covVid.classList.add("ready");
-              covVid.play().catch(() => {});
-            }
+              if (tr.isPlaying) covVid.play().catch(() => {});
+            } else if (tr.isPlaying && covVid.paused) covVid.play().catch(() => {});
+            else if (!tr.isPlaying && !covVid.paused) covVid.pause();
           } else {
             lastVidUrl = ""; covVid.classList.remove("ready");
             if (covVid.getAttribute("src")) { covVid.pause(); covVid.removeAttribute("src"); covVid.load(); }
           }
         }
-        const wantBg = local.animatedWallpaper && !coverEngine.isGamingPaused() ? (mot.tallMp4 || mot.squareMp4) : "";
+        const wantBg = local.animatedWallpaper && !coverEngine.isGamingPaused() ? (mot.lowTall || mot.lowSq || mot.tallMp4 || mot.squareMp4) : "";
         const bgVid = root.querySelector("#tp-bg-vid");
         if (bgVid) {
           if (wantBg) {
             if (lastBgUrl !== wantBg || bgVid.getAttribute("src") !== wantBg) {
               lastBgUrl = wantBg; bgVid.src = wantBg; bgVid.style.display = "block";
               if (bgImg) bgImg.style.display = "none";
-              bgVid.play().catch(() => {});
-            }
+              if (tr.isPlaying) bgVid.play().catch(() => {});
+            } else if (tr.isPlaying && bgVid.paused) bgVid.play().catch(() => {});
+            else if (!tr.isPlaying && !bgVid.paused) bgVid.pause();
           } else {
             lastBgUrl = ""; bgVid.style.display = "none";
             if (bgImg) bgImg.style.display = "block";
@@ -1522,7 +1693,7 @@
 
     function close() {
       stopTimer();
-      lastVidUrl = ""; lastBgUrl = "";
+      lastVidUrl = ""; lastBgUrl = ""; lastPipPlaying = null; pipVizCtx = null; pipVizCv = null;
       if (dragAC) { dragAC.abort(); dragAC = null; }
       const root = getRootDoc();
       if (root) root.querySelectorAll("video").forEach((v) => { try { v.pause(); v.removeAttribute("src"); v.load(); } catch {} });
@@ -1542,7 +1713,11 @@
           pipWin.document.head.appendChild(st);
           pipWin.document.body.innerHTML = buildInnerHtml();
           bindTransport(pipWin.document);
-          pipWin.addEventListener("pagehide", () => { pipWin = null; stopTimer(); visualizer.sync(); safeRenderPanel(); });
+          pipWin.addEventListener("pagehide", () => {
+            try { pipWin?.document?.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.load(); }); } catch {}
+            pipWin = null; lastVidUrl = ""; lastBgUrl = ""; lastPipPlaying = null; pipVizCtx = null; pipVizCv = null;
+            stopTimer(); visualizer.sync(); safeRenderPanel();
+          });
           refresh(); startTimer(); visualizer.sync(); safeRenderPanel();
           return;
         } catch {}
@@ -1561,7 +1736,6 @@
       shadow.querySelector("#tp-x")?.addEventListener("click", () => { close(); safeRenderPanel(); });
       bindTransport(shadow);
 
-      // AbortController prevents leaking global window listeners on repeated open/close cycles.
       dragAC = new AbortController();
       let dx = 0, dy = 0, moving = false;
       fallbackEl.addEventListener("pointerdown", (e) => {
@@ -1587,18 +1761,44 @@
   })();
 
   // =========================================================================
-  // B1/B3/B4/B5: 60 FPS VISUALIZER (FFT, Mirror, Scope, VU, Stereo Vectorscope, Waterfall Spectrogram)
+  // 60 FPS VISUALIZER (Zero Idle Wakeups, 256-Color Waterfall LUT, 2-Pass Bars, ?chroma=0)
   // =========================================================================
   const visualizer = (() => {
     let canvas = null, ctx = null, pollTimer = null, rafId = 0, inFlight = false;
-    let cachedAccent = "#1ed760", wasIdleCleared = false, lastFrameTs = 0, lastMeterUiTs = 0, lastRgbPushTs = 0;
+    let cachedAccent = "#1ed760", lastFrameTs = 0, lastMeterUiTs = 0, lastRgbPushTs = 0;
     let barGrad = null, scopeGrad = null, vuGrad = null;
     const targetBands = new Float32Array(32), smooth = new Float32Array(32), peaks = new Float32Array(32);
     let latestWave = [], latestWaveL = [], latestWaveR = [];
     let smoothVuL = 0, smoothVuR = 0, peakVuL = 0, peakVuR = 0;
-    const wfHistory = []; // B4 Waterfall Spectrogram circular buffer (up to 64 rows)
+
+    // Precomputed 256-entry color LUT + scrolling 32x36 offscreen canvas for Waterfall (0 string allocs/frame!)
+    const WF_LUT = Array.from({ length: 256 }, (_, idx) => {
+      const v = idx / 255;
+      const hue = Math.round(240 - v * 200);
+      return `hsla(${hue},90%,${Math.round(25 + v * 45)}%,${Math.min(1, v * 1.15).toFixed(2)})`;
+    });
+    let wfCanvas = null, wfCtx = null;
+    function ensureWaterfallBuf() {
+      if (wfCanvas) return;
+      wfCanvas = document.createElement("canvas");
+      wfCanvas.width = 32; wfCanvas.height = 36;
+      wfCtx = wfCanvas.getContext("2d");
+    }
+    function pushWaterfallRow(bands) {
+      ensureWaterfallBuf();
+      if (!wfCtx) return;
+      wfCtx.drawImage(wfCanvas, 0, 1);
+      wfCtx.clearRect(0, 0, 32, 1);
+      for (let b = 0; b < 32; b++) {
+        const v = bands[b];
+        if (v < 0.05) continue;
+        wfCtx.fillStyle = WF_LUT[Math.min(255, Math.floor(v * 255))];
+        wfCtx.fillRect(b, 0, 1, 1);
+      }
+    }
 
     function refreshAccent() {
+      if (typeof getComputedStyle !== "function") return;
       const v = getComputedStyle(document.documentElement).getPropertyValue("--spice-button").trim();
       if (v && v !== cachedAccent) { cachedAccent = v; barGrad = null; }
     }
@@ -1618,27 +1818,40 @@
       return canvas;
     }
 
-    function needSpectrumPolling() {
-      if (!state.connected || coverEngine.isGamingPaused()) return false;
+    function isAudioActive() {
+      return Boolean(window.Spicetify?.Player?.isPlaying?.());
+    }
+
+    function needHeadlessPolling() {
+      if (!state.connected || !isAudioActive()) return false;
       return Boolean(
-        local.visualizer || local.webglMesh || floatingPipBar.isOpen() ||
-        (typeof librarySocial?.isTheaterOpen === "function" && librarySocial.isTheaterOpen()) ||
-        (isOpen && (activeTab === "dj" || activeTab === "lyrics" || activeTab === "reverb")) ||
         state.config.trimSilenceEnabled ||
+        floatingPipBar.isOpen() ||
+        (typeof librarySocial?.isTheaterOpen === "function" && librarySocial.isTheaterOpen()) ||
         (local.rgb?.enabled && local.rgb?.mode === "beat")
       );
     }
 
+    function needVisiblePolling() {
+      if (!state.connected || document.hidden || !isAudioActive() || coverEngine.isGamingPaused()) return false;
+      return Boolean(
+        local.visualizer || local.webglMesh ||
+        (isOpen && activeTab === "dj")
+      );
+    }
+
     async function pollSpectrum() {
-      if (!state.connected) return;
-      if (document.hidden || !window.Spicetify?.Player?.isPlaying?.()) {
+      if (!state.connected || inFlight) return;
+      if (!isAudioActive()) {
         targetBands.fill(0); latestWave = []; latestWaveL = []; latestWaveR = [];
+        sync();
         return;
       }
-      if (inFlight) return;
       inFlight = true;
       try {
-        const res = await fetch(`${API}/api/spectrum`, { cache: "no-store" });
+        // Request chromagram only while DJ tab is open (skips heavy 4096-pt C++ chroma FFT otherwise!)
+        const wantChroma = Boolean(isOpen && activeTab === "dj");
+        const res = await fetch(`${API}/api/spectrum${wantChroma ? "" : "?chroma=0"}`, { cache: "no-store" });
         if (!res.ok) return;
         const d = await res.json();
         state.meters = {
@@ -1656,7 +1869,7 @@
           bpm: Number.isFinite(d.bpm) ? d.bpm : 0,
           silenceSec: Number.isFinite(d.silenceSec) ? d.silenceSec : 0,
           duckGain: Number.isFinite(d.duckGain) ? d.duckGain : 1,
-          chroma: Array.isArray(d.chroma) ? d.chroma : state.meters.chroma,
+          chroma: (wantChroma && Array.isArray(d.chroma)) ? d.chroma : state.meters.chroma,
         };
         const bands = d.bands || [];
         for (let i = 0; i < 32; i++) {
@@ -1666,9 +1879,8 @@
         if (Array.isArray(d.waveform)) latestWave = d.waveform;
         if (Array.isArray(d.waveL)) latestWaveL = d.waveL;
         if (Array.isArray(d.waveR)) latestWaveR = d.waveR;
-        if (local.vizMode === "waterfall") {
-          wfHistory.push(new Float32Array(targetBands));
-          if (wfHistory.length > 36) wfHistory.shift();
+        if (local.visualizer && local.vizMode === "waterfall" && !document.hidden) {
+          pushWaterfallRow(targetBands);
         }
         if (floatingPipBar.isOpen()) floatingPipBar.drawPipSpectrum(targetBands);
         if (typeof librarySocial?.drawTheaterViz === "function" && librarySocial.isTheaterOpen()) {
@@ -1676,12 +1888,11 @@
         }
 
         const now = performance.now();
-        // Throttle RGB beat updates to max 4 Hz so Wi-Fi/WLED lights stay smooth without flooding sockets.
         if (local.rgb?.enabled && local.rgb?.mode === "beat" && now - lastRgbPushTs > 240) {
           lastRgbPushTs = now;
           coverEngine.pushRgbColor((targetBands[0] + targetBands[1] + targetBands[2]) / 3);
         }
-        if (isOpen && (activeTab === "dj" || activeTab === "reverb") && now - lastMeterUiTs > 280) {
+        if (isOpen && activeTab === "dj" && now - lastMeterUiTs > 280) {
           lastMeterUiTs = now;
           updateLivePanelIndicators();
         }
@@ -1689,20 +1900,14 @@
     }
 
     function drawFrame(ts) {
-      if (!local.visualizer || !state.connected || coverEngine.isGamingPaused()) {
-        rafId = 0; if (canvas) canvas.style.display = "none"; return;
+      if (!local.visualizer || !state.connected || coverEngine.isGamingPaused() || document.hidden || !isAudioActive()) {
+        rafId = 0;
+        if (ctx) { ctx.clearRect(0, 0, 480, 40); smooth.fill(0); peaks.fill(0); smoothVuL = 0; smoothVuR = 0; }
+        if (canvas && (!local.visualizer || !state.connected || coverEngine.isGamingPaused())) canvas.style.display = "none";
+        return;
       }
       rafId = requestAnimationFrame(drawFrame);
 
-      if (document.hidden || !window.Spicetify?.Player?.isPlaying?.()) {
-        if (ctx && !wasIdleCleared) {
-          ctx.clearRect(0, 0, 480, 40); smooth.fill(0); peaks.fill(0); smoothVuL = 0; smoothVuR = 0;
-          wasIdleCleared = true;
-        }
-        return;
-      }
-
-      wasIdleCleared = false;
       ensureCanvas();
       canvas.style.display = "block";
 
@@ -1714,7 +1919,6 @@
       const mode = local.vizMode || "bars";
 
       if (mode === "vector" && latestWaveL.length > 2) {
-        // B1: Stereo Lissajous Vectorscope + Phase Correlation Bar
         const cx = w * 0.5, cy = h * 0.5, rad = h * 0.45;
         ctx.strokeStyle = "rgba(255,255,255,0.14)";
         ctx.beginPath(); ctx.moveTo(cx - rad, cy); ctx.lineTo(cx + rad, cy); ctx.moveTo(cx, cy - rad); ctx.lineTo(cx, cy + rad); ctx.stroke();
@@ -1734,21 +1938,10 @@
         ctx.font = "bold 10px monospace";
         ctx.fillText(`PHASE ${pc >= 0 ? "+" : ""}${pc.toFixed(2)}`, cx + 46, cy + 4);
       } else if (mode === "waterfall") {
-        // B4: Real-Time Waterfall Spectrogram (scrolls top-to-bottom across 32 log frequency bands)
-        const rows = wfHistory.length;
-        const bw = w / 32;
-        const rh = h / Math.max(1, 36);
-        for (let r = 0; r < rows; r++) {
-          const row = wfHistory[rows - 1 - r];
-          const y = r * rh;
-          for (let b = 0; b < 32; b++) {
-            const v = row[b];
-            if (v < 0.05) continue;
-            const hue = Math.round(240 - v * 200);
-            ctx.fillStyle = `hsla(${hue},90%,${Math.round(25 + v * 45)}%,${Math.min(1, v * 1.15).toFixed(2)})`;
-            ctx.fillRect(b * bw, y, bw + 0.5, rh + 0.5);
-          }
-        }
+        ensureWaterfallBuf();
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(wfCanvas, 0, 0, w, h);
+        ctx.imageSmoothingEnabled = true;
       } else if (mode === "scope" && latestWave.length > 1) {
         if (!scopeGrad) {
           scopeGrad = ctx.createLinearGradient(0, 0, w, 0);
@@ -1784,50 +1977,50 @@
         drawVu(6, "L", smoothVuL, peakVuL);
         drawVu(22, "R", smoothVuR, peakVuR);
       } else {
+        // 2-pass batched Bars render (2 state switches total instead of 64!)
         const n = 32, slot = w / n, bw = Math.max(4, slot - 4);
         if (!barGrad) {
           barGrad = ctx.createLinearGradient(0, h, 0, 2);
           barGrad.addColorStop(0, cachedAccent); barGrad.addColorStop(0.65, "#22d3ee"); barGrad.addColorStop(1, "#e0f2fe");
         }
+        ctx.fillStyle = barGrad;
         for (let i = 0; i < n; i++) {
           const t = targetBands[i];
           smooth[i] += (t - smooth[i]) * (t > smooth[i] ? attack : decay);
           peaks[i] = Math.max(smooth[i], Math.max(0, peaks[i] - peakFall));
           const bh = Math.max(2, smooth[i] * (h - 5));
           const x = i * slot + 2;
-          ctx.fillStyle = barGrad;
-          ctx.globalAlpha = 0.48 + smooth[i] * 0.52;
-          if (mode === "mirror") {
-            ctx.fillRect(x, (h - bh) * 0.5, bw, bh);
-          } else {
-            ctx.fillRect(x, h - bh, bw, bh);
-            if (peaks[i] > 0.04) {
-              ctx.globalAlpha = 0.92; ctx.fillStyle = "#ffffff";
-              ctx.fillRect(x, Math.max(1, h - peaks[i] * (h - 5) - 2), bw, 2);
-            }
+          ctx.fillRect(x, mode === "mirror" ? (h - bh) * 0.5 : (h - bh), bw, bh);
+        }
+        if (mode !== "mirror") {
+          ctx.fillStyle = "rgba(255,255,255,0.92)";
+          for (let i = 0; i < n; i++) {
+            if (peaks[i] > 0.04) ctx.fillRect(i * slot + 2, Math.max(1, h - peaks[i] * (h - 5) - 2), bw, 2);
           }
         }
-        ctx.globalAlpha = 1;
       }
     }
 
     let currentPollMs = 0;
     function sync() {
-      const want = needSpectrumPolling();
-      const fast = Boolean(local.visualizer || local.webglMesh || floatingPipBar.isOpen());
-      const desiredMs = fast ? 30 : 300;
-      if (want) {
-        refreshAccent();
-        if (!pollTimer || currentPollMs !== desiredMs) {
-          if (pollTimer) clearInterval(pollTimer);
-          currentPollMs = desiredMs;
-          pollTimer = setInterval(pollSpectrum, desiredMs);
-        }
-        if (local.visualizer && !rafId) { lastFrameTs = 0; rafId = requestAnimationFrame(drawFrame); }
+      const vis = needVisiblePolling();
+      const head = needHeadlessPolling();
+      const want = vis || head;
+      const fast = Boolean((vis && (local.visualizer || local.webglMesh)) || floatingPipBar.isOpen() || (typeof librarySocial?.isTheaterOpen === "function" && librarySocial.isTheaterOpen()));
+      const desiredMs = !want ? 0 : (fast ? 45 : (vis ? 300 : 500));
+      if (desiredMs !== currentPollMs) {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        currentPollMs = desiredMs;
+        if (desiredMs > 0) pollTimer = setInterval(pollSpectrum, desiredMs);
+        else inFlight = false;
+      }
+      const wantRaf = Boolean(local.visualizer && state.connected && !coverEngine.isGamingPaused() && !document.hidden && isAudioActive());
+      if (wantRaf) {
+        if (!rafId) { lastFrameTs = 0; rafId = requestAnimationFrame(drawFrame); }
       } else {
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; currentPollMs = 0; inFlight = false; }
         if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-        if (canvas) canvas.style.display = "none";
+        if (ctx) { ctx.clearRect(0, 0, 480, 40); smooth.fill(0); peaks.fill(0); }
+        if (canvas && (!local.visualizer || !state.connected || coverEngine.isGamingPaused())) canvas.style.display = "none";
       }
     }
 

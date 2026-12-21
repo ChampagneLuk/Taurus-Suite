@@ -1,6 +1,7 @@
 // Taurus Liquid Glass — GPU-light cover backdrop (pre-blurs once per track on a 96x96 canvas)
 (function taurusGlassTheme() {
   let lastSource = "";
+  let pendingUrl = "";
   let loadSeq = 0;
   const offscreen = document.createElement("canvas");
   offscreen.width = 96;
@@ -16,12 +17,20 @@
     }
   }
 
+  // Scope --taurus-cover-url to document.body instead of :root to avoid full-document style recalc
   function applyCssCover(val) {
-    document.documentElement.style.setProperty("--taurus-cover-url", `url(${JSON.stringify(val)})`);
+    if (document.body) {
+      document.body.style.setProperty("--taurus-cover-url", `url(${JSON.stringify(val)})`);
+    }
   }
 
   function renderBlurredBackdrop(url) {
     if (!isSafeCoverUrl(url) || url === lastSource) return;
+    if (document.hidden) {
+      pendingUrl = url;
+      return;
+    }
+    pendingUrl = "";
     lastSource = url;
     const seq = ++loadSeq;
     const img = new Image();
@@ -30,6 +39,8 @@
       if (seq !== loadSeq) return;
       try {
         ctx.save();
+        ctx.fillStyle = "#0c0e14";
+        ctx.fillRect(0, 0, 96, 96);
         ctx.filter = "blur(12px) saturate(165%) brightness(0.40)";
         ctx.drawImage(img, -12, -12, 120, 120);
         ctx.restore();
@@ -47,7 +58,7 @@
   function resolveCover() {
     const item = window.Spicetify?.Player?.data?.item;
     const meta = item?.metadata || {};
-    let url = meta.image_small_url || meta.image_url || meta.image_large_url || "";
+    let url = meta.image_small_url || meta.image_url || meta.image_large_url || item?.album?.images?.[0]?.url || "";
     if (url.startsWith("spotify:image:")) {
       url = "https://i.scdn.co/image/" + url.slice("spotify:image:".length);
     }
@@ -61,6 +72,9 @@
     }
     resolveCover();
     Spicetify.Player.addEventListener("songchange", resolveCover);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && pendingUrl) renderBlurredBackdrop(pendingUrl);
+    });
   }
   init();
 })();

@@ -42,24 +42,56 @@ namespace {
 
 HMODULE g_realVersion = nullptr;
 taurus::AtomicAudioConfig g_audioConfig;
-HANDLE g_initThread = nullptr;
+std::atomic<HANDLE> g_initThread{nullptr};
 std::atomic<HANDLE> g_slskProc{nullptr};
 std::atomic<HANDLE> g_slskJob{nullptr};
 std::atomic<bool> g_shutdown{false};
 bool g_isMainSpotify = false;
 bool g_isAudioUtility = false;
 
+// Resolve interpreter strictly from explicit PATH directories (excluding CWD / "." and WindowsApps Store stubs).
+bool FindRealPythonOnPath(const wchar_t* exeName, std::wstring& outFull) {
+    DWORD needed = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (needed == 0 || needed > 65536) return false;
+    std::wstring pathEnv(needed, L'\0');
+    DWORD got = GetEnvironmentVariableW(L"PATH", pathEnv.data(), needed);
+    if (got == 0) return false;
+    pathEnv.resize(got);
+
+    std::wstring cleanPath;
+    cleanPath.reserve(pathEnv.size());
+    size_t pos = 0;
+    while (pos <= pathEnv.size()) {
+        size_t semi = pathEnv.find(L';', pos);
+        std::wstring entry = (semi == std::wstring::npos) ? pathEnv.substr(pos) : pathEnv.substr(pos, semi - pos);
+        while (!entry.empty() && (entry.front() == L' ' || entry.front() == L'"')) entry.erase(entry.begin());
+        while (!entry.empty() && (entry.back() == L' ' || entry.back() == L'"')) entry.pop_back();
+        if (!entry.empty() && entry != L"." && entry != L".\\" && entry.find(L"WindowsApps") == std::wstring::npos) {
+            if (!cleanPath.empty()) cleanPath.push_back(L';');
+            cleanPath += entry;
+        }
+        if (semi == std::wstring::npos) break;
+        pos = semi + 1;
+    }
+    if (cleanPath.empty()) return false;
+
+    wchar_t full[MAX_PATH] = {};
+    DWORD found = SearchPathW(cleanPath.c_str(), exeName, nullptr, MAX_PATH, full, nullptr);
+    if (found == 0 || found >= MAX_PATH) return false;
+    outFull.assign(full, found);
+    return true;
+}
+
 void StartSoulseekHelperIfPresent() {
+    if (g_shutdown.load(std::memory_order_acquire)) return;
     std::wstring scriptPath = taurus::GetConfigDirectory() + L"\\soulseek_helper.py";
     if (GetFileAttributesW(scriptPath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
     DWORD pid = GetCurrentProcessId();
     const wchar_t* launchers[] = { L"pythonw.exe", L"python.exe" };
     for (const wchar_t* exe : launchers) {
-        // Resolve interpreter via SearchPathW so CreateProcessW never executes a hijacked CWD binary.
-        wchar_t exeFull[MAX_PATH] = {};
-        DWORD found = SearchPathW(nullptr, exe, nullptr, MAX_PATH, exeFull, nullptr);
-        if (found == 0 || found >= MAX_PATH) continue;
+        std::wstring exeFull;
+        if (!FindRealPythonOnPath(exe, exeFull)) continue;
 
         std::wstring cmd = std::wstring(L"\"") + exeFull + L"\" \"" + scriptPath + L"\" --parent-pid "
                          + std::to_wstring(pid) + L" --port 49733";
@@ -69,10 +101,17 @@ void StartSoulseekHelperIfPresent() {
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
-        if (CreateProcessW(exeFull, mutableCmd.data(), nullptr, nullptr, FALSE,
-                           CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            // Attach helper to a Job Object so the OS guarantees cleanup even if Spotify crashes.
+        // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED:
+        // assigns Job Object BEFORE child executes a single instruction (zero orphan race) and never steals audio CPU!
+        DWORD flags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED;
+        if (CreateProcessW(exeFull.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
+                           flags, nullptr, nullptr, &si, &pi)) {
+            if (g_shutdown.load(std::memory_order_acquire)) {
+                TerminateProcess(pi.hProcess, 0);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return;
+            }
             HANDLE job = CreateJobObjectW(nullptr, nullptr);
             if (job) {
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
@@ -85,9 +124,11 @@ void StartSoulseekHelperIfPresent() {
                     CloseHandle(job);
                 }
             }
+            ResumeThread(pi.hThread);
+            CloseHandle(pi.hThread);
             HANDLE prevProc = g_slskProc.exchange(pi.hProcess, std::memory_order_acq_rel);
             if (prevProc) CloseHandle(prevProc);
-            taurus::LogPrintf("Helper daemon spawned (pid=%lu)", pi.dwProcessId);
+            taurus::LogPrintf("Helper daemon spawned (pid=%lu, below-normal priority)", pi.dwProcessId);
             return;
         }
     }
@@ -133,7 +174,6 @@ bool LoadRealVersionDll() {
     RESOLVE_VER(VerQueryValueW);
     #undef RESOLVE_VER
 
-    // Verify all 17 forwarded exports resolved so none jump through a null function pointer.
     return g_ver_GetFileVersionInfoA && g_ver_GetFileVersionInfoByHandle &&
            g_ver_GetFileVersionInfoExA && g_ver_GetFileVersionInfoExW &&
            g_ver_GetFileVersionInfoSizeA && g_ver_GetFileVersionInfoSizeExA &&
@@ -170,31 +210,27 @@ void ClassifyCurrentProcess() {
 }
 
 bool DetectSafeBoot() {
+    // Only explicit safe_mode.flag triggers Safe Boot (avoids accidental Shift while typing in another app!)
     std::wstring flagPath = taurus::GetConfigDirectory() + L"\\safe_mode.flag";
-    if (GetFileAttributesW(flagPath.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-    if (g_isMainSpotify && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) return true;
-    return false;
+    return GetFileAttributesW(flagPath.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 DWORD WINAPI InitWorkerProc(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     taurus::LogInit(g_isMainSpotify);
-    taurus::LogPrintf("TaurusSuite v4.0 attached (main=%d audioUtil=%d)",
+    taurus::LogPrintf("TaurusSuite v4.1 attached (main=%d audioUtil=%d)",
                       g_isMainSpotify ? 1 : 0, g_isAudioUtility ? 1 : 0);
 
     taurus::LoadConfigFromDisk(&g_audioConfig);
     taurus::GetLosslessDirectory();
 
-    // O4: Safe Boot disables DSP processing cleanly while keeping control/repair APIs reachable.
     const bool safeBoot = DetectSafeBoot();
     if (safeBoot) {
         taurus::SetSafeModeActive(true);
-        taurus::TaurusAudioConfig safeCfg = g_audioConfig.Load();
-        safeCfg.masterEnabled = false;
-        g_audioConfig.Store(safeCfg);
+        g_audioConfig.Update([](taurus::TaurusAudioConfig& c) { c.masterEnabled = false; });
         taurus::LogPrintf("Safe Boot active: DSP master bypassed");
     }
 
-    // Start control server, system integrations, and Python helper immediately so UI is responsive even without an audio device.
     if (g_isMainSpotify && !g_shutdown.load(std::memory_order_acquire)) {
         taurus::StartControlServer(&g_audioConfig);
         taurus::StartSystemFeatures(&g_audioConfig);
@@ -214,9 +250,25 @@ DWORD WINAPI InitWorkerProc(LPVOID) {
     }
 
     if (g_isAudioUtility) {
+        std::wstring cfgDir = taurus::GetConfigDirectory();
+        std::wstring cfgPath = cfgDir + L"\\config.json";
         FILETIME lastWrite{};
-        std::wstring cfgPath = taurus::GetConfigDirectory() + L"\\config.json";
+        WIN32_FILE_ATTRIBUTE_DATA initAttr{};
+        if (GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &initAttr)) {
+            lastWrite = initAttr.ftLastWriteTime;
+        }
+        // Kernel file-change notification: 0% idle CPU instead of 4x/sec polling!
+        HANDLE chg = FindFirstChangeNotificationW(cfgDir.c_str(), FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
         while (!g_shutdown.load(std::memory_order_acquire)) {
+            if (chg != INVALID_HANDLE_VALUE) {
+                DWORD wr = WaitForSingleObject(chg, 1500);
+                if (wr == WAIT_OBJECT_0) {
+                    FindNextChangeNotification(chg);
+                }
+            } else {
+                Sleep(1000);
+            }
+            if (g_shutdown.load(std::memory_order_acquire)) break;
             WIN32_FILE_ATTRIBUTE_DATA attr{};
             if (GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &attr)) {
                 if (CompareFileTime(&attr.ftLastWriteTime, &lastWrite) != 0) {
@@ -225,8 +277,12 @@ DWORD WINAPI InitWorkerProc(LPVOID) {
                     }
                 }
             }
-            Sleep(250);
         }
+        if (chg != INVALID_HANDLE_VALUE) FindCloseChangeNotification(chg);
+    } else {
+        // Main process init is done: close thread handle cleanly so it never leaks for process lifetime.
+        HANDLE h = g_initThread.exchange(nullptr, std::memory_order_acq_rel);
+        if (h) CloseHandle(h);
     }
     return 0;
 }
@@ -239,22 +295,18 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         if (!LoadRealVersionDll()) return FALSE;
         ClassifyCurrentProcess();
         if (g_isMainSpotify || g_isAudioUtility) {
-            g_initThread = CreateThread(nullptr, 0, InitWorkerProc, nullptr, 0, nullptr);
+            HANDLE h = CreateThread(nullptr, 0, InitWorkerProc, nullptr, 0, nullptr);
+            g_initThread.store(h, std::memory_order_release);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         g_shutdown.store(true, std::memory_order_release);
+        // Never block with WaitForSingleObject under the OS loader lock!
+        // Signal non-blocking stops only; Job Object cleans up helper process automatically on ExitProcess.
         if (reserved == nullptr) {
             StopSoulseekHelper();
-            taurus::StopSystemFeatures();
             taurus::StopLossless();
-            taurus::StopControlServer();
-            taurus::UninstallWasapiHooks();
-            if (g_initThread) {
-                WaitForSingleObject(g_initThread, 1500);
-                CloseHandle(g_initThread);
-                g_initThread = nullptr;
-            }
-            // Do not call FreeLibrary(g_realVersion) inside DllMain (loader lock re-entrancy risk).
+            HANDLE h = g_initThread.exchange(nullptr, std::memory_order_acq_rel);
+            if (h) CloseHandle(h);
         }
     }
     return TRUE;

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,8 @@
 #include <ctime>
 #include <deque>
 #include <locale>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -33,6 +36,10 @@ namespace taurus {
 namespace {
 
 SRWLOCK g_jamLock = SRWLOCK_INIT;
+std::mutex g_jamCtrlLock;
+std::mutex g_activeSockLock;
+std::vector<SOCKET> g_activeClientSocks;
+
 std::string g_trackStateJson =
     "{\"title\":\"Waiting for Spotify\",\"artist\":\"\",\"album\":\"\",\"cover\":\"\","
     "\"isPlaying\":false,\"positionMs\":0,\"durationMs\":0,\"volume\":1,\"lyric\":\"\",\"nextLyric\":\"\"}";
@@ -51,17 +58,66 @@ std::unordered_map<std::string, uint64_t> g_guestLastSeen;
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_lanStreamEnabled{false};
-std::atomic<SOCKET> g_jamSock{INVALID_SOCKET};
 HANDLE g_jamThread = nullptr;
 std::atomic<int> g_activeWorkers{0};
 
-// Lock-free broadcast ring for LAN / Tunnel Audio Streaming (GET /stream.pcm & GET /stream.wav)
-constexpr uint32_t kStreamRingFrames = 1u << 17; // 131,072 stereo frames (~2.9s)
+// Lazy-allocated lock-free broadcast ring for LAN / Tunnel Audio Streaming (0 B static BSS in subprocesses!)
+constexpr uint32_t kStreamRingFrames = 1u << 17; // 131,072 stereo frames (~2.9s = 512 KB only while enabled)
 constexpr uint32_t kStreamRingMask = kStreamRingFrames - 1;
-int16_t g_streamRing[kStreamRingFrames * 2]{};
+std::mutex g_ringAllocLock;
+std::unique_ptr<int16_t[]> g_streamRingOwn;
+std::atomic<int16_t*> g_streamRingPtr{nullptr};
+std::atomic<int> g_ringAudioInFlight{0};
 std::atomic<uint64_t> g_streamWrite{0};
 std::atomic<uint32_t> g_streamRate{44100};
 std::atomic<int> g_streamClients{0};
+constexpr int16_t kSharedSilence[2048 * 2]{};
+
+void TrackClientSocket(SOCKET s) {
+    std::lock_guard<std::mutex> lk(g_activeSockLock);
+    g_activeClientSocks.push_back(s);
+}
+
+void UntrackClientSocket(SOCKET s) {
+    std::lock_guard<std::mutex> lk(g_activeSockLock);
+    auto it = std::find(g_activeClientSocks.begin(), g_activeClientSocks.end(), s);
+    if (it != g_activeClientSocks.end()) g_activeClientSocks.erase(it);
+}
+
+void ShutdownAllClientSockets() {
+    std::lock_guard<std::mutex> lk(g_activeSockLock);
+    for (SOCKET s : g_activeClientSocks) {
+        if (s != INVALID_SOCKET) shutdown(s, SD_BOTH);
+    }
+}
+
+void EnsureStreamRingAllocated() {
+    std::lock_guard<std::mutex> lk(g_ringAllocLock);
+    if (!g_streamRingOwn) {
+        g_streamRingOwn.reset(new int16_t[kStreamRingFrames * 2]{});
+        g_streamRingPtr.store(g_streamRingOwn.get(), std::memory_order_release);
+    }
+}
+
+void ReleaseStreamRingIfIdle() {
+    std::lock_guard<std::mutex> lk(g_ringAllocLock);
+    if (g_lanStreamEnabled.load(std::memory_order_acquire) || g_streamClients.load(std::memory_order_acquire) > 0) return;
+    g_streamRingPtr.store(nullptr, std::memory_order_release);
+    for (int i = 0; i < 40 && g_ringAudioInFlight.load(std::memory_order_acquire) > 0; ++i) Sleep(2);
+    if (g_ringAudioInFlight.load(std::memory_order_acquire) == 0 &&
+        !g_lanStreamEnabled.load(std::memory_order_acquire) &&
+        g_streamClients.load(std::memory_order_acquire) == 0) {
+        g_streamRingOwn.reset();
+    }
+}
+
+// UTF-8 safe byte truncation: never slices mid-multibyte codepoint!
+std::string Utf8TruncateJam(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    size_t len = maxBytes;
+    while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) --len;
+    return s.substr(0, len);
+}
 
 std::string JamJsonEsc(const std::string& s) {
     std::string out;
@@ -86,7 +142,6 @@ bool SendBytesAll(SOCKET s, const char* data, size_t len) {
     return true;
 }
 
-// HTTP/1.1 chunked frame helper so Cloudflare Edge & browsers flush live audio packets with zero buffering.
 bool SendHttpChunk(SOCKET s, const char* data, size_t len) {
     if (len == 0) return true;
     char hdr[24];
@@ -106,11 +161,19 @@ void TouchGuestCid(const std::string& cid) {
     if (clean.empty()) return;
     uint64_t now = GetTickCount64();
     AcquireSRWLockExclusive(&g_jamLock);
-    g_guestLastSeen[clean] = now;
-    if (g_guestLastSeen.size() > 128) {
-        for (auto it = g_guestLastSeen.begin(); it != g_guestLastSeen.end();) {
-            if (now - it->second > 10000) it = g_guestLastSeen.erase(it);
-            else ++it;
+    auto itExist = g_guestLastSeen.find(clean);
+    if (itExist != g_guestLastSeen.end()) {
+        itExist->second = now;
+    } else {
+        if (g_guestLastSeen.size() >= 128) {
+            for (auto it = g_guestLastSeen.begin(); it != g_guestLastSeen.end();) {
+                if (now - it->second > 10000) it = g_guestLastSeen.erase(it);
+                else ++it;
+            }
+        }
+        // Hard cap prevents memory flood under unique ?cid= spam within 10s
+        if (g_guestLastSeen.size() < 128) {
+            g_guestLastSeen[clean] = now;
         }
     }
     ReleaseSRWLockExclusive(&g_jamLock);
@@ -142,53 +205,117 @@ std::string ExtractQueryParam(const std::string& rawTarget, const char* key) {
     return {};
 }
 
-bool ExtractSimpleStr(const std::string& js, const char* key, std::string& out, size_t maxLen = 256) {
-    std::string needle = std::string("\"") + key + "\"";
-    size_t p = js.find(needle);
-    if (p == std::string::npos) return false;
-    p = js.find(':', p + needle.size());
-    if (p == std::string::npos) return false;
-    ++p;
-    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
-    if (p >= js.size() || js[p] != '"') return false;
-    ++p;
-    std::string res;
-    res.reserve(std::min<size_t>(maxLen, 64));
-    while (p < js.size() && js[p] != '"') {
-        char ch = js[p++];
-        if (ch == '\\' && p < js.size()) {
-            char esc = js[p++];
-            if (esc == 'n') ch = '\n';
-            else if (esc == 'r') ch = '\r';
-            else if (esc == 't') ch = '\t';
-            else ch = esc;
-        }
-        if (res.size() < maxLen) res.push_back(ch);
+// Proper flat JSON object parser with \uXXXX UTF-8 decoding & locale-independent numbers (no key-collision bugs!)
+struct JamFlatObj {
+    std::unordered_map<std::string, std::string> strs;
+    std::unordered_map<std::string, double> nums;
+};
+
+static void AppendUtf8Jam(std::string& out, uint32_t cp) {
+    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+    if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+    else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
-    if (p >= js.size() || js[p] != '"') return false;
-    out = res;
-    return true;
 }
 
-bool ExtractSimpleNum(const std::string& js, const char* key, double& out) {
-    std::string needle = std::string("\"") + key + "\"";
-    size_t p = js.find(needle);
-    if (p == std::string::npos) return false;
-    p = js.find(':', p + needle.size());
-    if (p == std::string::npos) return false;
-    ++p;
-    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
-    if (p >= js.size()) return false;
-    char* end = nullptr;
-    double v = std::strtod(js.c_str() + p, &end);
-    if (end == js.c_str() + p || !std::isfinite(v)) return false;
-    out = v;
-    return true;
+bool ParseJamJsonObj(const std::string& js, JamFlatObj& out) {
+    size_t i = 0;
+    auto skipWs = [&]() { while (i < js.size() && (js[i] == ' ' || js[i] == '\t' || js[i] == '\r' || js[i] == '\n')) ++i; };
+    auto hex4 = [&](uint32_t& cp) -> bool {
+        if (i + 4 > js.size()) return false;
+        uint32_t v = 0;
+        for (int k = 0; k < 4; ++k) {
+            char c = js[i++]; v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(10 + c - 'a');
+            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(10 + c - 'A');
+            else return false;
+        }
+        cp = v; return true;
+    };
+    auto parseStr = [&](std::string& dst, size_t maxBytes) -> bool {
+        skipWs();
+        if (i >= js.size() || js[i] != '"') return false;
+        ++i; dst.clear();
+        while (i < js.size()) {
+            char c = js[i++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (i >= js.size()) return false;
+                char e = js[i++];
+                if (e == 'n') { if (dst.size() < maxBytes) dst.push_back('\n'); }
+                else if (e == 'r') { if (dst.size() < maxBytes) dst.push_back('\r'); }
+                else if (e == 't') { if (dst.size() < maxBytes) dst.push_back('\t'); }
+                else if (e == 'u') {
+                    uint32_t cp = 0;
+                    if (!hex4(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 2 <= js.size() && js[i] == '\\' && js[i + 1] == 'u') {
+                        size_t sv = i; i += 2; uint32_t lo = 0;
+                        if (hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        else { i = sv; cp = 0xFFFD; }
+                    }
+                    if (dst.size() + 4 <= maxBytes) AppendUtf8Jam(dst, cp);
+                } else {
+                    if (dst.size() < maxBytes) dst.push_back(e);
+                }
+            } else {
+                if (dst.size() < maxBytes) dst.push_back(c);
+            }
+        }
+        return false;
+    };
+    skipWs();
+    if (i >= js.size() || js[i] != '{') return false;
+    ++i; skipWs();
+    if (i < js.size() && js[i] == '}') return true;
+    int fields = 0;
+    while (i < js.size() && fields < 32) {
+        std::string key;
+        if (!parseStr(key, 64)) return false;
+        skipWs();
+        if (i >= js.size() || js[i] != ':') return false;
+        ++i; skipWs();
+        if (i >= js.size()) return false;
+        if (js[i] == '"') {
+            std::string val;
+            if (!parseStr(val, 512)) return false;
+            out.strs[std::move(key)] = std::move(val);
+        } else if (js[i] == '-' || (js[i] >= '0' && js[i] <= '9')) {
+            double v = 0.0;
+            auto res = std::from_chars(js.data() + i, js.data() + js.size(), v);
+            if (res.ec != std::errc() || !std::isfinite(v)) return false;
+            i = static_cast<size_t>(res.ptr - js.data());
+            out.nums[std::move(key)] = v;
+        } else if (js.compare(i, 4, "true") == 0) { i += 4; }
+        else if (js.compare(i, 5, "false") == 0) { i += 5; }
+        else if (js.compare(i, 4, "null") == 0) { i += 4; }
+        else return false;
+        ++fields;
+        skipWs();
+        if (i < js.size() && js[i] == ',') { ++i; continue; }
+        if (i < js.size() && js[i] == '}') return true;
+        return false;
+    }
+    return false;
 }
 
 std::string SanitizeGuestCommandJson(const std::string& body) {
-    std::string action;
-    if (!ExtractSimpleStr(body, "action", action, 32)) return "";
+    JamFlatObj obj;
+    if (!ParseJamJsonObj(body, obj)) return "";
+    auto itAct = obj.strs.find("action");
+    if (itAct == obj.strs.end()) return "";
+    const std::string& action = itAct->second;
     std::ostringstream os;
     os.imbue(std::locale::classic());
     if (action == "prev" || action == "next" || action == "toggle" || action == "play" || action == "pause") {
@@ -196,23 +323,23 @@ std::string SanitizeGuestCommandJson(const std::string& body) {
         return os.str();
     }
     if (action == "seek") {
-        double ms = 0.0;
-        if (!ExtractSimpleNum(body, "positionMs", ms)) return "";
-        long long pos = static_cast<long long>(std::max(0.0, std::min(36000000.0, ms)));
+        auto it = obj.nums.find("positionMs");
+        if (it == obj.nums.end()) return "";
+        long long pos = static_cast<long long>(std::max(0.0, std::min(36000000.0, it->second)));
         os << "{\"action\":\"seek\",\"positionMs\":" << pos << "}";
         return os.str();
     }
     if (action == "volume") {
-        double vol = 1.0;
-        if (!ExtractSimpleNum(body, "volume", vol)) return "";
-        vol = std::max(0.0, std::min(1.0, vol));
+        auto it = obj.nums.find("volume");
+        if (it == obj.nums.end()) return "";
+        double vol = std::max(0.0, std::min(1.0, it->second));
         os << "{\"action\":\"volume\",\"volume\":" << vol << "}";
         return os.str();
     }
     if (action == "queue") {
-        std::string uri;
-        if (!ExtractSimpleStr(body, "uri", uri, 256) || uri.empty()) return "";
-        os << "{\"action\":\"queue\",\"uri\":\"" << JamJsonEsc(uri) << "\"}";
+        auto it = obj.strs.find("uri");
+        if (it == obj.strs.end() || it->second.empty()) return "";
+        os << "{\"action\":\"queue\",\"uri\":\"" << JamJsonEsc(Utf8TruncateJam(it->second, 256)) << "\"}";
         return os.str();
     }
     return "";
@@ -224,6 +351,7 @@ struct StreamJob {
 };
 
 DWORD WINAPI LanStreamClientProc(LPVOID param) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     auto* job = static_cast<StreamJob*>(param);
     SOCKET c = job->sock;
     bool wantWav = job->wavHeader;
@@ -270,20 +398,19 @@ DWORD WINAPI LanStreamClientProc(LPVOID param) {
 
     uint64_t rd = g_streamWrite.load(std::memory_order_acquire);
     int16_t chunk[2048 * 2];
-    const uint32_t silentFrames = std::max<uint32_t>(512, std::min<uint32_t>(2048, sr / 40)); // ~25 ms
-    std::vector<int16_t> silenceBuf(static_cast<size_t>(silentFrames) * 2, 0);
+    const uint32_t silentFrames = std::max<uint32_t>(512, std::min<uint32_t>(2048, sr / 40));
     uint64_t lastSentTick = GetTickCount64();
 
     while (ok && !g_stop.load(std::memory_order_acquire) && g_lanStreamEnabled.load(std::memory_order_acquire)) {
+        const int16_t* ring = g_streamRingPtr.load(std::memory_order_acquire);
         uint64_t wt = g_streamWrite.load(std::memory_order_acquire);
-        if (wt <= rd) {
-            // Stream periodic silence keepalive while paused/silent so browsers & Cloudflare Edge never stall!
+        if (!ring || wt <= rd) {
             uint64_t now = GetTickCount64();
             if (now - lastSentTick >= 25) {
-                ok = SendHttpChunk(c, reinterpret_cast<const char*>(silenceBuf.data()), silenceBuf.size() * sizeof(int16_t));
+                ok = SendHttpChunk(c, reinterpret_cast<const char*>(kSharedSilence), static_cast<size_t>(silentFrames) * 4);
                 lastSentTick = now;
             } else {
-                Sleep(10);
+                Sleep(12);
             }
             continue;
         }
@@ -296,20 +423,22 @@ DWORD WINAPI LanStreamClientProc(LPVOID param) {
         }
         for (uint32_t i = 0; i < take; ++i) {
             uint32_t idx = static_cast<uint32_t>((rd + i) & kStreamRingMask);
-            chunk[2 * i] = g_streamRing[2 * idx];
-            chunk[2 * i + 1] = g_streamRing[2 * idx + 1];
+            chunk[2 * i] = ring[2 * idx];
+            chunk[2 * i + 1] = ring[2 * idx + 1];
         }
         rd += take;
         ok = SendHttpChunk(c, reinterpret_cast<const char*>(chunk), static_cast<size_t>(take) * 4);
         lastSentTick = GetTickCount64();
     }
     if (ok) SendBytesAll(c, "0\r\n\r\n", 5);
+    UntrackClientSocket(c);
     closesocket(c);
     g_streamClients.fetch_sub(1, std::memory_order_release);
+    ReleaseStreamRingIfIdle();
     return 0;
 }
 
-// Dark Liquid Glass Listen Together Web App (WebAudio low-latency PCM streamer, live lyrics, presence & chat)
+// Dark Liquid Glass Listen Together Web App (WebAudio PCM streamer, live lyrics, presence, chat & tab-hidden pause!)
 const char* kWebJamHtml = R"HTML(<!doctype html>
 <html lang="en">
 <head>
@@ -419,12 +548,11 @@ const char* kWebJamHtml = R"HTML(<!doctype html>
 <script>
 const CID=(localStorage.getItem('taurus_jam_cid')||('g'+Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4)));
 try{localStorage.setItem('taurus_jam_cid',CID);}catch{}
-let seeking=false, volDrag=false, curDur=0, lastChatId=0;
+let seeking=false, volDrag=false, curDur=0, lastChatId=0, lastCover='', hostPlaying=false;
 let stateBusy=false, chatBusy=false, specBusy=false;
 const fmt=ms=>{const s=Math.max(0,Math.floor(ms/1000));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 const safeImgUrl=u=>{try{const p=new URL(u,location.href);return (p.protocol==='https:'||p.protocol==='http:')?p.href:'';}catch{return '';}};
 
-// ---- Low-latency WebAudio ReadableStream PCM player (works across LAN & Cloudflare Tunnel!) ----
 let audioCtx=null, gainNode=null, streamAbort=null, streaming=false, nextPlayTime=0;
 const localVolEl=document.getElementById('localVol');
 localVolEl.addEventListener('input',()=>{
@@ -532,17 +660,18 @@ function updateCounts(guests, listeners){
   document.getElementById('listeners').textContent=g+' in room · '+l+' listening';
 }
 async function pollState(){
-  if(stateBusy) return; stateBusy=true;
+  if(document.hidden || stateBusy) return; stateBusy=true;
   try{
     const r=await fetch('/jam/state?cid='+encodeURIComponent(CID),{cache:'no-store'});
     if(!r.ok) return;
     const d=await r.json();
+    hostPlaying=!!d.isPlaying;
     document.getElementById('title').textContent=d.title||'Spotify paused';
     document.getElementById('artist').textContent=d.artist||'';
     const safeCover=safeImgUrl(d.cover||'');
-    if(safeCover){
-      const img=document.getElementById('cover');
-      if(img.src!==safeCover) img.src=safeCover;
+    if(safeCover && safeCover!==lastCover){
+      lastCover=safeCover;
+      document.getElementById('cover').src=safeCover;
       document.getElementById('bg').style.backgroundImage='url('+JSON.stringify(safeCover)+')';
     }
     document.getElementById('playBtn').textContent=d.isPlaying?'\u275A\u275A':'\u25B6';
@@ -563,7 +692,7 @@ async function pollState(){
   }catch{} finally{stateBusy=false;}
 }
 async function pollChat(){
-  if(chatBusy) return; chatBusy=true;
+  if(document.hidden || chatBusy) return; chatBusy=true;
   try{
     const r=await fetch('/jam/chat?cid='+encodeURIComponent(CID),{cache:'no-store'});
     if(!r.ok) return;
@@ -585,30 +714,31 @@ async function pollChat(){
     box.scrollTop=box.scrollHeight;
   }catch{} finally{chatBusy=false;}
 }
+const specCv=document.getElementById('spec'), specCtx=specCv.getContext('2d');
 async function pollSpec(){
-  if(specBusy) return; specBusy=true;
+  if(document.hidden || !hostPlaying || specBusy) return; specBusy=true;
   try{
     const r=await fetch('/jam/spectrum',{cache:'no-store'});
     if(!r.ok) return;
     const d=await r.json();
-    const cv=document.getElementById('spec'), ctx=cv.getContext('2d');
-    ctx.clearRect(0,0,cv.width,cv.height);
-    const b=d.bands||[], w=cv.width/Math.max(1,b.length);
-    ctx.fillStyle='rgba(30,215,96,0.78)';
+    specCtx.clearRect(0,0,specCv.width,specCv.height);
+    const b=d.bands||[], w=specCv.width/Math.max(1,b.length);
+    specCtx.fillStyle='rgba(30,215,96,0.78)';
     for(let i=0;i<b.length;i++){
       const v=Number.isFinite(b[i])?b[i]:0;
-      const h=Math.max(2,v*cv.height);
-      ctx.fillRect(i*w+2,cv.height-h,Math.max(2,w-4),h);
+      const h=Math.max(2,v*specCv.height);
+      specCtx.fillRect(i*w+2,specCv.height-h,Math.max(2,w-4),h);
     }
   }catch{} finally{specBusy=false;}
 }
-setInterval(pollState,650); pollState();
-setInterval(pollChat,1400); pollChat();
-setInterval(pollSpec,220);
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ pollState(); pollChat(); } });
+setInterval(pollState,750); pollState();
+setInterval(pollChat,1600); pollChat();
+setInterval(pollSpec,250);
 </script>
 </body></html>)HTML";
 
-void SendResp(SOCKET c, int code, const char* status, const char* ctype, const std::string& body) {
+bool SendResp(SOCKET c, int code, const char* status, const char* ctype, const std::string& body, bool keepAlive = false) {
     std::ostringstream os;
     os.imbue(std::locale::classic());
     os << "HTTP/1.1 " << code << " " << status << "\r\n"
@@ -616,7 +746,8 @@ void SendResp(SOCKET c, int code, const char* status, const char* ctype, const s
        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
        << "Access-Control-Allow-Headers: Content-Type\r\n"
        << "Cache-Control: no-store\r\n"
-       << "Connection: close\r\n";
+       << "Connection: " << (keepAlive ? "keep-alive" : "close") << "\r\n";
+    if (keepAlive) os << "Keep-Alive: timeout=10, max=200\r\n";
     if (ctype) {
         os << "Content-Type: " << ctype << "\r\n"
            << "Content-Length: " << body.size() << "\r\n\r\n"
@@ -625,14 +756,15 @@ void SendResp(SOCKET c, int code, const char* status, const char* ctype, const s
         os << "Content-Length: 0\r\n\r\n";
     }
     std::string raw = os.str();
-    SendBytesAll(c, raw.data(), raw.size());
+    return SendBytesAll(c, raw.data(), raw.size());
 }
 
 std::string SerializeSpectrumJson() {
-    SpectrumSnapshot sp = ComputeLiveSpectrum();
+    SpectrumSnapshot sp = ComputeLiveSpectrum(false); // WebJam does not use 4096-pt chromagram!
     std::ostringstream os;
     os.imbue(std::locale::classic());
-    os << "{\"rms\":" << sp.rms << ",\"peak\":" << sp.peak << ",\"bands\":[";
+    os << "{\"rms\":" << (std::isfinite(sp.rms) ? sp.rms : 0.0f)
+       << ",\"peak\":" << (std::isfinite(sp.peak) ? sp.peak : 0.0f) << ",\"bands\":[";
     for (uint32_t i = 0; i < kSpectrumBins; ++i) {
         if (i > 0) os << ",";
         os << (std::isfinite(sp.bands[i]) ? sp.bands[i] : 0.0f);
@@ -646,12 +778,17 @@ std::string BuildDecoratedStateJson() {
     int listeners = g_streamClients.load(std::memory_order_relaxed);
     int guests = GetWebJamOnlineGuests();
     bool streamOn = g_lanStreamEnabled.load(std::memory_order_relaxed);
-    // Inject live room presence + stream counts before closing brace of JSON object
     size_t closePos = base.rfind('}');
     if (closePos != std::string::npos) {
+        // Check if JSON object is empty ({}) so we don't emit invalid leading comma
+        bool emptyObj = true;
+        for (size_t k = base.find('{') + 1; k < closePos; ++k) {
+            if (!std::isspace(static_cast<unsigned char>(base[k]))) { emptyObj = false; break; }
+        }
         std::ostringstream extra;
         extra.imbue(std::locale::classic());
-        extra << ",\"streamClients\":" << listeners
+        if (!emptyObj) extra << ",";
+        extra << "\"streamClients\":" << listeners
               << ",\"onlineGuests\":" << guests
               << ",\"lanStreamEnabled\":" << (streamOn ? "true" : "false") << "}";
         base.replace(closePos, 1, extra.str());
@@ -659,107 +796,168 @@ std::string BuildDecoratedStateJson() {
     return base;
 }
 
+// Keep-alive worker loop: serves multiple pooled requests per TCP socket (eliminates thread/TIME_WAIT churn!)
 bool HandleJamClient(SOCKET c) {
-    DWORD timeoutMs = 2500;
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
-    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    DWORD rcvTo = 10000;
+    DWORD sndTo = 2500;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTo), sizeof(rcvTo));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTo), sizeof(sndTo));
+    BOOL nodelay = TRUE;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
     std::string req;
-    char buf[1024];
-    size_t headerEnd = std::string::npos;
-    size_t clen = 0;
+    char buf[2048];
+    int reqCount = 0;
 
-    while (req.size() < 8192) {
-        int n = recv(c, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        req.append(buf, static_cast<size_t>(n));
-        if (headerEnd == std::string::npos) {
+    while (!g_stop.load(std::memory_order_acquire) && reqCount < 200) {
+        size_t headerEnd = req.find("\r\n\r\n");
+        while (headerEnd == std::string::npos && req.size() < 16384) {
+            int n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) return true;
+            req.append(buf, static_cast<size_t>(n));
             headerEnd = req.find("\r\n\r\n");
-            if (headerEnd != std::string::npos) {
-                std::string lo = req.substr(0, headerEnd);
-                for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                size_t p = lo.find("\r\ncontent-length:");
-                if (p != std::string::npos) {
-                    const char* val = lo.c_str() + p + 17;
-                    while (*val == ' ' || *val == '\t') ++val;
-                    if (!std::isdigit(static_cast<unsigned char>(*val))) {
+        }
+        if (headerEnd == std::string::npos) return true;
+
+        size_t le = req.find("\r\n");
+        if (le == std::string::npos || le > headerEnd) return true;
+        std::string fl = req.substr(0, le);
+        size_t sp1 = fl.find(' ');
+        size_t sp2 = (sp1 != std::string::npos) ? fl.find(' ', sp1 + 1) : std::string::npos;
+        if (sp1 == std::string::npos || sp2 == std::string::npos) return true;
+        bool isHttp10 = (fl.substr(sp2 + 1).rfind("HTTP/1.0", 0) == 0);
+        bool wantKeepAlive = !isHttp10;
+
+        size_t clen = 0;
+        bool hasCl = false, hasTe = false;
+        size_t pos = le + 2;
+        while (pos < headerEnd) {
+            size_t nxt = req.find("\r\n", pos);
+            if (nxt == std::string::npos || nxt > headerEnd) nxt = headerEnd;
+            std::string line = req.substr(pos, nxt - pos);
+            pos = nxt + 2;
+            size_t col = line.find(':');
+            if (col == std::string::npos) continue;
+            std::string name = line.substr(0, col);
+            for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            size_t vs = col + 1;
+            while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
+            std::string val = line.substr(vs);
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+            if (name == "content-length") {
+                if (hasCl || val.empty()) { SendResp(c, 400, "Bad Request", "application/json", "{\"error\":\"bad_cl\"}"); return true; }
+                for (char ch : val) {
+                    if (!std::isdigit(static_cast<unsigned char>(ch))) {
                         SendResp(c, 400, "Bad Request", "application/json", "{\"error\":\"bad_cl\"}");
                         return true;
                     }
-                    clen = static_cast<size_t>(std::strtoul(val, nullptr, 10));
-                    if (clen > 2048) { SendResp(c, 413, "Payload Too Large", "application/json", "{}"); return true; }
                 }
+                clen = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
+                hasCl = true;
+                if (clen > 4096) { SendResp(c, 413, "Payload Too Large", "application/json", "{}"); return true; }
+            } else if (name == "transfer-encoding") {
+                hasTe = true;
+            } else if (name == "connection") {
+                std::string vl = val;
+                for (char& ch : vl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (vl.find("close") != std::string::npos) wantKeepAlive = false;
+                else if (isHttp10 && vl.find("keep-alive") != std::string::npos) wantKeepAlive = true;
             }
         }
-        if (headerEnd != std::string::npos && req.size() >= headerEnd + 4 + clen) break;
-    }
-    if (headerEnd == std::string::npos || req.size() < headerEnd + 4 + clen) return true;
+        if (hasTe) { SendResp(c, 400, "Bad Request", "application/json", "{\"error\":\"te_unsupported\"}"); return true; }
 
-    size_t le = req.find("\r\n");
-    std::string fl = req.substr(0, le);
-    size_t sp1 = fl.find(' ');
-    size_t sp2 = (sp1 != std::string::npos) ? fl.find(' ', sp1 + 1) : std::string::npos;
-    if (sp1 == std::string::npos || sp2 == std::string::npos) return true;
-
-    std::string method = fl.substr(0, sp1);
-    std::string rawTarget = fl.substr(sp1 + 1, sp2 - sp1 - 1);
-    std::string cid = ExtractQueryParam(rawTarget, "cid");
-    if (!cid.empty()) TouchGuestCid(cid);
-
-    std::string path = rawTarget;
-    size_t qpos = path.find('?');
-    if (qpos != std::string::npos) path.resize(qpos);
-    std::string body = req.substr(headerEnd + 4, clen);
-
-    if (method == "OPTIONS") {
-        SendResp(c, 204, "No Content", nullptr, "");
-    } else if (method == "GET" && (path == "/" || path == "/index.html")) {
-        SendResp(c, 200, "OK", "text/html; charset=utf-8", kWebJamHtml);
-    } else if (method == "GET" && path == "/jam/state") {
-        SendResp(c, 200, "OK", "application/json", BuildDecoratedStateJson());
-    } else if (method == "GET" && path == "/jam/spectrum") {
-        SendResp(c, 200, "OK", "application/json", SerializeSpectrumJson());
-    } else if (method == "GET" && path == "/jam/chat") {
-        SendResp(c, 200, "OK", "application/json", GetWebJamChatJson());
-    } else if (method == "POST" && path == "/jam/chat") {
-        std::string user = "Guest", text;
-        ExtractSimpleStr(body, "user", user, 24);
-        if (ExtractSimpleStr(body, "text", text, 240) && !text.empty()) {
-            PushWebJamChat(user.empty() ? "Guest" : user, text);
-            SendResp(c, 200, "OK", "application/json", "{\"ok\":true}");
-        } else {
-            SendResp(c, 400, "Bad Request", "application/json", "{\"ok\":false}");
+        while (req.size() < headerEnd + 4 + clen) {
+            int n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) return true;
+            req.append(buf, static_cast<size_t>(n));
         }
-    } else if (method == "GET" && (path == "/stream.pcm" || path == "/stream.wav")) {
-        if (!g_lanStreamEnabled.load(std::memory_order_acquire) || g_streamClients.load(std::memory_order_acquire) >= 12) {
-            SendResp(c, 503, "Service Unavailable", "text/plain", "Party Audio Stream disabled or full");
+
+        std::string method = fl.substr(0, sp1);
+        std::string rawTarget = fl.substr(sp1 + 1, sp2 - sp1 - 1);
+        std::string cid = ExtractQueryParam(rawTarget, "cid");
+        if (!cid.empty()) TouchGuestCid(cid);
+
+        std::string path = rawTarget;
+        size_t qpos = path.find('?');
+        if (qpos != std::string::npos) path.resize(qpos);
+        std::string body = req.substr(headerEnd + 4, clen);
+        req.erase(0, headerEnd + 4 + clen);
+        ++reqCount;
+        bool keep = wantKeepAlive && (reqCount < 200);
+
+        bool sentOk = true;
+        if (method == "OPTIONS") {
+            sentOk = SendResp(c, 204, "No Content", nullptr, "", keep);
+        } else if (method == "GET" && (path == "/" || path == "/index.html")) {
+            sentOk = SendResp(c, 200, "OK", "text/html; charset=utf-8", kWebJamHtml, keep);
+        } else if (method == "GET" && path == "/jam/state") {
+            sentOk = SendResp(c, 200, "OK", "application/json", BuildDecoratedStateJson(), keep);
+        } else if (method == "GET" && path == "/jam/spectrum") {
+            sentOk = SendResp(c, 200, "OK", "application/json", SerializeSpectrumJson(), keep);
+        } else if (method == "GET" && path == "/jam/chat") {
+            sentOk = SendResp(c, 200, "OK", "application/json", GetWebJamChatJson(), keep);
+        } else if (method == "POST" && path == "/jam/chat") {
+            JamFlatObj obj;
+            if (ParseJamJsonObj(body, obj)) {
+                auto itText = obj.strs.find("text");
+                auto itUser = obj.strs.find("user");
+                if (itText != obj.strs.end() && !itText->second.empty()) {
+                    std::string u = (itUser != obj.strs.end() && !itUser->second.empty()) ? itUser->second : "Guest";
+                    PushWebJamChat(u, itText->second);
+                    sentOk = SendResp(c, 200, "OK", "application/json", "{\"ok\":true}", keep);
+                } else {
+                    sentOk = SendResp(c, 400, "Bad Request", "application/json", "{\"ok\":false}", keep);
+                }
+            } else {
+                sentOk = SendResp(c, 400, "Bad Request", "application/json", "{\"ok\":false}", keep);
+            }
+        } else if (method == "GET" && (path == "/stream.pcm" || path == "/stream.wav")) {
+            if (!g_lanStreamEnabled.load(std::memory_order_acquire)) {
+                SendResp(c, 503, "Service Unavailable", "text/plain", "Party Audio Stream disabled", false);
+                return true;
+            }
+            // Atomic CAS cap at 12 concurrent stream listeners (no TOCTOU race!)
+            int cur = g_streamClients.load(std::memory_order_acquire);
+            bool acquired = false;
+            while (cur < 12) {
+                if (g_streamClients.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {
+                    acquired = true;
+                    break;
+                }
+            }
+            if (!acquired) {
+                SendResp(c, 503, "Service Unavailable", "text/plain", "Party Audio Stream full", false);
+                return true;
+            }
+            EnsureStreamRingAllocated();
+            auto* job = new StreamJob{c, path == "/stream.wav"};
+            HANDLE th = CreateThread(nullptr, 0, LanStreamClientProc, job, 0, nullptr);
+            if (th) { CloseHandle(th); return false; } // socket stays tracked & owned by stream thread
+            delete job;
+            g_streamClients.fetch_sub(1, std::memory_order_release);
+            SendResp(c, 500, "Internal Server Error", "text/plain", "Thread error", false);
             return true;
-        }
-        g_streamClients.fetch_add(1, std::memory_order_release);
-        auto* job = new StreamJob{c, path == "/stream.wav"};
-        HANDLE th = CreateThread(nullptr, 0, LanStreamClientProc, job, 0, nullptr);
-        if (th) { CloseHandle(th); return false; } // socket owned by streaming thread
-        delete job;
-        g_streamClients.fetch_sub(1, std::memory_order_release);
-        SendResp(c, 500, "Internal Server Error", "text/plain", "Thread error");
-    } else if (method == "POST" && path == "/jam/command") {
-        std::string cleanCmd = SanitizeGuestCommandJson(body);
-        if (!cleanCmd.empty()) {
-            PushWebJamCommand(cleanCmd);
-            SendResp(c, 200, "OK", "application/json", "{\"ok\":true}");
+        } else if (method == "POST" && path == "/jam/command") {
+            std::string cleanCmd = SanitizeGuestCommandJson(body);
+            if (!cleanCmd.empty()) {
+                PushWebJamCommand(cleanCmd);
+                sentOk = SendResp(c, 200, "OK", "application/json", "{\"ok\":true}", keep);
+            } else {
+                sentOk = SendResp(c, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid_command\"}", keep);
+            }
         } else {
-            SendResp(c, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid_command\"}");
+            sentOk = SendResp(c, 404, "Not Found", "application/json", "{\"error\":\"not_found\"}", keep);
         }
-    } else {
-        SendResp(c, 404, "Not Found", "application/json", "{\"error\":\"not_found\"}");
+        if (!sentOk || !keep) return true;
     }
     return true;
 }
 
-// Concurrent worker per connection so Cloudflare Tunnel pooled sockets never head-of-line block each other.
 DWORD WINAPI JamWorkerProc(LPVOID param) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     SOCKET client = reinterpret_cast<SOCKET>(param);
     if (HandleJamClient(client)) {
+        UntrackClientSocket(client);
         closesocket(client);
     }
     g_activeWorkers.fetch_sub(1, std::memory_order_release);
@@ -767,6 +965,7 @@ DWORD WINAPI JamWorkerProc(LPVOID param) {
 }
 
 DWORD WINAPI JamServerProc(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
 
@@ -800,46 +999,47 @@ DWORD WINAPI JamServerProc(LPVOID) {
         return 1;
     }
 
-    g_jamSock.store(s, std::memory_order_release);
     g_running.store(true, std::memory_order_release);
     LogPrintf("WebJam Listen Together server listening on 0.0.0.0:%u", kWebJamPort);
 
     while (!g_stop.load(std::memory_order_acquire)) {
-        SOCKET cur = g_jamSock.load(std::memory_order_acquire);
-        if (cur == INVALID_SOCKET) break;
         fd_set rfds;
         FD_ZERO(&rfds);
-        FD_SET(cur, &rfds);
+        FD_SET(s, &rfds);
         timeval tv{0, 200000};
         int sel = select(0, &rfds, nullptr, nullptr, &tv);
-        if (sel > 0 && FD_ISSET(cur, &rfds)) {
-            SOCKET client = accept(cur, nullptr, nullptr);
+        if (sel > 0 && FD_ISSET(s, &rfds)) {
+            SOCKET client = accept(s, nullptr, nullptr);
             if (client != INVALID_SOCKET) {
                 if (g_activeWorkers.load(std::memory_order_acquire) < 32) {
+                    TrackClientSocket(client);
                     g_activeWorkers.fetch_add(1, std::memory_order_release);
                     HANDLE th = CreateThread(nullptr, 0, JamWorkerProc, reinterpret_cast<LPVOID>(client), 0, nullptr);
                     if (th) {
                         CloseHandle(th);
                     } else {
                         g_activeWorkers.fetch_sub(1, std::memory_order_release);
+                        UntrackClientSocket(client);
                         closesocket(client);
                     }
                 } else {
-                    SendResp(client, 503, "Service Unavailable", "text/plain", "Room busy");
+                    DWORD sndTo = 500;
+                    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTo), sizeof(sndTo));
+                    SendResp(client, 503, "Service Unavailable", "text/plain", "Room busy", false);
                     closesocket(client);
                 }
             }
         }
     }
 
-    SOCKET toClose = g_jamSock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
-    if (toClose != INVALID_SOCKET) closesocket(toClose);
-
-    for (int i = 0; i < 60 && (g_streamClients.load(std::memory_order_acquire) > 0 || g_activeWorkers.load(std::memory_order_acquire) > 0); ++i) {
+    closesocket(s);
+    ShutdownAllClientSockets();
+    for (int i = 0; i < 80 && (g_streamClients.load(std::memory_order_acquire) > 0 || g_activeWorkers.load(std::memory_order_acquire) > 0); ++i) {
         Sleep(25);
     }
 
     g_running.store(false, std::memory_order_release);
+    ReleaseStreamRingIfIdle();
     WSACleanup();
     LogPrintf("WebJam server stopped");
     return 0;
@@ -848,10 +1048,11 @@ DWORD WINAPI JamServerProc(LPVOID) {
 } // namespace
 
 bool SetWebJamRunning(bool enabled) {
+    std::lock_guard<std::mutex> lk(g_jamCtrlLock);
     if (enabled) {
-        if (g_jamThread && g_running.load(std::memory_order_acquire)) return true;
         if (g_jamThread) {
-            WaitForSingleObject(g_jamThread, 500);
+            DWORD wait = WaitForSingleObject(g_jamThread, 0);
+            if (wait == WAIT_TIMEOUT) return true; // Already starting or running
             CloseHandle(g_jamThread);
             g_jamThread = nullptr;
         }
@@ -860,10 +1061,9 @@ bool SetWebJamRunning(bool enabled) {
         return g_jamThread != nullptr;
     } else {
         g_stop.store(true, std::memory_order_release);
-        SOCKET toClose = g_jamSock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
-        if (toClose != INVALID_SOCKET) closesocket(toClose);
+        ShutdownAllClientSockets();
         if (g_jamThread) {
-            WaitForSingleObject(g_jamThread, 2000);
+            WaitForSingleObject(g_jamThread, 2500);
             CloseHandle(g_jamThread);
             g_jamThread = nullptr;
         }
@@ -881,13 +1081,15 @@ std::vector<std::string> GetWebJamUrls() {
     ULONG sz = 16384;
     std::vector<uint8_t> buf(sz);
     auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                             nullptr, addrs, &sz) == ERROR_BUFFER_OVERFLOW) {
+    ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                    nullptr, addrs, &sz);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
         buf.resize(sz);
         addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                  nullptr, addrs, &sz);
     }
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                             nullptr, addrs, &sz) == NO_ERROR) {
+    if (rc == NO_ERROR) {
         for (auto* a = addrs; a; a = a->Next) {
             if (a->OperStatus != IfOperStatusUp) continue;
             if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
@@ -954,8 +1156,8 @@ void PushWebJamChat(const std::string& user, const std::string& text) {
     ChatMsg m;
     m.id = ++g_chatSeq;
     m.ts = static_cast<uint64_t>(std::time(nullptr));
-    m.user = user.empty() ? "Guest" : user.substr(0, 24);
-    m.text = text.substr(0, 240);
+    m.user = user.empty() ? "Guest" : Utf8TruncateJam(user, 24);
+    m.text = Utf8TruncateJam(text, 240);
     g_chatLog.push_back(std::move(m));
     while (g_chatLog.size() > 60) g_chatLog.pop_front();
     ReleaseSRWLockExclusive(&g_jamLock);
@@ -996,23 +1198,30 @@ int GetWebJamOnlineGuests() {
 
 void SetLanStreamEnabled(bool enabled) {
     g_lanStreamEnabled.store(enabled, std::memory_order_release);
+    if (enabled) EnsureStreamRingAllocated();
+    else ReleaseStreamRingIfIdle();
 }
 
 void PublishLanStreamSamples(const float* interleaved, uint32_t frames, uint32_t stride, uint32_t sampleRate) {
     if (!g_lanStreamEnabled.load(std::memory_order_relaxed) || g_streamClients.load(std::memory_order_relaxed) <= 0) return;
     if (!interleaved || frames == 0 || stride < 1) return;
-    g_streamRate.store(sampleRate, std::memory_order_relaxed);
-    uint64_t w = g_streamWrite.load(std::memory_order_relaxed);
-    const bool stereo = (stride >= 2);
-    for (uint32_t i = 0; i < frames; ++i) {
-        const float* fp = interleaved + static_cast<size_t>(i) * stride;
-        float fl = std::max(-1.0f, std::min(1.0f, std::isfinite(fp[0]) ? fp[0] : 0.0f));
-        float fr = stereo ? std::max(-1.0f, std::min(1.0f, std::isfinite(fp[1]) ? fp[1] : fl)) : fl;
-        uint32_t idx = static_cast<uint32_t>((w + i) & kStreamRingMask);
-        g_streamRing[2 * idx]     = static_cast<int16_t>(fl * 32767.0f);
-        g_streamRing[2 * idx + 1] = static_cast<int16_t>(fr * 32767.0f);
+    g_ringAudioInFlight.fetch_add(1, std::memory_order_acquire);
+    int16_t* ring = g_streamRingPtr.load(std::memory_order_acquire);
+    if (ring) {
+        g_streamRate.store(sampleRate, std::memory_order_relaxed);
+        uint64_t w = g_streamWrite.load(std::memory_order_relaxed);
+        const bool stereo = (stride >= 2);
+        for (uint32_t i = 0; i < frames; ++i) {
+            const float* fp = interleaved + static_cast<size_t>(i) * stride;
+            float fl = std::max(-1.0f, std::min(1.0f, std::isfinite(fp[0]) ? fp[0] : 0.0f));
+            float fr = stereo ? std::max(-1.0f, std::min(1.0f, std::isfinite(fp[1]) ? fp[1] : fl)) : fl;
+            uint32_t idx = static_cast<uint32_t>((w + i) & kStreamRingMask);
+            ring[2 * idx]     = static_cast<int16_t>(fl * 32767.0f);
+            ring[2 * idx + 1] = static_cast<int16_t>(fr * 32767.0f);
+        }
+        g_streamWrite.store(w + frames, std::memory_order_release);
     }
-    g_streamWrite.store(w + frames, std::memory_order_release);
+    g_ringAudioInFlight.fetch_sub(1, std::memory_order_release);
 }
 
 } // namespace taurus
