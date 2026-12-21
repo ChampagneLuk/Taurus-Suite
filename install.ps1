@@ -39,13 +39,13 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 
 function Invoke-SpicetifySafe {
     param([string[]]$SpArgs, [switch]$IgnoreError)
-    $allArgs = @()
+    $allArgs = @($SpArgs)
     if ($IsAdmin) { $allArgs += "--bypass-admin" }
-    $allArgs += $SpArgs
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & spicetify @allArgs
+        # Pipe output directly to host so stdout never pollutes the integer return code!
+        & spicetify @allArgs | Out-Host
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -53,7 +53,7 @@ function Invoke-SpicetifySafe {
     if (-not $IgnoreError -and $code -ne 0) {
         throw "spicetify $($SpArgs -join ' ') failed with exit code $code"
     }
-    return $code
+    return [int]$code
 }
 
 $RealPy = Get-RealPython

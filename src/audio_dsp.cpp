@@ -36,23 +36,6 @@ constexpr float kPiF = 3.14159265358979323846f;
 constexpr float kTwoPiF = 6.28318530717958647692f;
 constexpr float kSqrt1_2F = 0.70710678118654752440f;
 
-// RAII MXCSR FTZ (Flush-To-Zero) + DAZ (Denormals-Are-Zero) guard: eliminates x86 denormal stalls in all IIRs.
-struct ScopedDenormalFlush {
-#if TAURUS_X86_SSE2
-    unsigned int prevCsr;
-    ScopedDenormalFlush() {
-        prevCsr = _mm_getcsr();
-        _mm_setcsr(prevCsr | 0x8040u); // FTZ (bit 15) + DAZ (bit 6)
-    }
-    ~ScopedDenormalFlush() {
-        _mm_setcsr(prevCsr);
-    }
-#else
-    ScopedDenormalFlush() = default;
-    ~ScopedDenormalFlush() = default;
-#endif
-};
-
 inline uint64_t MonotonicMillis() {
 #ifdef _WIN32
     return GetTickCount64();

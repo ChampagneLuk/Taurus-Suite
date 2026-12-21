@@ -39,13 +39,12 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 
 function Invoke-SpicetifySafe {
     param([string[]]$SpArgs)
-    $allArgs = @()
+    $allArgs = @($SpArgs)
     if ($IsAdmin) { $allArgs += "--bypass-admin" }
-    $allArgs += $SpArgs
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & spicetify @allArgs
+        & spicetify @allArgs | Out-Host
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap

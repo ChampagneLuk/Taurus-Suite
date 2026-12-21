@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1969,7 +1970,7 @@ int main(int argc, const char* argv[]) {
 
         // Use GCD signal sources + [NSApp stop:nil] so [NSApp run] returns cleanly
         // and tears down the CoreAudio Process Tap (unmuting Spotify) + helper process.
-        auto makeSigSrc = ^(int sig) {
+        auto makeSigSrc = ^dispatch_source_t(int sig) {
             dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, static_cast<uintptr_t>(sig), 0, dispatch_get_main_queue());
             dispatch_source_set_event_handler(src, ^{
                 if (g_stopAll.exchange(true, std::memory_order_acq_rel)) return;

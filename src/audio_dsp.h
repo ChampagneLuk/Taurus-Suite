@@ -9,11 +9,32 @@
 #include <string>
 #include <vector>
 
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
+
 extern "C" {
 #include "../vendor/libbs2b/bs2b.h"
 }
 
 namespace taurus {
+
+// RAII MXCSR FTZ (Flush-To-Zero) + DAZ (Denormals-Are-Zero) guard: eliminates x86 denormal stalls in all IIRs.
+struct ScopedDenormalFlush {
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+    unsigned int prevCsr;
+    ScopedDenormalFlush() noexcept {
+        prevCsr = _mm_getcsr();
+        _mm_setcsr(prevCsr | 0x8040u); // FTZ (bit 15) + DAZ (bit 6)
+    }
+    ~ScopedDenormalFlush() noexcept {
+        _mm_setcsr(prevCsr);
+    }
+#else
+    ScopedDenormalFlush() noexcept = default;
+    ~ScopedDenormalFlush() noexcept = default;
+#endif
+};
 
 constexpr uint32_t kSpectrumBins = 32;
 constexpr uint32_t kSpectrumFftSize = 512;
