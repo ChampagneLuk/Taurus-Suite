@@ -1412,7 +1412,7 @@
   // MOUNT & GLOBAL SPOTIFY EVENT HOOKS (Power-Aware & Shortcut-Complete)
   // =========================================================================
   function mount() {
-    if (!window.Spicetify || !Spicetify.Playbar || !Spicetify.Playbar.Button) {
+    if (!window.Spicetify || !Spicetify.Playbar || !Spicetify.Playbar.Button || !Spicetify.Player || !Spicetify.Player.addEventListener || !Spicetify.Platform) {
       setTimeout(mount, 300);
       return;
     }
@@ -1421,11 +1421,11 @@
     installCleanLinks();
     installTelemetryBlocker();
     installWheelFineControl();
-    visualizer.sync();
-    webglBackdrop.sync();
-    djTools.ensureAutoMixLoop();
-    losslessMgr.ensureWatcher();
-    syncBackgroundPolling();
+    try { visualizer.sync(); } catch {}
+    try { webglBackdrop.sync(); } catch {}
+    try { djTools.ensureAutoMixLoop(); } catch {}
+    try { losslessMgr.ensureWatcher(); } catch {}
+    try { syncBackgroundPolling(); } catch {}
 
     const clearDrag = () => { dragging = false; };
     window.addEventListener("pointerup", clearDrag);
@@ -1514,7 +1514,7 @@
       Spicetify.Player.addEventListener("songchange", handleTrackChange);
       Spicetify.Player.addEventListener("onplaypause", handlePlayPause);
       Spicetify.Player.addEventListener("onprogress", (ev) => {
-        const pos = typeof ev?.data === "number" ? ev.data : Spicetify.Player.getProgress?.() || 0;
+        const pos = typeof ev?.data === "number" ? ev.data : playerGetProgress();
         sponsorBlock.onProgress(pos);
         losslessMgr.onProgress(pos);
         djTools.onProgress(pos);

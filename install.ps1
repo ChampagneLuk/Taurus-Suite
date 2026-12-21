@@ -34,6 +34,15 @@ function Get-RealPython {
     return $null
 }
 
+$SpicetifyLocalDir = Join-Path $env:LOCALAPPDATA "spicetify"
+$pathParts = ($env:PATH -split ';') | Where-Object { $_ }
+if ((Test-Path (Join-Path $SpicetifyLocalDir "spicetify.exe")) -and ($pathParts -notcontains $SpicetifyLocalDir)) {
+    $env:PATH = "$SpicetifyLocalDir;$env:PATH"
+}
+if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
+    throw "Spicetify CLI not found. Install Spicetify first (or use web-install.ps1 which installs Spicetify automatically)."
+}
+
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 

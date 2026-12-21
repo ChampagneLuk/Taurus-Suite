@@ -29,7 +29,7 @@
     }
 
     function isPlaybackRunning() {
-      return Boolean(!document.hidden && window.Spicetify?.Player?.isPlaying?.());
+      return Boolean(!document.hidden && playerIsPlaying());
     }
 
     function toPlayableVideoUrl(mp4Url, webmUrl, size = 1080) {
@@ -630,7 +630,7 @@
     }
 
     function wantRunning() {
-      return wantEnabled() && !document.hidden && !fullscreenView.isOpen() && Boolean(window.Spicetify?.Player?.isPlaying?.());
+      return wantEnabled() && !document.hidden && !fullscreenView.isOpen() && playerIsPlaying();
     }
 
     function frame(now) {
@@ -748,7 +748,7 @@
       if (!curUri) return;
       local.lrcOffsets[curUri] = Math.max(-15000, Math.min(15000, getOffsetMs() + deltaMs));
       saveLocalPrefs();
-      syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
+      syncActiveIndex(playerGetProgress());
       lastOverlaySig = "";
       renderOverlay(); fullscreenView.updateLyric(); updateLivePanelIndicators();
       Spicetify.showNotification?.(`Lyric sync offset: ${local.lrcOffsets[curUri] >= 0 ? "+" : ""}${local.lrcOffsets[curUri]} ms`);
@@ -916,7 +916,7 @@
       if (local.customLrcs?.[curUri]) {
         lines = parseLrc(local.customLrcs[curUri]);
         statusText = `${lines.length} custom synced lines loaded`;
-        syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
+        syncActiveIndex(playerGetProgress());
         renderOverlay(); fullscreenView.updateLyric(); floatingPipBar.updateLyric();
         if (state.config.webJamEnabled) webJamBridge.pushTrackState(true);
         await processAnnotations(true);
@@ -925,7 +925,7 @@
       if (cache.has(curUri)) {
         lines = cache.get(curUri);
         statusText = lines.length ? `${lines.length} synced lines loaded` : "No lyrics found on LRCLIB";
-        syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
+        syncActiveIndex(playerGetProgress());
         lastOverlaySig = "";
         renderOverlay(); fullscreenView.updateLyric(); floatingPipBar.updateLyric(); updateLivePanelIndicators();
         if (state.config.webJamEnabled) webJamBridge.pushTrackState(true);
@@ -962,7 +962,7 @@
       }
       lruSet(cache, curUri, lines, 120);
       statusText = lines.length ? `${lines.length} lines loaded` : "No lyrics found on LRCLIB";
-      syncActiveIndex(Spicetify.Player?.getProgress?.() || 0);
+      syncActiveIndex(playerGetProgress());
       lastOverlaySig = "";
       renderOverlay(); fullscreenView.updateLyric(); floatingPipBar.updateLyric();
       if (state.config.webJamEnabled) webJamBridge.pushTrackState(true);
@@ -1061,7 +1061,7 @@
       ensureOverlay();
       if (!lines.length || activeIdx < 0) { overlayEl.style.display = "none"; return; }
       const cur = lines[activeIdx];
-      const posMs = typeof posMsOverride === "number" ? posMsOverride : (Spicetify.Player?.getProgress?.() || 0);
+      const posMs = typeof posMsOverride === "number" ? posMsOverride : playerGetProgress();
       const litCnt = computeLitWordCount(cur, activeIdx, posMs);
       const sig = `${curUri}|${activeIdx}|${litCnt}|${local.lyricsRomanize ? 1 : 0}|${local.lyricsTranslate ? 1 : 0}|${local.langStudyMode ? 1 : 0}|${annotationVersion}`;
       if (sig === lastOverlaySig && overlayEl.style.display === "block") return;
@@ -1360,7 +1360,7 @@
       el.querySelector("#tfs-play").addEventListener("click", () => { Spicetify.Player?.togglePlay?.(); setTimeout(updateTimeline, 80); });
       el.querySelector("#tfs-next").addEventListener("click", () => Spicetify.Player?.next?.());
       el.querySelector("#tfs-bar-hit").addEventListener("click", (e) => {
-        const dur = Spicetify.Player?.getDuration?.() || 0;
+        const dur = playerGetDuration();
         if (dur <= 0) return;
         const rect = e.currentTarget.getBoundingClientRect();
         const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -1379,9 +1379,9 @@
 
     function updateTimeline() {
       if (!open || !el) return;
-      const pos = Spicetify.Player?.getProgress?.() || 0;
-      const dur = Spicetify.Player?.getDuration?.() || 0;
-      const playing = Boolean(Spicetify.Player?.isPlaying?.());
+      const pos = playerGetProgress();
+      const dur = playerGetDuration();
+      const playing = playerIsPlaying();
       el.classList.toggle("is-playing", playing);
       el.querySelector("#tfs-elapsed").textContent = fmtTime(pos);
       el.querySelector("#tfs-remain").textContent = dur > 0 ? `-${fmtTime(Math.max(0, dur - pos))}` : "-0:00";
@@ -1479,7 +1479,7 @@
       const sig = `${lyricsEngine.getCurrentUri()}|${all.length}|${all[0]?.text || ""}|${local.lyricsRomanize ? 1 : 0}|${local.lyricsTranslate ? 1 : 0}|${local.langStudyMode ? 1 : 0}|${lyricsEngine.getAnnotationVersion()}`;
       if (sig !== renderedLinesSig) {
         renderedLinesSig = sig; lastScrolledIdx = -999; lastWordHighlightKey = "";
-        const posMs = Spicetify.Player?.getProgress?.() || 0;
+        const posMs = playerGetProgress();
         col.innerHTML = all.map((ln, i) => {
           const romHtml = (local.lyricsRomanize && ln.rom) ? `<div class="tfs-line-rom">${escHtml(ln.rom)}</div>` : "";
           const trHtml = (local.lyricsTranslate && ln.trans) ? `<div class="tfs-line-tr">${escHtml(ln.trans)}</div>` : "";
@@ -1503,7 +1503,7 @@
         nd.classList.toggle("past", i < effIdx);
         nd.classList.toggle("far", Math.abs(i - effIdx) >= 3);
       }
-      updateWordHighlight(Spicetify.Player?.getProgress?.() || 0);
+      updateWordHighlight(playerGetProgress());
 
       if (effIdx !== lastScrolledIdx && nodes[effIdx]) {
         lastScrolledIdx = effIdx;
@@ -1821,7 +1821,7 @@
     }
 
     function isAudioActive() {
-      return Boolean(window.Spicetify?.Player?.isPlaying?.());
+      return playerIsPlaying();
     }
 
     function needHeadlessPolling() {

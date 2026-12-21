@@ -329,6 +329,27 @@ for (const forbidden of ["E5 Card", "G3 Theme Studio", "F5 Discord", "C6 Blind A
   assert.equal(uiSandbox.__smoke.local.harmonicQueueSortEnabled, false);
   await dj.setTrueShuffleEnabled(false);
   assert.equal(uiSandbox.__smoke.local.trueShuffleEnabled, false);
+
+  // 10. Regression check: Spicetify.Player throwing before origin._state boots must never crash mount() or helpers
+  const throwingSandbox = {
+    ...uiSandbox,
+    Spicetify: {
+      ...uiSandbox.Spicetify,
+      Playbar: { Button: function(label) { throwingSandbox.__mountedBtn = label; this.element = fakeEl("button"); } },
+      Player: {
+        data: {},
+        addEventListener: noop,
+        isPlaying: () => { throw new TypeError("Cannot read properties of undefined (reading '_state')"); },
+        getProgress: () => { throw new TypeError("Cannot read properties of undefined (reading '_state')"); },
+        getDuration: () => { throw new TypeError("Cannot read properties of undefined (reading '_state')"); },
+        getVolume: () => { throw new TypeError("Cannot read properties of undefined (reading '_volume')"); },
+      },
+    },
+  };
+  throwingSandbox.window = throwingSandbox;
+  throwingSandbox.globalThis = throwingSandbox;
+  vm.runInNewContext(src, throwingSandbox);
+  assert.ok(String(throwingSandbox.__mountedBtn || "").includes("Taurus Audio Suite"), "Playbar button must still mount when Player.origin._state is not ready yet");
 }
 
 console.log("ALL TAURUS SUITE v4.1 FRONTEND JS UNIT & REGRESSION TESTS PASSED");

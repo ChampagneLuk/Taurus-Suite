@@ -110,7 +110,7 @@
       local.ambientEnabled = false; local.sleepMinutes = 0; local.stopAfterTrack = false;
       saveLocalPrefs(); sync();
       try {
-        if (Spicetify?.Player?.isPlaying?.()) Spicetify.Player.pause();
+        if (playerIsPlaying()) Spicetify.Player.pause();
         if (wasFading && typeof Spicetify?.Player?.setVolume === "function") Spicetify.Player.setVolume(sleepStartVol);
       } catch {}
       if (local.sleepPc && state.slsk.available) {
@@ -138,7 +138,7 @@
         return;
       }
 
-      sleepStartVol = typeof Spicetify?.Player?.getVolume === "function" ? Spicetify.Player.getVolume() : 1.0;
+      sleepStartVol = playerGetVolume();
 
       if (mode === "endTrack") {
         sleepModeActive = "endTrack";
@@ -667,7 +667,7 @@
         setAutoMixRate(local.autoMixEnabled ? 1200 : 0);
         return;
       }
-      const posMs = Spicetify.Player?.getProgress?.() || 0;
+      const posMs = playerGetProgress();
       const remSec = (tr.durationMs - posMs) / 1000;
       const win = Math.max(3, Math.min(12, local.autoMixSec || 6));
 
@@ -696,7 +696,7 @@
     }
 
     function ensureAutoMixLoop() {
-      const playing = Boolean(window.Spicetify?.Player?.isPlaying?.());
+      const playing = playerIsPlaying();
       const want = (local.autoMixEnabled || amPhase !== "idle") && playing;
       if (want) {
         setAutoMixRate(amPhase !== "idle" ? 100 : 1000);
@@ -788,7 +788,7 @@
       if (!tr || !tr.uri) return;
       const cues = local.hotCues[tr.uri] || [null, null, null, null];
       if (forceSet || cues[slotIdx] == null) {
-        cues[slotIdx] = Math.round(Spicetify.Player?.getProgress?.() || 0);
+        cues[slotIdx] = Math.round(playerGetProgress());
         local.hotCues[tr.uri] = cues;
         saveLocalPrefs();
         Spicetify.showNotification?.(`Hot-Cue ${slotIdx + 1} set at ${(cues[slotIdx] / 1000).toFixed(1)}s`);
@@ -966,8 +966,8 @@
       onSongChange, onProgress, onContextChange, trueShuffleQueue, setTrueShuffleEnabled, startSmartRadio,
       ensureAutoMixLoop, testAutoMixNow, resetAutoMixDsp, triggerHotCue, clearHotCue,
       getAutoMixStatus: () => amStatus,
-      setA: () => { loopA = Math.round(Spicetify.Player?.getProgress?.() || 0); safeRenderPanel(); },
-      setB: () => { loopB = Math.round(Spicetify.Player?.getProgress?.() || 0); safeRenderPanel(); },
+      setA: () => { loopA = Math.round(playerGetProgress()); safeRenderPanel(); },
+      setB: () => { loopB = Math.round(playerGetProgress()); safeRenderPanel(); },
       clearLoop: () => { loopA = null; loopB = null; rampCount = 0; safeRenderPanel(); },
       setRamp: (en, step = 0.05) => { rampEnabled = en; rampStep = step; rampCount = 0; safeRenderPanel(); },
       getLoop: () => ({ a: loopA, b: loopB, rampEnabled, rampStep }),
@@ -1230,7 +1230,7 @@
       const safeCover = (state.motion.hdCover && state.motion.hdCover.startsWith("https://") && state.motion.hdCover.length <= 240)
         ? state.motion.hdCover
         : tr.cover;
-      const vol = typeof Spicetify.Player.getVolume === "function" ? Number(Spicetify.Player.getVolume().toFixed(2)) : 1;
+      const vol = Number(playerGetVolume().toFixed(2));
       const lyric = lyricsEngine.currentLine() || "";
       const nextLyric = lyricsEngine.nextLine?.() || "";
       const stripUrl = local.animatedArtwork ? (state.motion.hudStripUrl || "") : "";

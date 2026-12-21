@@ -552,7 +552,7 @@
           running = true; calibrated = false;
           pushConfig({ headTrackEnabled: true });
           timer = setInterval(() => {
-            if (!running || !vid || vid.readyState < 2 || document.hidden || !window.Spicetify?.Player?.isPlaying?.()) return;
+            if (!running || !vid || vid.readyState < 2 || document.hidden || !playerIsPlaying()) return;
             cx.drawImage(vid, 0, 0, 48, 36);
             const d = cx.getImageData(0, 0, 48, 36).data;
             let sx = 0, sy = 0, sw = 0;
@@ -639,7 +639,7 @@
             box.querySelector("#ts-sync-cancel").onclick = closeModal;
             const tapFn = () => {
               if (idx >= rows.length) return;
-              const totalCs = Math.max(0, Math.round((Spicetify.Player?.getProgress?.() || 0) / 10));
+              const totalCs = Math.max(0, Math.round(playerGetProgress() / 10));
               const mm = String(Math.floor(totalCs / 6000)).padStart(2, "0");
               const ss = ((totalCs % 6000) / 100).toFixed(2).padStart(5, "0");
               stamped.push(`[${mm}:${ss}] ${rows[idx]}`);

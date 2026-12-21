@@ -437,6 +437,22 @@
       .trim() || t;
   }
 
+  function playerIsPlaying() {
+    try { return Boolean(window.Spicetify?.Player?.isPlaying?.()); } catch { return false; }
+  }
+  function playerGetProgress() {
+    try { return Number(window.Spicetify?.Player?.getProgress?.()) || 0; } catch { return 0; }
+  }
+  function playerGetDuration() {
+    try { return Number(window.Spicetify?.Player?.getDuration?.()) || 0; } catch { return 0; }
+  }
+  function playerGetVolume() {
+    try {
+      const v = typeof window.Spicetify?.Player?.getVolume === "function" ? window.Spicetify.Player.getVolume() : 1;
+      return Number.isFinite(v) ? v : 1;
+    } catch { return 1; }
+  }
+
   function getCurrentTrack() {
     const item = window.Spicetify?.Player?.data?.item;
     if (!item) return null;
@@ -451,8 +467,8 @@
     let cover = meta.image_xlarge_url || meta.image_url || item.album?.images?.[0]?.url || "";
     if (cover.startsWith("spotify:image:")) cover = "https://i.scdn.co/image/" + cover.slice("spotify:image:".length);
     const canvasUrl = (String(meta["canvas.type"] || "").toLowerCase().includes("video") && meta["canvas.url"]) ? String(meta["canvas.url"]) : "";
-    const durationMs = Math.round(Spicetify.Player.getDuration?.() || 0);
-    const positionMs = Math.round(Spicetify.Player.getProgress?.() || 0);
+    const durationMs = Math.round(playerGetDuration());
+    const positionMs = Math.round(playerGetProgress());
     const rawId = uri.startsWith("spotify:track:") ? (uri.split(":")[2] || "").split("?")[0] : "";
     const trackId = /^[A-Za-z0-9]{22}$/.test(rawId) ? rawId : "";
     const trackUrl = trackId ? `https://open.spotify.com/track/${trackId}` : "";
@@ -460,7 +476,7 @@
       uri, trackId, trackUrl, albumUri, contextUri, isEpisode, rawTitle,
       title: cleanDisplayTitle(rawTitle), artist, album, cover, canvasUrl,
       durationMs, positionMs, durationSec: Math.round(durationMs / 1000), positionSec: positionMs / 1000,
-      isPlaying: Boolean(Spicetify.Player.isPlaying?.()),
+      isPlaying: playerIsPlaying(),
     };
   }
 
@@ -521,18 +537,18 @@
       const volBar = target.closest('.volume-bar, [data-testid="volume-bar"]');
       if (volBar) {
         e.preventDefault(); e.stopPropagation();
-        const cur = typeof Spicetify.Player.getVolume === "function" ? Spicetify.Player.getVolume() : 1;
+        const cur = playerGetVolume();
         const delta = e.deltaY < 0 ? 0.02 : -0.02;
-        Spicetify.Player.setVolume(Math.max(0, Math.min(1, Number((cur + delta).toFixed(2)))));
+        try { Spicetify.Player.setVolume(Math.max(0, Math.min(1, Number((cur + delta).toFixed(2))))); } catch {}
         return;
       }
       const progBar = target.closest('.playback-bar, [data-testid="playback-progressbar"]');
       if (progBar) {
         e.preventDefault(); e.stopPropagation();
-        const pos = Spicetify.Player.getProgress?.() || 0;
-        const dur = Spicetify.Player.getDuration?.() || 0;
+        const pos = playerGetProgress();
+        const dur = playerGetDuration();
         if (dur > 0) {
-          Spicetify.Player.seek(Math.max(0, Math.min(dur - 500, pos + (e.deltaY < 0 ? 5000 : -5000))));
+          try { Spicetify.Player.seek(Math.max(0, Math.min(dur - 500, pos + (e.deltaY < 0 ? 5000 : -5000)))); } catch {}
         }
       }
     };
