@@ -11,7 +11,14 @@ cmake -S "$ROOT_DIR/macos" -B "$BUILD_DIR" \
   -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
 
 echo "==> Building taurus-audio-daemon and test_dsp..."
-cmake --build "$BUILD_DIR" --parallel
+if ! cmake --build "$BUILD_DIR" --parallel >"$BUILD_DIR/build.log" 2>&1; then
+  cat "$BUILD_DIR/build.log"
+  grep -E "error:|Undefined symbols" "$BUILD_DIR/build.log" | head -n 10 | while IFS= read -r err; do
+    echo "::error::$err"
+  done
+  exit 2
+fi
+cat "$BUILD_DIR/build.log"
 
 echo "==> Verifying Universal Binary architectures..."
 lipo -info "$BUILD_DIR/taurus-audio-daemon"

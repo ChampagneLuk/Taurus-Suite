@@ -29,7 +29,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <xlocale.h>
 
 #include <algorithm>
 #include <atomic>
@@ -323,11 +322,28 @@ struct JsonParser {
         if (s.compare(i, 5, "false") == 0) { i += 5; out = JsonVal{}; out.type = JsonVal::Bool; out.b = false; return true; }
         if (s.compare(i, 4, "null") == 0) { i += 4; out = JsonVal{}; out.type = JsonVal::Null; return true; }
         if (c == '-' || (c >= '0' && c <= '9')) {
-            char* end = nullptr;
-            // strtod_l(..., NULL) forces POSIX "C" locale on macOS regardless of process locale
-            double v = strtod_l(s.c_str() + i, &end, NULL);
-            if (end == s.c_str() + i || !std::isfinite(v)) return false;
-            i = static_cast<size_t>(end - s.c_str());
+            size_t start = i;
+            if (s[i] == '-') ++i;
+            size_t intStart = i;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            if (i == intStart) return false;
+            if (i < s.size() && s[i] == '.') {
+                ++i;
+                size_t fracStart = i;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+                if (i == fracStart) return false;
+            }
+            if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+                ++i;
+                if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+                size_t expStart = i;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+                if (i == expStart) return false;
+            }
+            std::istringstream iss(s.substr(start, i - start));
+            iss.imbue(std::locale::classic());
+            double v = 0.0;
+            if (!(iss >> v) || !std::isfinite(v)) return false;
             out = JsonVal{}; out.type = JsonVal::Number; out.num = v; return true;
         }
         return false;
@@ -792,7 +808,7 @@ double GetDeviceNominalSampleRate(AudioDeviceID devId) {
 UInt32 CountDeviceInputBuffers(AudioDeviceID devId) {
     AudioObjectPropertyAddress addr = {
         kAudioDevicePropertyStreamConfiguration,
-        kAudioDevicePropertyScopeInput,
+        kAudioObjectPropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
     UInt32 sz = 0;
@@ -810,7 +826,7 @@ UInt32 CountDeviceInputBuffers(AudioDeviceID devId) {
 bool HasOutputStreams(AudioDeviceID devId) {
     AudioObjectPropertyAddress addr = {
         kAudioDevicePropertyStreams,
-        kAudioDevicePropertyScopeOutput,
+        kAudioObjectPropertyScopeOutput,
         kAudioObjectPropertyElementMain
     };
     UInt32 sz = 0;
@@ -1066,7 +1082,6 @@ bool AttachSpotifyProcessTapLocked(pid_t spotifyPid) {
             tapDesc.UUID = [NSUUID UUID];
             tapDesc.muteBehavior = CATapMutedWhenTapped;
             tapDesc.privateTap = YES;
-            tapDesc.exclusive = NO;
 
             AudioObjectID tapId = kAudioObjectUnknown;
             st = AudioHardwareCreateProcessTap(tapDesc, &tapId);
@@ -1947,6 +1962,28 @@ void StopPythonHelper() {
 }
 @end
 
+static dispatch_source_t CreateSignalSource(int sig, TaurusHudController* hud) {
+    dispatch_source_t src = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, static_cast<uintptr_t>(sig), 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(src, ^{
+        if (g_stopAll.exchange(true, std::memory_order_acq_rel)) return;
+        [hud shutdown];
+        [NSApp stop:nil];
+        NSEvent* wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:0
+                                         windowNumber:0
+                                              context:nil
+                                              subtype:0
+                                                data1:0
+                                                data2:0];
+        [NSApp postEvent:wakeup atStart:YES];
+    });
+    dispatch_resume(src);
+    return src;
+}
+
 int main(int argc, const char* argv[]) {
     (void)argc; (void)argv;
     signal(SIGPIPE, SIG_IGN);
@@ -1970,28 +2007,8 @@ int main(int argc, const char* argv[]) {
 
         // Use GCD signal sources + [NSApp stop:nil] so [NSApp run] returns cleanly
         // and tears down the CoreAudio Process Tap (unmuting Spotify) + helper process.
-        auto makeSigSrc = ^dispatch_source_t(int sig) {
-            dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, static_cast<uintptr_t>(sig), 0, dispatch_get_main_queue());
-            dispatch_source_set_event_handler(src, ^{
-                if (g_stopAll.exchange(true, std::memory_order_acq_rel)) return;
-                [hud shutdown];
-                [NSApp stop:nil];
-                NSEvent* wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                                     location:NSZeroPoint
-                                                modifierFlags:0
-                                                    timestamp:0
-                                                 windowNumber:0
-                                                      context:nil
-                                                      subtype:0
-                                                        data1:0
-                                                        data2:0];
-                [NSApp postEvent:wakeup atStart:YES];
-            });
-            dispatch_resume(src);
-            return src;
-        };
-        dispatch_source_t sigIntSrc = makeSigSrc(SIGINT);
-        dispatch_source_t sigTermSrc = makeSigSrc(SIGTERM);
+        dispatch_source_t sigIntSrc = CreateSignalSource(SIGINT, hud);
+        dispatch_source_t sigTermSrc = CreateSignalSource(SIGTERM, hud);
 
         [NSApp run];
 
