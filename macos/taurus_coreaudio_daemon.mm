@@ -1334,7 +1334,7 @@ std::string SerializeStateJson(const TaurusAudioConfig& c) {
     }
     std::ostringstream os;
     os.imbue(std::locale::classic());
-    os << "{\"version\":\"4.1.0-macos\",\"platform\":\"macos\",\"config\":" << SerializeConfigJson(c)
+    os << "{\"version\":\"4.1.1-macos\",\"platform\":\"macos\",\"config\":" << SerializeConfigJson(c)
        << ",\"telemetry\":{"
        << "\"hookInstalled\":" << (g_tapActive.load(std::memory_order_acquire) ? "true" : "false")
        << ",\"exclusiveActive\":false"

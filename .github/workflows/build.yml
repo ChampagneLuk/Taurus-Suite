@@ -31,18 +31,38 @@ jobs:
         with:
           arch: x64
 
-      - name: Verify PowerShell installers syntax
+      - name: Verify PowerShell installers encoding (no BOM / ASCII) and syntax
         shell: pwsh
         run: |
           foreach ($f in @("install.ps1", "web-install.ps1", "uninstall.ps1")) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f))
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+              Write-Error "$f contains a UTF-8 BOM (breaks irm | iex in Windows PowerShell 5.1)"
+              exit 1
+            }
+            $rawText = [System.Text.Encoding]::UTF8.GetString($bytes)
+            if ($rawText -match "[^\x00-\x7F]") {
+              Write-Error "$f contains non-ASCII characters (unsafe for PowerShell 5.1 irm | iex)"
+              exit 1
+            }
             $tokens = $null; $errs = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs)
             if ($errs.Count -gt 0) {
-              $errs | ForEach-Object { Write-Error "$f`: $_" }
+              $errs | ForEach-Object { Write-Error "$f (ParseFile): $_" }
+              exit 1
+            }
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($rawText, [ref]$tokens, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error "$f (ParseInput): $_" }
+              exit 1
+            }
+            $firstStmt = $ast.EndBlock.Statements | Select-Object -First 1
+            if ($firstStmt -and $firstStmt.Extent.Text.TrimStart().StartsWith("#")) {
+              Write-Error "$f line 1 comment parsed as command: $($firstStmt.Extent.Text)"
               exit 1
             }
           }
-          Write-Host "PowerShell installer syntax check PASSED"
+          Write-Host "PowerShell installer encoding & syntax check PASSED"
 
       - name: Bundle Spicetify extension & verify JS syntax + unit tests
         run: |
@@ -65,7 +85,9 @@ jobs:
           build\test_lossless.exe
 
       - name: Run Python helper unit tests
-        run: python scripts/soulseek_helper.py --self-test
+        run: |
+          python scripts/soulseek_helper.py --self-test
+          python tests/test_motion_resolver.py
 
       - name: Package Full Windows Suite archive (taurus-suite-win64.zip)
         shell: pwsh
@@ -109,6 +131,7 @@ jobs:
           node tests/test_js.mjs
           python3 scripts/gen_hrir.py
           python3 scripts/soulseek_helper.py --self-test
+          python3 tests/test_motion_resolver.py
 
       - name: Build Universal macOS 14.2+ CoreAudio Daemon & run native C++ DSP tests
         run: bash macos/build_macos.sh

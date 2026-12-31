@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Taurus Suite v4.1 — 1-Line Full macOS (14.2+ Apple Silicon & Intel) Installer
+# Taurus Suite v4.1 - 1-Line Full macOS (14.2+ Apple Silicon & Intel) Installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.sh | bash
 set -euo pipefail
 
@@ -10,7 +10,7 @@ LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
 PLIST_PATH="$LAUNCH_AGENTS/com.taurus.suite.daemon.plist"
 
 echo "=================================================================="
-echo "  Taurus Suite v4.1 — Native macOS CoreAudio + Lossless Installer "
+echo "  Taurus Suite v4.1 - Native macOS CoreAudio + Lossless Installer "
 echo "=================================================================="
 
 if [ "$(uname -s)" != "Darwin" ]; then

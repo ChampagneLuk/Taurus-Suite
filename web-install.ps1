@@ -1,4 +1,4 @@
-﻿# Taurus Suite v4.1 — 1-Line Full Windows Suite Installer (Auto-installs Spicetify + Marketplace if missing)
+# Taurus Suite v4.1 - 1-Line Full Windows Suite Installer (Auto-installs Spicetify + Marketplace if missing)
 # Usage: irm https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-install.ps1 | iex
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -11,7 +11,7 @@ $SpotifyPrefs = Join-Path $SpotifyDir "prefs"
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Taurus Suite v4.1 — Full Windows WASAPI + Lossless Setup  " -ForegroundColor Cyan
+Write-Host "  Taurus Suite v4.1 - Full Windows WASAPI + Lossless Setup  " -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
