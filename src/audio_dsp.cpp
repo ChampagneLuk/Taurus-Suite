@@ -1922,9 +1922,9 @@ bool TaurusDspChain::ProcessSubBlock(float* interleaved, uint32_t frames, uint32
         wasStftActive_ = false;
     }
 
-    // WSOLA Real-Time Pitch Shifter (timeStretchPreservePitch gated on active Lossless playback!)
+    // WSOLA Real-Time Pitch Shifter (gated on pitchEnabled; timeStretchPreservePitch also requires active Lossless!)
     float effPitchSt = cfg.pitchEnabled ? cfg.pitchSemitones : 0.0f;
-    if (cfg.timeStretchPreservePitch && IsLosslessPlayingForDsp() && std::fabs(cfg.losslessSpeed - 1.0f) > 0.005f) {
+    if (cfg.pitchEnabled && cfg.timeStretchPreservePitch && IsLosslessPlayingForDsp() && std::fabs(cfg.losslessSpeed - 1.0f) > 0.005f) {
         effPitchSt += static_cast<float>(-12.0 * std::log2(static_cast<double>(cfg.losslessSpeed)));
         effPitchSt = std::max(-12.0f, std::min(12.0f, effPitchSt));
     }

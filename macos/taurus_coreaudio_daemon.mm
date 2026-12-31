@@ -550,7 +550,6 @@ bool ApplyJsonPatch(const std::string& body, bool persist) {
     if (!ParseJsonObject(body, root)) return false;
     bool preloadIr = false;
     std::string irToPreload;
-    float newLosslessSpeed = -1.0f;
 
     TaurusAudioConfig updated = g_config.Update([&](TaurusAudioConfig& c) {
         bool b = false; double d = 0.0; std::string s;
@@ -629,10 +628,7 @@ bool ApplyJsonPatch(const std::string& body, bool persist) {
         if (GetNum(root, "stemOther", d)) c.stemOther = static_cast<float>(d);
         if (GetBool(root, "pitchEnabled", b)) c.pitchEnabled = b;
         if (GetNum(root, "pitchSemitones", d)) c.pitchSemitones = static_cast<float>(d);
-        if (GetNum(root, "losslessSpeed", d)) {
-            c.losslessSpeed = static_cast<float>(d);
-            newLosslessSpeed = c.losslessSpeed;
-        }
+        if (GetNum(root, "losslessSpeed", d)) c.losslessSpeed = static_cast<float>(d);
         if (GetBool(root, "timeStretchPreservePitch", b)) c.timeStretchPreservePitch = b;
         if (GetBool(root, "nightModeEnabled", b)) c.nightModeEnabled = b;
         if (GetNum(root, "nightModeAmount", d)) c.nightModeAmount = static_cast<float>(d);
@@ -691,7 +687,7 @@ bool ApplyJsonPatch(const std::string& body, bool persist) {
         }
     });
 
-    if (newLosslessSpeed > 0.0f) SetLosslessSpeed(updated.losslessSpeed);
+    SetLosslessSpeed((updated.masterEnabled && updated.pitchEnabled) ? updated.losslessSpeed : 1.0f);
     if (!irToPreload.empty()) {
         uint32_t sr = g_sampleRate.load(std::memory_order_relaxed);
         PreloadConvolverIr(irToPreload, sr >= 8000 ? static_cast<double>(sr) : 48000.0);

@@ -284,6 +284,37 @@ int main() {
         }
     }
 
+    // 8. Regression: leftover losslessSpeed != 1.0 with pitchEnabled == false must NOT engage WSOLA pitch shifting
+    {
+        TaurusDspChain chainTest, chainRef;
+        chainTest.Configure(44100.0);
+        chainRef.Configure(44100.0);
+        SetLosslessPlayingForDsp(true);
+        TaurusAudioConfig cfgTest, cfgRef;
+        cfgTest.masterEnabled = true; cfgTest.reverbEnabled = false; cfgTest.smoothFadeEnabled = false;
+        cfgTest.pitchEnabled = false; cfgTest.pitchSemitones = 3.0f;
+        cfgTest.losslessSpeed = 1.22f; cfgTest.timeStretchPreservePitch = true;
+        cfgTest.generation = 13;
+        cfgRef = cfgTest;
+        cfgRef.pitchSemitones = 0.0f; cfgRef.losslessSpeed = 1.0f; cfgRef.timeStretchPreservePitch = false;
+        std::vector<float> buf(2048 * 2), ref(2048 * 2);
+        for (int i = 0; i < 2048; ++i) {
+            float s = 0.4f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 44100.0f);
+            buf[2 * i] = buf[2 * i + 1] = s;
+            ref[2 * i] = ref[2 * i + 1] = s;
+        }
+        chainTest.ProcessInterleaved(buf.data(), 2048, 2, cfgTest, false);
+        chainRef.ProcessInterleaved(ref.data(), 2048, 2, cfgRef, false);
+        SetLosslessPlayingForDsp(false);
+        float maxDiff = 0.0f;
+        for (size_t i = 0; i < buf.size(); ++i) maxDiff = std::max(maxDiff, std::fabs(buf[i] - ref[i]));
+        std::printf("Pitch-disabled losslessSpeed bypass check: maxDiff=%.6f (expected 0.0)\n", maxDiff);
+        if (maxDiff > 1e-6f) {
+            std::fprintf(stderr, "FAIL: pitchEnabled=false altered audio when losslessSpeed=1.22\n");
+            return 1;
+        }
+    }
+
     std::printf("ALL TAURUS SUITE v4.0 DSP TESTS PASSED\n");
     return 0;
 }

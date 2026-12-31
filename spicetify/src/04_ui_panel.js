@@ -357,16 +357,16 @@
       cVoc.appendChild(bDem); body.appendChild(cVoc);
 
       const cPit = document.createElement("div"); cPit.className = "ts-card";
-      cPit.appendChild(makeOptRow("WSOLA Musical Transposer & Time-Stretch", "±12 st pitch shift · 432/444 Hz · Pitch-preserved speed", c.pitchEnabled, (v) => pushConfig({ pitchEnabled: v }), "ts-sw-pitch"));
+      cPit.appendChild(makeOptRow("WSOLA Musical Transposer & Time-Stretch", "±12 st pitch shift · 432/444 Hz · Pitch-preserved speed", c.pitchEnabled, (v) => pushConfig(v ? { pitchEnabled: true } : { pitchEnabled: false, losslessSpeed: 1.0, timeStretchPreservePitch: false }), "ts-sw-pitch"));
       const pBtns = document.createElement("div"); pBtns.className = "ts-grid5";
       [["440 Hz", 0, 1.0], ["432 Hz", -0.32, 1.0], ["444 Hz", 0.16, 1.0], ["Slowed", -2.0, 0.85], ["Nightcore", 3.0, 1.22]].forEach(([lbl, st, sp]) => {
         const b = document.createElement("button"); b.className = "ts-pill"; b.style.textAlign = "center"; b.textContent = lbl;
-        b.onclick = () => pushConfig({ pitchEnabled: st !== 0, pitchSemitones: st, losslessSpeed: sp, timeStretchPreservePitch: false }); pBtns.appendChild(b);
+        b.onclick = () => pushConfig({ pitchEnabled: st !== 0 || Math.abs(sp - 1.0) > 0.005, pitchSemitones: st, losslessSpeed: sp, timeStretchPreservePitch: false }); pBtns.appendChild(b);
       });
       cPit.append(pBtns,
         makeOptRow("Preserve Pitch during Speed Change (Time-Stretch)", "Changes tempo 0.5x–1.5x on FLAC without altering musical key", c.timeStretchPreservePitch, (v) => pushConfig({ timeStretchPreservePitch: v })),
-        makeSlider("Pitch (Semitones)", Number(c.pitchSemitones ?? 0).toFixed(2), -12, 12, 0.05, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(2)} st`, (v) => { const on = Math.abs(v) > 0.01; setToggleVisual("ts-sw-pitch", on); pushConfig({ pitchSemitones: v, pitchEnabled: on }, false); }),
-        makeSlider("Playback Speed (FLAC)", Number(c.losslessSpeed ?? 1).toFixed(2), 0.5, 2.0, 0.02, (v) => `${Number(v).toFixed(2)}x`, (v) => pushConfig({ losslessSpeed: v }, false))
+        makeSlider("Pitch (Semitones)", Number(c.pitchSemitones ?? 0).toFixed(2), -12, 12, 0.05, (v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(2)} st`, (v) => { const on = Math.abs(v) > 0.01 || Math.abs((state.config.losslessSpeed ?? 1) - 1) > 0.005; setToggleVisual("ts-sw-pitch", on); pushConfig({ pitchSemitones: v, pitchEnabled: on }, false); }),
+        makeSlider("Playback Speed (FLAC)", Number(c.losslessSpeed ?? 1).toFixed(2), 0.5, 2.0, 0.02, (v) => `${Number(v).toFixed(2)}x`, (v) => { const on = Math.abs(v - 1.0) > 0.005 || Math.abs(state.config.pitchSemitones ?? 0) > 0.01; setToggleVisual("ts-sw-pitch", on); pushConfig({ losslessSpeed: v, pitchEnabled: on }, false); })
       );
       body.appendChild(cPit);
 
@@ -762,7 +762,7 @@
             } else if (["alac", "opus", "mp3", "wav"].includes(a)) {
               res = await safeFetchJson(`${SLSK_API}/lossless/convert`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, format: a }) });
             } else if (a === "slowed" || a === "fx") {
-              res = await safeFetchJson(`${SLSK_API}/lossless/render-fx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, speed: a === "slowed" ? 0.85 : c.losslessSpeed, reverb: a === "slowed" ? true : c.reverbEnabled, karaoke: c.vocalEnabled && c.vocalLevel < 40, bassDb: c.bassEnabled ? c.bassGainDb : 0, peqBands: c.peqEnabled ? c.peqBands : [], format: "flac" }) });
+              res = await safeFetchJson(`${SLSK_API}/lossless/render-fx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: f.name, speed: a === "slowed" ? 0.85 : (c.pitchEnabled ? c.losslessSpeed : 1.0), reverb: a === "slowed" ? true : c.reverbEnabled, karaoke: c.vocalEnabled && c.vocalLevel < 40, bassDb: c.bassEnabled ? c.bassGainDb : 0, peqBands: c.peqEnabled ? c.peqBands : [], format: "flac" }) });
             }
             const ok = Boolean(res.ok && res.data?.ok);
             Spicetify.showNotification?.(ok ? `Done: ${res.data.file} (in TaurusReverb\\exports)` : (res.data?.error || "Failed"), !ok);

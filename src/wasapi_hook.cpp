@@ -509,7 +509,8 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
             bool tailAlive = false;
 
             if (ch >= 1 && ch <= 8) {
-                SetLosslessSpeed(cfg.losslessSpeed);
+                // Only engage FLAC varispeed when Master DSP and Pitch/Time-Stretch are both enabled.
+                SetLosslessSpeed((cfg.masterEnabled && cfg.pitchEnabled) ? cfg.losslessSpeed : 1.0f);
                 const bool canClearSilent = (safeFrames == numFrames);
 
                 if (slot->fmt.isFloat && slot->fmt.bitsPerSample == 32) {

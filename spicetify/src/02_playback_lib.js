@@ -835,7 +835,7 @@
           rampCount++;
           const nextSp = Math.min(1.0, Number(((state.config.losslessSpeed || 0.75) + rampStep).toFixed(2)));
           if (nextSp > (state.config.losslessSpeed || 0.75)) {
-            pushConfig({ losslessSpeed: nextSp, timeStretchPreservePitch: true }, false);
+            pushConfig({ losslessSpeed: nextSp, pitchEnabled: nextSp < 0.995, timeStretchPreservePitch: true }, false);
             Spicetify.showNotification?.(`Speed-Ramp Loop #${rampCount}: ${Math.round(nextSp * 100)}%`);
           }
         }

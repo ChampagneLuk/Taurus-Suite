@@ -614,7 +614,7 @@ std::string SerializePipelineJson(const TaurusAudioConfig& c) {
                   : ("Spotify WASAPI " + std::to_string(t.bitsPerSample) + "-bit/" + std::to_string(t.sampleRate) + "Hz")});
     stages.push_back({"STFT Vocal / 4-Stem", c.masterEnabled && (c.vocalEnabled || c.stemsEnabled),
         c.stemsEnabled ? "4-Stem Spectral Mixer" : (c.vocalEnabled ? "STFT Vocal Control" : "Bypass")});
-    stages.push_back({"WSOLA Pitch / Stretch", c.masterEnabled && (c.pitchEnabled || (c.timeStretchPreservePitch && ls.active && std::abs(c.losslessSpeed - 1.0f) > 0.01f)),
+    stages.push_back({"WSOLA Pitch / Stretch", c.masterEnabled && c.pitchEnabled && (std::abs(c.pitchSemitones) > 0.01f || (ls.active && std::abs(c.losslessSpeed - 1.0f) > 0.01f)),
         FormatFixedStr(c.pitchSemitones, 2) + " st"});
     stages.push_back({"15-Band Graphic EQ", c.masterEnabled && c.eqEnabled, c.eqEnabled ? "Active" : "Bypass"});
     stages.push_back({"10-Band AutoEQ / REW PEQ", c.masterEnabled && c.peqEnabled,

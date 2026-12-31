@@ -158,8 +158,11 @@ $HasBackup = Test-Path (Join-Path $env:APPDATA "spicetify\Backup\xpui.spa")
 if ($HasBackup) {
     $applyCode = Invoke-SpicetifySafe @("apply") -IgnoreError
     if ($applyCode -ne 0) {
-        Write-Host "    spicetify apply needed fresh backup; running spicetify backup apply..."
-        Invoke-SpicetifySafe @("backup", "apply") | Out-Null
+        Write-Host "    spicetify apply needed fresh backup; running spicetify restore backup apply..."
+        $rbCode = Invoke-SpicetifySafe @("restore", "backup", "apply") -IgnoreError
+        if ($rbCode -ne 0) {
+            Invoke-SpicetifySafe @("backup", "apply") | Out-Null
+        }
     }
 } else {
     Invoke-SpicetifySafe @("backup", "apply") | Out-Null
