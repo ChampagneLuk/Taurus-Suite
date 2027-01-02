@@ -127,6 +127,8 @@
     let consecutiveSkips = 0, lastAutoSkipMs = 0;
     let lastHarmonicSig = "", lastHarmonicFirst = "", lastHarmonicEdges = new Set();
     let lastShuffleSig = "", lastContextUri = "";
+    const prefetchedFlacUris = new Set();
+    let prefetchFlacTimer = null;
 
     function loadHotCues() {
         try { return JSON.parse(LocalStorage.get(HOTCUE_KEY) || "{}") || {}; } catch { return {}; }
@@ -228,11 +230,21 @@
         { id: "losslessSpeed", type: "number", label: "FLAC Varispeed (0.5x .. 2.0x)", min: 0.5, max: 2.0, step: 0.02, default: 1.0 },
         { id: "timeStretchPreservePitch", type: "toggle", label: "Preserve Pitch during FLAC Speed Change", default: false },
 
-        { id: "sec_lossless", type: "section", label: "Auto-Lossless FLAC, Recording & Web Jam" },
+        { id: "sec_lossless", type: "section", label: "Auto-Lossless FLAC, Soulseek & Recording" },
         { id: "autoLossless", type: "toggle", label: "Auto-Lossless Local FLAC Replacement", description: "Automatically replaces Spotify audio with matching FLAC/WAV in %APPDATA%\\TaurusReverb\\lossless", default: true },
+        { id: "autoDownloadFlac", type: "toggle", label: "Auto-Download Missing FLAC (Current Track)", description: "Automatically downloads missing FLAC via Soulseek when a song starts and auto-anchors it", default: false },
+        { id: "predictiveQueueCache", type: "toggle", label: "Pre-Download Next 2 Queue Tracks (Predictive Cache)", description: "Automatically pre-downloads the next 2 upcoming songs in your queue via Soulseek", default: false },
+        { id: "rejectFakeFlac", type: "toggle", label: "Reject Fake / Transcoded FLAC (Spectral Check)", description: "Rejects upscaled MP3-to-FLAC files with sharp frequency cutoffs", default: true },
+        { id: "slskMaxGb", type: "number", label: "Soulseek Download Quota (GB, 0 = Unlimited)", min: 0, max: 500, step: 5, default: 0 },
+        { id: "slskUser", type: "text", label: "Soulseek Username", placeholder: "Your Soulseek username", default: "" },
+        { id: "slskPass", type: "secret", label: "Soulseek Password", placeholder: "Encrypted via Windows DPAPI (auto-cleared after Save)", default: "" },
+        { id: "btnSlskLogin", type: "button", label: "Sign In / Save Soulseek Credentials" },
+        { id: "btnSlskLogout", type: "button", label: "Sign Out Soulseek" },
+        { id: "btnDownloadFlac", type: "button", label: "Download Current Track FLAC Now (Soulseek)" },
+        { id: "btnPrefetchNext2", type: "button", label: "Pre-Download Next 2 Queue Tracks Now" },
+        { id: "btnQueueClear", type: "button", label: "Clear Soulseek Download Queue" },
         { id: "btnAnchorFlac", type: "button", label: "Anchor Local FLAC for Current Track" },
         { id: "btnStopFlac", type: "button", label: "Detach Active Local FLAC" },
-        { id: "btnDownloadFlac", type: "button", label: "Download Current Track FLAC (Soulseek Helper)" },
         { id: "btnAbxCycle", type: "button", label: "Cycle Blind ABX Mode (Auto / Original / FLAC)" },
         { id: "btnRecToggle", type: "button", label: "Start / Stop 24-Bit WAV Recording (Post-DSP)" },
         { id: "btnChopLoop", type: "button", label: "Capture 8-Bar Zero-Crossing WAV Loop" },
@@ -313,6 +325,10 @@
         const payload = {
             ver: patchVer,
             autoLossless: Boolean(s.autoLossless),
+            autoDownloadFlac: Boolean(s.autoDownloadFlac),
+            predictiveQueueCache: Boolean(s.predictiveQueueCache),
+            rejectFakeFlac: Boolean(s.rejectFakeFlac),
+            slskMaxGb: Math.max(0, Number(s.slskMaxGb || 0)),
             masterEnabled: Boolean(s.masterEnabled),
             reverbEnabled: Boolean(s.reverbEnabled),
             reverbPreset: Number(s.reverbPreset || 0),
@@ -483,6 +499,60 @@
         if (!a || !b) return 6;
         const d = Math.abs(a.num - b.num);
         return Math.min(d, 12 - d) + (a.mode === b.mode ? 0 : 0.7);
+    }
+
+    function getUpcomingQueueMeta(count = 2) {
+        const curUri = getTrackInfo()?.uri || "";
+        const raw = Player.data?.nextItems || M.Queue?.nextTracks || [];
+        const seen = new Set();
+        const out = [];
+        for (const x of raw) {
+            const ct = x?.contextTrack || x || {};
+            const meta = ct.metadata || x?.metadata || {};
+            const uri = String(ct.uri || x?.uri || "");
+            if (!uri.startsWith("spotify:track:") || uri === curUri || seen.has(uri)) continue;
+            seen.add(uri);
+            const title = String(x?.name || meta.title || "");
+            const artist = Array.isArray(x?.artists)
+                ? x.artists.map((a) => (typeof a === "string" ? a : (a?.name || ""))).filter(Boolean)[0] || ""
+                : String(meta.artist_name || x?.artists || "").split(",")[0].trim();
+            const durMs = typeof x?.duration === "number"
+                ? x.duration
+                : Number(x?.duration?.milliseconds ?? meta.duration ?? 0);
+            if (title) {
+                out.push({ uri, artist, title, durationSec: Math.max(0, Math.round(durMs / 1000)) });
+            }
+            if (out.length >= count) break;
+        }
+        return out;
+    }
+
+    function runPredictiveFlacPrefetch(force = false) {
+        if (!force && !settings.get("predictiveQueueCache")) return 0;
+        const upcoming = getUpcomingQueueMeta(2);
+        const toQueue = upcoming.filter((t) => force || !prefetchedFlacUris.has(t.uri));
+        if (!toQueue.length) return 0;
+        for (const t of toQueue) {
+            prefetchedFlacUris.add(t.uri);
+            if (prefetchedFlacUris.size > 300) {
+                const first = prefetchedFlacUris.values().next().value;
+                if (first) prefetchedFlacUris.delete(first);
+            }
+        }
+        sendDllCommand("slsk_prefetch", {
+            maxGb: Math.max(0, Number(settings.get("slskMaxGb") || 0)),
+            tracks: toQueue.map(({ artist, title, durationSec }) => ({ artist, title, durationSec })),
+        });
+        return toQueue.length;
+    }
+
+    function schedulePredictiveFlacPrefetch() {
+        if (prefetchFlacTimer) { clearTimeout(prefetchFlacTimer); prefetchFlacTimer = null; }
+        if (!settings.get("predictiveQueueCache")) return;
+        prefetchFlacTimer = setTimeout(() => {
+            prefetchFlacTimer = null;
+            runPredictiveFlacPrefetch(false);
+        }, 1800);
     }
 
     function getQueueTrackUris() {
@@ -668,6 +738,15 @@
             try { settings.set("harmonicQueueSortEnabled", false); } finally { suppressSettingPush = false; }
             runTrueShuffle(true);
             return;
+        } else if (id === "slskUser" || id === "slskPass") {
+            return; // Credentials are only sent when clicking "Sign In / Save Soulseek Credentials".
+        } else if (id === "predictiveQueueCache") {
+            pushDspStateToDll();
+            if (value) {
+                const n = runPredictiveFlacPrefetch(true);
+                if (n > 0) showNotification(`Taurus: pre-downloading next ${n} queue track(s) in FLAC`);
+            }
+            return;
         } else if (id === "sleepMinutes") {
             syncSleepTimer(value);
             return;
@@ -693,15 +772,39 @@
         } else if (id === "btnStopFlac") {
             sendDllCommand("lossless_stop");
             showNotification("Taurus: detached local FLAC");
+        } else if (id === "btnSlskLogin") {
+            const u = String(settings.get("slskUser") || "").trim();
+            const p = String(settings.get("slskPass") || "");
+            if (!u || !p) { showNotification("Enter both Soulseek username and password first", true); return; }
+            sendDllCommand("slsk_login", { username: u, password: p });
+            // Clear plaintext password from Mystify settings immediately; helper encrypts it via Windows DPAPI.
+            suppressSettingPush = true;
+            try { settings.set("slskPass", ""); } finally { suppressSettingPush = false; }
+            setTimeout(() => {
+                // Scrub password from taurus_cmd once avrt.dll has consumed it
+                LocalStorage.set("taurus_cmd", JSON.stringify({ seq: cmdSeq, type: "noop" }));
+            }, 3500);
+            showNotification(`Taurus Soulseek: saving DPAPI-encrypted credentials for ${u}...`);
+        } else if (id === "btnSlskLogout") {
+            sendDllCommand("slsk_logout");
+            suppressSettingPush = true;
+            try { settings.set("slskPass", ""); } finally { suppressSettingPush = false; }
+            showNotification("Taurus Soulseek: signed out");
         } else if (id === "btnDownloadFlac") {
             if (!tr?.title) { showNotification("Play a track first to download FLAC", true); return; }
             sendDllCommand("slsk_download", {
                 artist: tr.artist.split(",")[0].trim(),
                 title: tr.title,
-                album: tr.album,
                 durationSec: Math.round(tr.durationMs / 1000),
+                hintSec: Math.round(tr.positionMs / 1000),
             });
             showNotification(`Taurus Soulseek: queued FLAC download for ${tr.title}`);
+        } else if (id === "btnPrefetchNext2") {
+            const n = runPredictiveFlacPrefetch(true);
+            showNotification(n > 0 ? `Taurus Soulseek: pre-downloading next ${n} queue track(s)` : "No upcoming tracks in queue to pre-download", n === 0);
+        } else if (id === "btnQueueClear") {
+            sendDllCommand("slsk_queue_clear");
+            showNotification("Taurus Soulseek: cleared download queue");
         } else if (id === "btnAbxCycle") {
             sendDllCommand("abx_cycle");
             showNotification("Taurus: cycled Blind ABX mode (Normal -> Dry -> Lossless)");
@@ -756,10 +859,12 @@
             }
         }
         pushTrackToDll();
+        schedulePredictiveFlacPrefetch();
     });
 
     Player.addEventListener("onplaypause", () => {
         pushTrackToDll();
+        schedulePredictiveFlacPrefetch();
     });
 
     Player.addEventListener("onprogress", (ev) => {

@@ -1434,7 +1434,13 @@ std::string g_mystifyTrackArtist;
 std::string g_mystifyTrackAlbum;
 double g_mystifyTrackDurSec = 0.0;
 double g_mystifyTrackPosSec = 0.0;
+bool g_mystifyTrackIsPlaying = false;
+std::string g_mystifyHandledFlacUri;
 bool g_mystifyAutoLossless = true;
+bool g_mystifyAutoDownloadFlac = false;
+bool g_mystifyPredictiveCache = false;
+bool g_mystifyRejectFakeFlac = true;
+double g_mystifySlskMaxGb = 0.0;
 
 std::string NormalizeMatchTokens(const std::string& s, std::vector<std::string>& outTokens) {
     outTokens.clear();
@@ -1551,8 +1557,37 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
 
     std::lock_guard<std::mutex> lk(g_mystifyBridgeLock);
 
+    auto triggerCurrentTrackAutoFlac = [&]() {
+        if (!g_mystifyTrackIsPlaying || g_mystifyTrackTitle.empty() || g_mystifyTrackUri.empty()) return;
+        if (g_mystifyTrackUri == g_mystifyHandledFlacUri) return;
+        std::string matched = MatchLocalLosslessFile(g_mystifyTrackArtist, g_mystifyTrackTitle, g_mystifyTrackDurSec);
+        if (!matched.empty()) {
+            g_mystifyHandledFlacUri = g_mystifyTrackUri;
+            if (g_mystifyAutoLossless) {
+                LogPrintf("Mystify bridge: auto-anchoring local lossless '%s'", matched.c_str());
+                StartLosslessAnchor(matched, g_mystifyTrackPosSec);
+            }
+        } else if (g_mystifyAutoDownloadFlac) {
+            g_mystifyHandledFlacUri = g_mystifyTrackUri;
+            std::string leadA = g_mystifyTrackArtist;
+            size_t cpos = leadA.find(',');
+            if (cpos != std::string::npos) leadA.resize(cpos);
+            while (!leadA.empty() && (leadA.back() == ' ' || leadA.back() == '\t')) leadA.pop_back();
+            std::ostringstream os;
+            os.imbue(std::locale::classic());
+            os << "{\"artist\":\"" << JsonEscape(leadA)
+               << "\",\"title\":\"" << JsonEscape(g_mystifyTrackTitle)
+               << "\",\"durationSec\":" << static_cast<int>(std::lround(g_mystifyTrackDurSec))
+               << ",\"hintSec\":" << SafeNum(g_mystifyTrackPosSec)
+               << ",\"autoAttach\":" << (g_mystifyAutoLossless ? "true" : "false") << "}";
+            LogPrintf("Mystify bridge: auto-downloading FLAC for '%s - %s'", leadA.c_str(), g_mystifyTrackTitle.c_str());
+            PostToLocalHelperAsync(L"/slsk/download", os.str());
+        }
+    };
+
     // 1. DSP configuration patch
     std::string patchStr;
+    bool autoDlJustEnabled = false;
     if (GetStr(root, "taurus_dsp_patch", patchStr) && !patchStr.empty()) {
         JsonVal pj;
         if (ParseJsonObject(patchStr, pj)) {
@@ -1560,6 +1595,22 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
             GetNum(pj, "ver", ver);
             bool autoLl = g_mystifyAutoLossless;
             if (GetBool(pj, "autoLossless", autoLl)) g_mystifyAutoLossless = autoLl;
+            bool autoDl = g_mystifyAutoDownloadFlac;
+            if (GetBool(pj, "autoDownloadFlac", autoDl)) {
+                if (autoDl && !g_mystifyAutoDownloadFlac && !initialLoad) autoDlJustEnabled = true;
+                g_mystifyAutoDownloadFlac = autoDl;
+            }
+            bool predCache = g_mystifyPredictiveCache;
+            if (GetBool(pj, "predictiveQueueCache", predCache)) g_mystifyPredictiveCache = predCache;
+            double maxGb = g_mystifySlskMaxGb;
+            if (GetNum(pj, "slskMaxGb", maxGb) && maxGb >= 0.0) g_mystifySlskMaxGb = maxGb;
+            bool rejectFake = g_mystifyRejectFakeFlac;
+            if (GetBool(pj, "rejectFakeFlac", rejectFake) && rejectFake != g_mystifyRejectFakeFlac) {
+                g_mystifyRejectFakeFlac = rejectFake;
+                if (!initialLoad) {
+                    PostToLocalHelperAsync(L"/slsk/options", rejectFake ? "{\"rejectFakeFlac\":true}" : "{\"rejectFakeFlac\":false}");
+                }
+            }
             if (ver > 0.0 && ver != g_mystifyPatchVer) {
                 g_mystifyPatchVer = ver;
                 ApplyJsonPatch(patchStr, cfg, !initialLoad);
@@ -1628,19 +1679,21 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
                 g_mystifyTrackAlbum = album;
                 g_mystifyTrackDurSec = durMs / 1000.0;
                 g_mystifyTrackPosSec = posMs / 1000.0;
+                g_mystifyTrackIsPlaying = isPlaying;
 
                 if (trackChanged && !initialLoad) {
                     StopLossless();
-                    if (g_mystifyAutoLossless && isPlaying && !title.empty()) {
-                        std::string matched = MatchLocalLosslessFile(artist, title, durMs / 1000.0);
-                        if (!matched.empty()) {
-                            LogPrintf("Mystify bridge: auto-anchoring local lossless '%s'", matched.c_str());
-                            StartLosslessAnchor(matched, posMs / 1000.0);
-                        }
-                    }
+                    g_mystifyHandledFlacUri.clear();
+                }
+                if (!initialLoad) {
+                    triggerCurrentTrackAutoFlac();
                 }
             }
         }
+    }
+    if (autoDlJustEnabled) {
+        g_mystifyHandledFlacUri.clear();
+        triggerCurrentTrackAutoFlac();
     }
 
     // 4. One-shot commands (never replay stale commands from disk on initial startup load!)
@@ -1682,20 +1735,64 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
                     StopLossless();
                 } else if (type == "abx_cycle") {
                     SetLosslessAbxMode((GetLosslessAbxMode() + 1) % 3);
+                } else if (type == "slsk_login") {
+                    std::string u, p;
+                    GetStr(cj, "username", u);
+                    GetStr(cj, "password", p);
+                    if (!u.empty() && !p.empty()) {
+                        std::ostringstream os;
+                        os << "{\"username\":\"" << JsonEscape(u) << "\",\"password\":\"" << JsonEscape(p) << "\"}";
+                        PostToLocalHelperAsync(L"/slsk/account", os.str());
+                    }
+                } else if (type == "slsk_logout") {
+                    PostToLocalHelperAsync(L"/slsk/logout", "{}");
+                } else if (type == "slsk_queue_clear") {
+                    PostToLocalHelperAsync(L"/slsk/queue/clear", "{}");
+                } else if (type == "slsk_prefetch") {
+                    double maxGb = g_mystifySlskMaxGb;
+                    GetNum(cj, "maxGb", maxGb);
+                    const JsonVal* arr = cj.Get("tracks");
+                    if (arr && arr->type == JsonVal::Array && !arr->arr.empty()) {
+                        std::ostringstream os;
+                        os.imbue(std::locale::classic());
+                        os << "{\"maxGb\":" << SafeNum(maxGb) << ",\"tracks\":[";
+                        int added = 0;
+                        for (const auto& item : arr->arr) {
+                            if (item.type != JsonVal::Object) continue;
+                            std::string a, t; double dur = 0.0;
+                            GetStr(item, "artist", a);
+                            GetStr(item, "title", t);
+                            GetNum(item, "durationSec", dur);
+                            if (t.empty()) continue;
+                            if (!MatchLocalLosslessFile(a, t, dur).empty()) continue;
+                            if (added > 0) os << ",";
+                            os << "{\"artist\":\"" << JsonEscape(a)
+                               << "\",\"title\":\"" << JsonEscape(t)
+                               << "\",\"durationSec\":" << static_cast<int>(std::lround(dur)) << "}";
+                            if (++added >= 5) break;
+                        }
+                        os << "]}";
+                        if (added > 0) {
+                            LogPrintf("Mystify bridge: prefetching %d upcoming queue track(s) via Soulseek", added);
+                            PostToLocalHelperAsync(L"/slsk/queue", os.str());
+                        }
+                    }
                 } else if (type == "slsk_download") {
-                    std::string a = g_mystifyTrackArtist, t = g_mystifyTrackTitle, al = g_mystifyTrackAlbum;
+                    std::string a = g_mystifyTrackArtist, t = g_mystifyTrackTitle;
                     double dur = g_mystifyTrackDurSec;
+                    double hint = g_mystifyTrackPosSec;
                     GetStr(cj, "artist", a);
                     GetStr(cj, "title", t);
-                    GetStr(cj, "album", al);
                     GetNum(cj, "durationSec", dur);
+                    GetNum(cj, "hintSec", hint);
                     if (!t.empty()) {
                         std::ostringstream os;
                         os.imbue(std::locale::classic());
                         os << "{\"artist\":\"" << JsonEscape(a)
                            << "\",\"title\":\"" << JsonEscape(t)
-                           << "\",\"album\":\"" << JsonEscape(al)
-                           << "\",\"durationSec\":" << static_cast<int>(std::lround(dur)) << "}";
+                           << "\",\"durationSec\":" << static_cast<int>(std::lround(dur))
+                           << ",\"hintSec\":" << SafeNum(hint)
+                           << ",\"autoAttach\":" << (g_mystifyAutoLossless ? "true" : "false") << "}";
                         PostToLocalHelperAsync(L"/slsk/download", os.str());
                     }
                 } else if (type == "reset_dsp") {

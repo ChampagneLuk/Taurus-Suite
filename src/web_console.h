@@ -359,10 +359,63 @@ function render(){
       rRow.appendChild(b);
     });
     cRec.appendChild(rRow);
-    if(SLSK_ST){
-      cRec.innerHTML += `<div class="meta">Soulseek Helper: ${SLSK_ST.configured?"Signed in as "+esc(SLSK_ST.username):"Not signed in"} · Job: ${esc(SLSK_ST.job?.state||"idle")} ${esc(SLSK_ST.job?.detail||"")}</div>`;
-    }
     g.appendChild(cRec);
+
+    const cSl = document.createElement("div"); cSl.className="card"; cSl.style.gridColumn="1/-1";
+    cSl.innerHTML="<h2>Soulseek FLAC Downloader &amp; Credentials (Windows DPAPI)</h2>";
+    if(!SLSK_ST){
+      cSl.innerHTML += '<div class="meta">Soulseek helper (:49733) offline or starting...</div>';
+    } else {
+      const q = SLSK_ST.queue||{}, j = SLSK_ST.job||{};
+      const stLine = document.createElement("div"); stLine.className="meta";
+      stLine.innerHTML = `Account: <b>${SLSK_ST.configured?esc(SLSK_ST.username)+" (DPAPI encrypted)":"Not signed in"}</b> · Job: <b>${esc(j.state||"idle")}</b> ${j.track?"("+esc(j.track)+")":""} ${j.progress?Math.round(j.progress)+"%":""} ${esc(j.detail||j.error||"")}<br/>Queue: ${q.remaining||0} remaining · ${q.completed||0} done · ${q.failed||0} failed · Disk: ${Number(q.diskFreeGb||0).toFixed(1)} GB free`;
+      cSl.appendChild(stLine);
+      if(!SLSK_ST.configured){
+        const fRow = document.createElement("div"); fRow.className="row"; fRow.style.flexWrap="wrap";
+        const iU = document.createElement("input"); iU.type="text"; iU.placeholder="Soulseek Username"; iU.style.flex="1";
+        const iP = document.createElement("input"); iP.type="password"; iP.placeholder="Soulseek Password"; iP.style.flex="1";
+        iP.style.cssText="flex:1;background:rgba(0,0,0,.35);border:1px solid var(--bd);border-radius:8px;color:var(--txt);padding:7px 9px;font:inherit;";
+        const bIn = document.createElement("button"); bIn.className="btn pri"; bIn.textContent="Sign In";
+        bIn.onclick=async()=>{
+          if(!iU.value.trim()||!iP.value){ toast("Enter Soulseek username and password"); return; }
+          bIn.disabled=true; bIn.textContent="Signing in...";
+          try{
+            const r=await fetch(SLSK+"/slsk/account",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:iU.value.trim(),password:iP.value})});
+            const d=await r.json();
+            if(r.ok&&d.ok){ toast("Signed in to Soulseek as "+d.username); loadAll(true); }
+            else { toast(d.error||"Soulseek sign-in failed"); bIn.disabled=false; bIn.textContent="Sign In"; }
+          }catch{ toast("Helper unreachable"); bIn.disabled=false; bIn.textContent="Sign In"; }
+        };
+        fRow.append(iU, iP, bIn); cSl.appendChild(fRow);
+      } else {
+        const sActs = document.createElement("div"); sActs.className="pills";
+        const bDlCur = document.createElement("button"); bDlCur.className="btn pri"; bDlCur.textContent="Download Current Track FLAC";
+        bDlCur.onclick=async()=>{
+          try{
+            const ob = await (await fetch(API+"/obs/data",{cache:"no-store"})).json();
+            if(!ob.title){ toast("Play a track first"); return; }
+            const lead = String(ob.artist||"").split(",")[0].trim();
+            const r = await fetch(SLSK+"/slsk/download",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({artist:lead,title:ob.title,durationSec:Math.round(ob.durationSec||0),hintSec:ob.positionSec||-1,autoAttach:true})});
+            const d = await r.json(); toast(d.ok?"Downloading FLAC: "+ob.title:(d.error||"Download failed")); loadAll(true);
+          }catch{ toast("Could not start download"); }
+        };
+        const bPQ = document.createElement("button"); bPQ.className="btn"; bPQ.textContent=q.paused?"Resume Queue":"Pause Queue";
+        bPQ.onclick=async()=>{ await fetch(SLSK+(q.paused?"/slsk/queue/resume":"/slsk/queue/pause"),{method:"POST"}); loadAll(true); };
+        const bCQ = document.createElement("button"); bCQ.className="btn"; bCQ.textContent="Clear Queue";
+        bCQ.onclick=async()=>{ await fetch(SLSK+"/slsk/queue/clear",{method:"POST"}); loadAll(true); };
+        const bOut = document.createElement("button"); bOut.className="btn dan"; bOut.textContent="Sign Out";
+        bOut.onclick=async()=>{ await fetch(SLSK+"/slsk/logout",{method:"POST"}); toast("Signed out of Soulseek"); loadAll(true); };
+        sActs.append(bDlCur, bPQ, bCQ, bOut); cSl.appendChild(sActs);
+      }
+      cSl.appendChild(mkToggle("Reject Fake / Transcoded FLAC (Spectral Cutoff Check)", !!SLSK_ST.rejectFakeFlac, async val=>{
+        await fetch(SLSK+"/slsk/options",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({rejectFakeFlac:val})});
+        loadAll(true);
+      }));
+      const hint = document.createElement("div"); hint.className="meta";
+      hint.textContent = "Auto-Download Missing FLAC & Pre-Download Next 2 Queue Tracks can be toggled in Mystify -> Settings -> Extensions -> Taurus Audio Engine.";
+      cSl.appendChild(hint);
+    }
+    g.appendChild(cSl);
   } else {
     const cAmb = document.createElement("div"); cAmb.className="card"; cAmb.innerHTML="<h2>Native C++ Ambient, Binaural &amp; Metronome</h2>";
     cAmb.append(

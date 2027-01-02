@@ -67,9 +67,9 @@ const MystifyMock = {
       },
       context: { uri: "spotify:playlist:123" },
       nextItems: [
-        { uri: "spotify:track:1111111111111111111111" },
-        { uri: "spotify:track:2222222222222222222222" },
-        { uri: "spotify:track:3333333333333333333333" },
+        { uri: "spotify:track:1111111111111111111111", name: "Next Song One", artists: [{ name: "Artist One" }], duration: 201000 },
+        { uri: "spotify:track:2222222222222222222222", name: "Next Song Two", artists: [{ name: "Artist Two" }], duration: 195000 },
+        { uri: "spotify:track:3333333333333333333333", name: "Next Song Three", artists: [{ name: "Artist Three" }], duration: 210000 },
       ],
     },
     isPlaying: () => true,
@@ -164,5 +164,27 @@ assert.equal(MystifyMock.__lastSeek, 25000);
 MystifyMock.settings.set("harmonicQueueSortEnabled", true);
 await new Promise((r) => setTimeout(r, 30));
 assert.equal(queuedUris.length, 3, "Harmonic Queue Sort must queue sorted tracks");
+
+// 9. Soulseek credentials login clears password from Mystify settings immediately
+MystifyMock.settings.set("slskUser", "test_user");
+MystifyMock.settings.set("slskPass", "secret_pw_123");
+for (const fn of actionCbs) fn("btnSlskLogin");
+const loginCmd = JSON.parse(store.get("taurus_cmd"));
+assert.equal(loginCmd.type, "slsk_login");
+assert.equal(loginCmd.username, "test_user");
+assert.equal(loginCmd.password, "secret_pw_123");
+assert.equal(MystifyMock.settings.get("slskPass"), "", "Plaintext Soulseek password must be cleared after saving");
+
+// 10. Auto-download toggle & Predictive Cache (next 2 queue tracks) emit slsk_prefetch cleanly
+MystifyMock.settings.set("autoDownloadFlac", true);
+p = JSON.parse(store.get("taurus_dsp_patch"));
+assert.equal(p.autoDownloadFlac, true);
+
+MystifyMock.settings.set("predictiveQueueCache", true);
+const preCmd = JSON.parse(store.get("taurus_cmd"));
+assert.equal(preCmd.type, "slsk_prefetch");
+assert.equal(preCmd.tracks.length, 2, "Predictive cache must pre-download exactly the next 2 queue tracks");
+assert.equal(preCmd.tracks[0].title, "Next Song One");
+assert.equal(preCmd.tracks[1].title, "Next Song Two");
 
 console.log("ALL TAURUS MYSTIFY EXTENSION SANDBOX TESTS PASSED");
