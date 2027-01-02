@@ -496,7 +496,7 @@
       matchedFile = hit;
       if (!hit) { schedulePredictiveCache(); return; }
 
-      if (state.lossless.file === hit && (state.lossless.active || state.lossless.state === "capturing" || state.lossless.state === "matching")) {
+      if (state.lossless.file === hit && (state.lossless.active || state.lossless.state === "capturing" || state.lossless.state === "matching" || state.lossless.state === "paused")) {
         schedulePredictiveCache();
         return;
       }
@@ -514,7 +514,7 @@
           if (!cur || cur.uri !== targetUri || !cur.isPlaying || !local.autoLossless) return;
           await fetchState(false);
           const st = state.lossless.state;
-          if (gen === attachGen && !state.lossless.active && st !== "capturing" && st !== "matching") {
+          if (gen === attachGen && !state.lossless.active && st !== "capturing" && st !== "matching" && st !== "paused") {
             attemptCount++;
             attachFile(hit, cur.positionSec);
           }

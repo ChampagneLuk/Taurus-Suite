@@ -1434,6 +1434,7 @@ std::string g_mystifyTrackArtist;
 std::string g_mystifyTrackAlbum;
 double g_mystifyTrackDurSec = 0.0;
 double g_mystifyTrackPosSec = 0.0;
+uint64_t g_mystifyTrackUpdateTick = 0;
 bool g_mystifyTrackIsPlaying = false;
 std::string g_mystifyHandledFlacUri;
 bool g_mystifyAutoLossless = true;
@@ -1442,28 +1443,72 @@ bool g_mystifyPredictiveCache = false;
 bool g_mystifyRejectFakeFlac = true;
 double g_mystifySlskMaxGb = 0.0;
 
-std::string NormalizeMatchTokens(const std::string& s, std::vector<std::string>& outTokens) {
+double EstimateMystifyTrackPosSec() {
+    if (!g_mystifyTrackIsPlaying || g_mystifyTrackUpdateTick == 0) return g_mystifyTrackPosSec;
+    uint64_t now = GetTickCount64();
+    double elapsed = (now >= g_mystifyTrackUpdateTick) ? static_cast<double>(now - g_mystifyTrackUpdateTick) / 1000.0 : 0.0;
+    double est = g_mystifyTrackPosSec + elapsed;
+    if (g_mystifyTrackDurSec > 5.0 && est > g_mystifyTrackDurSec) est = g_mystifyTrackDurSec;
+    return std::max(0.0, est);
+}
+
+// Fold UTF-8 Latin-1 accented characters (e.g. é->e, á->a, ñ->n) to ASCII lowercase for reliable filename matching.
+std::string FoldLatinUtf8Lower(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == 0xC3 && i + 1 < s.size()) {
+            unsigned char n = static_cast<unsigned char>(s[i + 1]);
+            char mapped = 0;
+            if ((n >= 0x80 && n <= 0x85) || (n >= 0xA0 && n <= 0xA5)) mapped = 'a';
+            else if (n == 0x87 || n == 0xA7) mapped = 'c';
+            else if ((n >= 0x88 && n <= 0x8B) || (n >= 0xA8 && n <= 0xAB)) mapped = 'e';
+            else if ((n >= 0x8C && n <= 0x8F) || (n >= 0xAC && n <= 0xAF)) mapped = 'i';
+            else if (n == 0x91 || n == 0xB1) mapped = 'n';
+            else if ((n >= 0x92 && n <= 0x96) || n == 0x98 || (n >= 0xB2 && n <= 0xB6) || n == 0xB8) mapped = 'o';
+            else if ((n >= 0x99 && n <= 0x9C) || (n >= 0xB9 && n <= 0xBC)) mapped = 'u';
+            else if (n == 0x9D || n == 0xBD || n == 0xBF) mapped = 'y';
+            if (mapped) {
+                out.push_back(mapped);
+                ++i;
+                continue;
+            }
+        }
+        if (c >= 'A' && c <= 'Z') out.push_back(static_cast<char>(c - 'A' + 'a'));
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string NormalizeMatchTokens(const std::string& s, std::vector<std::string>& outTokens, bool allowSingleCharFallback = true) {
     outTokens.clear();
+    std::string folded = FoldLatinUtf8Lower(s);
+    std::vector<std::string> allAlnum;
     std::string cur;
     int parenDepth = 0, bracketDepth = 0;
-    for (unsigned char ch : s) {
-        if (ch == '(') { ++parenDepth; continue; }
+    auto flushTok = [&]() {
+        if (cur.empty()) return;
+        if (cur != "feat" && cur != "ft" && cur != "the" && cur != "and" && cur != "flac" && cur != "wav") {
+            allAlnum.push_back(cur);
+            if (cur.size() >= 2) outTokens.push_back(cur);
+        }
+        cur.clear();
+    };
+    for (unsigned char ch : folded) {
+        if (ch == '(') { ++parenDepth; flushTok(); continue; }
         if (ch == ')') { if (parenDepth > 0) --parenDepth; continue; }
-        if (ch == '[') { ++bracketDepth; continue; }
+        if (ch == '[') { ++bracketDepth; flushTok(); continue; }
         if (ch == ']') { if (bracketDepth > 0) --bracketDepth; continue; }
         if (parenDepth > 0 || bracketDepth > 0) continue;
-        bool keep = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch >= 0x80;
-        if (keep) {
-            cur.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
-        } else if (!cur.empty()) {
-            if (cur.size() >= 2 && cur != "feat" && cur != "ft" && cur != "the" && cur != "and" && cur != "flac" && cur != "wav") {
-                outTokens.push_back(cur);
-            }
-            cur.clear();
-        }
+        bool keep = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80;
+        if (keep) cur.push_back(static_cast<char>(ch));
+        else flushTok();
     }
-    if (!cur.empty() && cur.size() >= 2 && cur != "feat" && cur != "ft" && cur != "the" && cur != "and" && cur != "flac" && cur != "wav") {
-        outTokens.push_back(cur);
+    flushTok();
+    // Preserve 1-character titles such as "<3" ("3"), "O", "X", "7" when no >=2-char tokens exist.
+    if (outTokens.empty() && allowSingleCharFallback && !allAlnum.empty()) {
+        outTokens = std::move(allAlnum);
     }
     std::string joined;
     for (const auto& t : outTokens) {
@@ -1476,11 +1521,11 @@ std::string NormalizeMatchTokens(const std::string& s, std::vector<std::string>&
 std::string MatchLocalLosslessFile(const std::string& artist, const std::string& title, double durationSec) {
     if (title.empty()) return "";
     std::vector<std::string> titleToks, artistToks;
-    NormalizeMatchTokens(title, titleToks);
+    NormalizeMatchTokens(title, titleToks, true);
     std::string leadArtist = artist;
     size_t comma = leadArtist.find(',');
     if (comma != std::string::npos) leadArtist.resize(comma);
-    NormalizeMatchTokens(leadArtist, artistToks);
+    NormalizeMatchTokens(leadArtist, artistToks, true);
     if (titleToks.empty()) return "";
 
     auto files = ListLosslessFiles();
@@ -1488,19 +1533,35 @@ std::string MatchLocalLosslessFile(const std::string& artist, const std::string&
     int bestScore = 0;
     for (const auto& f : files) {
         if (durationSec > 10.0 && f.durationSec > 10.0 && std::fabs(f.durationSec - durationSec) > 15.0) continue;
-        std::string low;
-        low.reserve(f.name.size());
-        for (unsigned char ch : f.name) {
-            low.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
+        std::string low = FoldLatinUtf8Lower(f.name);
+        std::vector<std::string> fileToks;
+        NormalizeMatchTokens(f.name, fileToks, true);
+        // Also collect all alphanumeric words (including single-char like "3" in "Bad Bunny - -3.flac")
+        std::vector<std::string> fileAllWords;
+        {
+            std::string w;
+            for (unsigned char ch : low) {
+                if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80) w.push_back(static_cast<char>(ch));
+                else if (!w.empty()) { fileAllWords.push_back(w); w.clear(); }
+            }
+            if (!w.empty()) fileAllWords.push_back(w);
         }
+        auto hasTok = [&](const std::string& tok) -> bool {
+            if (tok.size() == 1) {
+                for (const auto& fw : fileAllWords) { if (fw == tok) return true; }
+                return false;
+            }
+            return low.find(tok) != std::string::npos;
+        };
+
         int tHits = 0;
         for (const auto& t : titleToks) {
-            if (low.find(t) != std::string::npos) ++tHits;
+            if (hasTok(t)) ++tHits;
         }
         if (tHits * 2 < static_cast<int>(titleToks.size())) continue;
         int aHits = 0;
         for (const auto& a : artistToks) {
-            if (low.find(a) != std::string::npos) ++aHits;
+            if (hasTok(a)) ++aHits;
         }
         if (!artistToks.empty() && aHits == 0) continue;
         int score = tHits * 10 + aHits * 6;
@@ -1565,7 +1626,7 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
             g_mystifyHandledFlacUri = g_mystifyTrackUri;
             if (g_mystifyAutoLossless) {
                 LogPrintf("Mystify bridge: auto-anchoring local lossless '%s'", matched.c_str());
-                StartLosslessAnchor(matched, g_mystifyTrackPosSec);
+                StartLosslessAnchor(matched, EstimateMystifyTrackPosSec());
             }
         } else if (g_mystifyAutoDownloadFlac) {
             g_mystifyHandledFlacUri = g_mystifyTrackUri;
@@ -1679,6 +1740,7 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
                 g_mystifyTrackAlbum = album;
                 g_mystifyTrackDurSec = durMs / 1000.0;
                 g_mystifyTrackPosSec = posMs / 1000.0;
+                g_mystifyTrackUpdateTick = GetTickCount64();
                 g_mystifyTrackIsPlaying = isPlaying;
 
                 if (trackChanged && !initialLoad) {
@@ -1730,7 +1792,7 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
                     std::string file;
                     GetStr(cj, "file", file);
                     if (file.empty()) file = MatchLocalLosslessFile(g_mystifyTrackArtist, g_mystifyTrackTitle, g_mystifyTrackDurSec);
-                    if (!file.empty()) StartLosslessAnchor(file, g_mystifyTrackPosSec);
+                    if (!file.empty()) StartLosslessAnchor(file, EstimateMystifyTrackPosSec());
                 } else if (type == "lossless_stop") {
                     StopLossless();
                 } else if (type == "abx_cycle") {

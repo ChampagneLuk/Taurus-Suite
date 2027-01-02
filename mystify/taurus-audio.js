@@ -129,6 +129,7 @@
     let lastShuffleSig = "", lastContextUri = "";
     const prefetchedFlacUris = new Set();
     let prefetchFlacTimer = null;
+    let lastProgUri = "", lastProgMs = 0, lastProgWall = 0;
 
     function loadHotCues() {
         try { return JSON.parse(LocalStorage.get(HOTCUE_KEY) || "{}") || {}; } catch { return {}; }
@@ -871,6 +872,16 @@
         const posMs = typeof ev?.data === "number" ? ev.data : Number(Player.getProgress?.() || 0);
         const tr = getTrackInfo();
         if (!tr || !tr.isPlaying) return;
+        const now = Date.now();
+        if (lastProgUri === tr.uri && lastProgWall > 0) {
+            const expectedMs = lastProgMs + (now - lastProgWall);
+            if (Math.abs(posMs - expectedMs) > 2500) {
+                pushTrackToDll();
+            }
+        }
+        lastProgUri = tr.uri;
+        lastProgMs = posMs;
+        lastProgWall = now;
         if (loopA !== null && loopB !== null && loopB > loopA + 500 && posMs >= loopB) {
             try { Player.seek(loopA); } catch {}
             return;

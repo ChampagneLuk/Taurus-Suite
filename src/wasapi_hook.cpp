@@ -69,6 +69,7 @@ struct RenderStreamSlot {
     UINT32 lastRequested = 0;
     uint32_t lastResetEpoch = 0;
     std::atomic<uint64_t> lastUsedTick{0};
+    uint64_t streamEpoch = 0;
     uint64_t sourceFrame = 0;
     uint32_t cachedCfgGen = 0;
     TaurusAudioConfig cachedCfg{};
@@ -265,6 +266,7 @@ RenderStreamSlot* BindRenderSlot(IAudioRenderClient* render, IAudioClient* owner
         slot->cachedCfgGen = 0;
         if (g_cfg) slot->lastResetEpoch = g_cfg->ResetEpoch();
         if (needReconfig) {
+            slot->streamEpoch = g_sourceEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
             slot->sourceFrame = 0;
             needNewDsp = true;
         }
@@ -390,6 +392,7 @@ HRESULT STDMETHODCALLTYPE Hook_Reset(IAudioClient* self) {
                 s.dsp->Reset();
                 s.lastBuffer = nullptr;
                 s.lastRequested = 0;
+                s.streamEpoch = newEpoch;
                 s.sourceFrame = 0;
             }
             ReleaseSRWLockExclusive(&s.slotLock);
@@ -504,7 +507,7 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
 
             const bool isSilent = (dwFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             const uint32_t ch = slot->fmt.channels;
-            const uint64_t srcEpoch = g_sourceEpoch.load(std::memory_order_acquire);
+            const uint64_t srcEpoch = slot->streamEpoch ? slot->streamEpoch : g_sourceEpoch.load(std::memory_order_acquire);
             const uint64_t srcFrame = slot->sourceFrame;
             bool tailAlive = false;
 

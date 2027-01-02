@@ -4096,6 +4096,7 @@ class DownloadManager:
 
     def _download_one_with_session(self, sess: SoulseekSession, cancel_ev: threading.Event, title: str, artist: str,
                                    duration_sec: float, hint_sec: float, auto_attach: bool) -> bool:
+        dl_started_mono = time.monotonic()
         track_label = f"{artist} - {title}" if artist else title
         self._set_job(
             state="searching", track=track_label, file="", progress=0.0,
@@ -4152,7 +4153,9 @@ class DownloadManager:
                     bytesDone=cand.file_size, bytesTotal=cand.file_size, spectral=spec,
                 )
                 if auto_attach:
-                    notify_engine_attach(fname, hint_sec)
+                    # Advance hint_sec by actual search+download duration so auto-anchor searches near current playback!
+                    fresh_hint = (hint_sec + max(0.0, time.monotonic() - dl_started_mono)) if hint_sec >= 0 else -1.0
+                    notify_engine_attach(fname, fresh_hint)
                 return True
             last_err = err
             if sess.lost:

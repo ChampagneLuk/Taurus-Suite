@@ -259,8 +259,116 @@ int main() {
     std::printf("[PASS] C6 Blind ABX toggle + Stereo PCM replacement verified: replaced=%.2fs relErr=%.4f\n",
                 st.replacedSec, relErr);
 
+    // 3B. Verify live volume slider change (0.72 -> 0.18) tracks output smoothly while staying locked!
+    const float quietGain = 0.18f;
+    double quietErr = 0.0, quietRef = 0.0;
+    for (int b = 0; b < 35; ++b) {
+        std::vector<float> expectedQuiet(480 * 2);
+        for (uint32_t i = 0; i < 480; ++i) {
+            double t = startOffsetSec + static_cast<double>((srcFrame - audioStartFrame) + i) / streamRate;
+            float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
+            SynthFrame(t, l0, r0, false);
+            SynthFrame(t, l1, r1, true);
+            block[i * 2] = l0 * quietGain;
+            block[i * 2 + 1] = r0 * quietGain;
+            expectedQuiet[i * 2] = l1 * quietGain;
+            expectedQuiet[i * 2 + 1] = r1 * quietGain;
+        }
+        ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, epoch, srcFrame, false);
+        if (b >= 15) {
+            for (size_t k = 0; k < block.size(); ++k) {
+                double d = block[k] - expectedQuiet[k];
+                quietErr += d * d;
+                quietRef += expectedQuiet[k] * expectedQuiet[k];
+            }
+        }
+        srcFrame += 480;
+    }
+    double quietRelErr = (quietRef > 1e-9) ? std::sqrt(quietErr / quietRef) : 1.0;
+    if (!IsLosslessPlaying() || quietRelErr > 0.12) {
+        std::printf("FAIL: live volume slider tracking failed playing=%d relErr=%.4f\n",
+                    IsLosslessPlaying() ? 1 : 0, quietRelErr);
+        DeleteLosslessFile(testFile);
+        return 1;
+    }
+    std::printf("[PASS] Live volume slider tracking verified (0.72->0.18, relErr=%.4f)\n", quietRelErr);
+
+    // 3C. Verify Mystify-style zero-PCM Pause (dwFlags=0, inputIsSilent=false, 0.0f samples) mutes immediately & enters paused!
+    double pauseEnergyAfter20ms = 0.0;
+    for (int b = 0; b < 30; ++b) {
+        std::fill(block.begin(), block.end(), 0.0f);
+        ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, epoch, srcFrame, false);
+        if (b >= 3) {
+            for (float v : block) pauseEnergyAfter20ms += static_cast<double>(v) * v;
+        }
+        srcFrame += 480;
+    }
+    Sleep(80);
+    st = ReadLosslessStatus();
+    if (pauseEnergyAfter20ms > 1e-6 || st.active || st.state != "paused") {
+        std::printf("FAIL: Mystify zero-PCM pause failed energy=%.6f active=%d state=%s\n",
+                    pauseEnergyAfter20ms, st.active ? 1 : 0, st.state.c_str());
+        DeleteLosslessFile(testFile);
+        return 1;
+    }
+    std::printf("[PASS] Zero-PCM Pause immediate silence + paused state verified (energy=%.2e)\n", pauseEnergyAfter20ms);
+
+    // 3D. Verify stale hintSec=0.0 when playback is actually at 4.5s still locks cleanly via full-track fallback!
+    if (!StartLosslessAnchor(testFile, 0.0)) {
+        std::printf("FAIL: StartLosslessAnchor (stale hint) returned false\n");
+        DeleteLosslessFile(testFile);
+        return 1;
+    }
+    Sleep(40);
+    const uint64_t staleEpoch = epoch + 1;
+    uint64_t staleSrc = 0;
+    const double lateStartSec = 4.60;
+    for (int b = 0; b < 310; ++b) {
+        for (uint32_t i = 0; i < 480; ++i) {
+            double t = lateStartSec + static_cast<double>(staleSrc + i) / streamRate;
+            float l = 0.0f, r = 0.0f;
+            SynthFrame(t, l, r, false);
+            block[i * 2] = l * 0.12f; // Low volume (12% < old 25% floor!)
+            block[i * 2 + 1] = r * 0.12f;
+        }
+        ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, staleEpoch, staleSrc, false);
+        staleSrc += 480;
+    }
+    for (int w = 0; w < 80; ++w) {
+        st = ReadLosslessStatus();
+        if (st.state == "playing" || st.state == "no_match" || st.state == "error") break;
+        Sleep(50);
+    }
+    if (!st.active || st.state != "playing" || st.matchScore < 0.95f || std::fabs(st.gain - 0.12f) > 0.03f) {
+        std::printf("FAIL: stale hint / low-volume anchor failed state=%s match=%.4f gain=%.3f\n",
+                    st.state.c_str(), st.matchScore, st.gain);
+        DeleteLosslessFile(testFile);
+        return 1;
+    }
+    std::printf("[PASS] Low-volume (12%%) + stale-hint full-track anchor verified (match=%.4f gain=%.3f)\n",
+                st.matchScore, st.gain);
+
+    // 3E. Verify Mystify-style Seek without Reset (jumping timeline by +3.5s) detaches cleanly via desync monitor!
+    for (int b = 0; b < 45; ++b) {
+        for (uint32_t i = 0; i < 480; ++i) {
+            double t = 0.5 + static_cast<double>(b * 480 + i) / streamRate; // Jumped back to 0.5s!
+            float l = 0.0f, r = 0.0f;
+            SynthFrame(t, l, r, false);
+            block[i * 2] = l * 0.5f;
+            block[i * 2 + 1] = r * 0.5f;
+        }
+        ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, staleEpoch, staleSrc, false);
+        staleSrc += 480;
+    }
+    if (IsLosslessPlaying()) {
+        std::printf("FAIL: Mystify seek-without-reset did not detach stale lossless anchor\n");
+        DeleteLosslessFile(testFile);
+        return 1;
+    }
+    std::printf("[PASS] Seek-without-Reset desync auto-detach verified\n");
+
     // 4. Verify reset detaches cleanly
-    NotifyLosslessSourceReset(epoch + 1);
+    NotifyLosslessSourceReset(epoch + 2);
     st = ReadLosslessStatus();
     if (st.active) {
         std::printf("FAIL: NotifyLosslessSourceReset did not deactivate lossless\n");
@@ -280,7 +388,7 @@ int main() {
             block[i * 2] = v;
             block[i * 2 + 1] = -v;
         }
-        ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, epoch + 2, badSrc, false);
+        ProcessLosslessOnAudioThread(block.data(), 480, 2, streamRate, epoch + 3, badSrc, false);
         badSrc += 480;
     }
     for (int w = 0; w < 80; ++w) {

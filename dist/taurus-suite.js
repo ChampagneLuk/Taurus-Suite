@@ -1529,7 +1529,7 @@ if (gen !== attachGen) return;
 const hit = findLocalMatch(tr);
 matchedFile = hit;
 if (!hit) { schedulePredictiveCache(); return; }
-if (state.lossless.file === hit && (state.lossless.active || state.lossless.state === "capturing" || state.lossless.state === "matching")) {
+if (state.lossless.file === hit && (state.lossless.active || state.lossless.state === "capturing" || state.lossless.state === "matching" || state.lossless.state === "paused")) {
 schedulePredictiveCache();
 return;
 }
@@ -1545,7 +1545,7 @@ const cur = getCurrentTrack();
 if (!cur || cur.uri !== targetUri || !cur.isPlaying || !local.autoLossless) return;
 await fetchState(false);
 const st = state.lossless.state;
-if (gen === attachGen && !state.lossless.active && st !== "capturing" && st !== "matching") {
+if (gen === attachGen && !state.lossless.active && st !== "capturing" && st !== "matching" && st !== "paused") {
 attemptCount++;
 attachFile(hit, cur.positionSec);
 }
@@ -6266,13 +6266,14 @@ idle: "Idle (play a track with a matching local FLAC or download one below)",
 capturing: `Capturing 3 s audio fingerprint to sync ${ll.file || "file"}...`,
 matching: `Cross-correlating position in ${ll.file || "file"}...`,
 playing: `ACTIVE · ${ll.file || ""} (${ll.fileBitDepth || 16}b/${(Number(ll.fileSampleRate || 44100) / 1000).toFixed(1)} kHz · match ${(Number(ll.matchScore || 0) * 100).toFixed(1)}% · ${Number(ll.replacedSec || 0).toFixed(0)}s)`,
+paused: `Paused · ${ll.file || "file"} (will auto-resume when playback continues)`,
 no_match: ll.error || "Local FLAC did not match the playing track.",
 error: ll.error || "Lossless playback error.",
 };
 const stBox = document.createElement("div"); stBox.className = "ts-hint";
 stBox.style.color = ll.active ? "#86efac" : (ll.state === "error" || ll.state === "no_match") ? "#fca5a5" : "rgba(255,255,255,0.74)";
 stBox.textContent = stMap[ll.state] || ll.state; cSt.appendChild(stBox);
-if (ll.active || ll.state === "capturing" || ll.state === "matching") {
+if (ll.active || ll.state === "capturing" || ll.state === "matching" || ll.state === "paused") {
 const acts = document.createElement("div"); acts.className = "ts-wrap";
 const bStop = document.createElement("button"); bStop.className = "ts-btn ts-btn-danger"; bStop.textContent = "Stop Lossless"; bStop.onclick = () => losslessMgr.stop();
 const bRe = document.createElement("button"); bRe.className = "ts-btn"; bRe.textContent = "Re-Anchor";
