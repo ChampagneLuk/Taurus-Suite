@@ -18,6 +18,30 @@
 #include <cwctype>
 #include <string>
 
+#ifdef TAURUS_PROXY_AVRT
+extern "C" {
+FARPROC g_avrt_AvCreateTaskIndex = nullptr;
+FARPROC g_avrt_AvQuerySystemResponsiveness = nullptr;
+FARPROC g_avrt_AvQueryTaskIndexValue = nullptr;
+FARPROC g_avrt_AvRevertMmThreadCharacteristics = nullptr;
+FARPROC g_avrt_AvRtCreateThreadOrderingGroup = nullptr;
+FARPROC g_avrt_AvRtCreateThreadOrderingGroupExA = nullptr;
+FARPROC g_avrt_AvRtCreateThreadOrderingGroupExW = nullptr;
+FARPROC g_avrt_AvRtDeleteThreadOrderingGroup = nullptr;
+FARPROC g_avrt_AvRtJoinThreadOrderingGroup = nullptr;
+FARPROC g_avrt_AvRtLeaveThreadOrderingGroup = nullptr;
+FARPROC g_avrt_AvRtWaitOnThreadOrderingGroup = nullptr;
+FARPROC g_avrt_AvSetMmMaxThreadCharacteristicsA = nullptr;
+FARPROC g_avrt_AvSetMmMaxThreadCharacteristicsW = nullptr;
+FARPROC g_avrt_AvSetMmThreadCharacteristicsA = nullptr;
+FARPROC g_avrt_AvSetMmThreadCharacteristicsW = nullptr;
+FARPROC g_avrt_AvSetMmThreadPriority = nullptr;
+FARPROC g_avrt_AvSetMultimediaMode = nullptr;
+FARPROC g_avrt_AvTaskIndexYield = nullptr;
+FARPROC g_avrt_AvTaskIndexYieldCancel = nullptr;
+FARPROC g_avrt_AvThreadOpenTaskIndex = nullptr;
+}
+#else
 extern "C" {
 FARPROC g_ver_GetFileVersionInfoA = nullptr;
 FARPROC g_ver_GetFileVersionInfoByHandle = nullptr;
@@ -37,10 +61,11 @@ FARPROC g_ver_VerLanguageNameW = nullptr;
 FARPROC g_ver_VerQueryValueA = nullptr;
 FARPROC g_ver_VerQueryValueW = nullptr;
 }
+#endif
 
 namespace {
 
-HMODULE g_realVersion = nullptr;
+HMODULE g_realProxy = nullptr;
 taurus::AtomicAudioConfig g_audioConfig;
 std::atomic<HANDLE> g_initThread{nullptr};
 std::atomic<HANDLE> g_slskProc{nullptr};
@@ -48,6 +73,7 @@ std::atomic<HANDLE> g_slskJob{nullptr};
 std::atomic<bool> g_shutdown{false};
 bool g_isMainSpotify = false;
 bool g_isAudioUtility = false;
+bool g_isMystify = false;
 
 // Resolve interpreter strictly from explicit PATH directories (excluding CWD / "." and WindowsApps Store stubs).
 bool FindRealPythonOnPath(const wchar_t* exeName, std::wstring& outFull) {
@@ -145,16 +171,47 @@ void StopSoulseekHelper() {
     }
 }
 
-bool LoadRealVersionDll() {
+bool LoadRealProxyDll() {
     wchar_t sysDir[MAX_PATH] = {};
     UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
     if (len == 0 || len >= MAX_PATH - 16) return false;
     std::wstring path(sysDir, len);
-    path += L"\\version.dll";
-    g_realVersion = LoadLibraryW(path.c_str());
-    if (!g_realVersion) return false;
+#ifdef TAURUS_PROXY_AVRT
+    path += L"\\avrt.dll";
+    g_realProxy = LoadLibraryW(path.c_str());
+    if (!g_realProxy) return false;
 
-    #define RESOLVE_VER(name) g_ver_##name = GetProcAddress(g_realVersion, #name)
+    #define RESOLVE_AVRT(name) g_avrt_##name = GetProcAddress(g_realProxy, #name)
+    RESOLVE_AVRT(AvCreateTaskIndex);
+    RESOLVE_AVRT(AvQuerySystemResponsiveness);
+    RESOLVE_AVRT(AvQueryTaskIndexValue);
+    RESOLVE_AVRT(AvRevertMmThreadCharacteristics);
+    RESOLVE_AVRT(AvRtCreateThreadOrderingGroup);
+    RESOLVE_AVRT(AvRtCreateThreadOrderingGroupExA);
+    RESOLVE_AVRT(AvRtCreateThreadOrderingGroupExW);
+    RESOLVE_AVRT(AvRtDeleteThreadOrderingGroup);
+    RESOLVE_AVRT(AvRtJoinThreadOrderingGroup);
+    RESOLVE_AVRT(AvRtLeaveThreadOrderingGroup);
+    RESOLVE_AVRT(AvRtWaitOnThreadOrderingGroup);
+    RESOLVE_AVRT(AvSetMmMaxThreadCharacteristicsA);
+    RESOLVE_AVRT(AvSetMmMaxThreadCharacteristicsW);
+    RESOLVE_AVRT(AvSetMmThreadCharacteristicsA);
+    RESOLVE_AVRT(AvSetMmThreadCharacteristicsW);
+    RESOLVE_AVRT(AvSetMmThreadPriority);
+    RESOLVE_AVRT(AvSetMultimediaMode);
+    RESOLVE_AVRT(AvTaskIndexYield);
+    RESOLVE_AVRT(AvTaskIndexYieldCancel);
+    RESOLVE_AVRT(AvThreadOpenTaskIndex);
+    #undef RESOLVE_AVRT
+
+    return g_avrt_AvSetMmThreadCharacteristicsW && g_avrt_AvSetMmThreadPriority &&
+           g_avrt_AvRevertMmThreadCharacteristics;
+#else
+    path += L"\\version.dll";
+    g_realProxy = LoadLibraryW(path.c_str());
+    if (!g_realProxy) return false;
+
+    #define RESOLVE_VER(name) g_ver_##name = GetProcAddress(g_realProxy, #name)
     RESOLVE_VER(GetFileVersionInfoA);
     RESOLVE_VER(GetFileVersionInfoByHandle);
     RESOLVE_VER(GetFileVersionInfoExA);
@@ -182,6 +239,7 @@ bool LoadRealVersionDll() {
            g_ver_VerInstallFileA && g_ver_VerInstallFileW &&
            g_ver_VerLanguageNameA && g_ver_VerLanguageNameW &&
            g_ver_VerQueryValueA && g_ver_VerQueryValueW;
+#endif
 }
 
 bool EndsWithCaseInsensitive(const std::wstring& s, const std::wstring& suffix) {
@@ -198,6 +256,15 @@ void ClassifyCurrentProcess() {
     DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return;
     std::wstring path(exePath, n);
+
+    if (EndsWithCaseInsensitive(path, L"\\mystify.exe")) {
+        g_isMystify = true;
+        g_isMainSpotify = true;
+        return;
+    }
+#ifdef TAURUS_PROXY_AVRT
+    return;
+#endif
     if (!EndsWithCaseInsensitive(path, L"\\spotify.exe")) return;
 
     const wchar_t* cmd = GetCommandLineW();
@@ -209,6 +276,71 @@ void ClassifyCurrentProcess() {
     }
 }
 
+std::wstring GetMystifyExtensionDataDir() {
+    wchar_t localApp[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"";
+    std::wstring dir(localApp, n);
+    dir += L"\\Mystify\\extension-data";
+    CreateDirectoryW((std::wstring(localApp, n) + L"\\Mystify").c_str(), nullptr);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+bool ReadFileToString(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 2 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD read = 0;
+    BOOL ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr);
+    CloseHandle(h);
+    if (!ok || read == 0) { out.clear(); return false; }
+    out.resize(read);
+    return true;
+}
+
+void RunMystifyBridgeWatcher() {
+    std::wstring extDir = GetMystifyExtensionDataDir();
+    if (extDir.empty()) return;
+    std::wstring jsonPath = extDir + L"\\taurus-audio.js.json";
+    FILETIME lastWrite{};
+    std::string raw;
+    if (ReadFileToString(jsonPath, raw)) {
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (GetFileAttributesExW(jsonPath.c_str(), GetFileExInfoStandard, &attr)) lastWrite = attr.ftLastWriteTime;
+        taurus::ProcessMystifyBridgeJson(&g_audioConfig, raw, true);
+    }
+    HANDLE chg = FindFirstChangeNotificationW(extDir.c_str(), FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
+    while (!g_shutdown.load(std::memory_order_acquire)) {
+        if (chg != INVALID_HANDLE_VALUE) {
+            DWORD wr = WaitForSingleObject(chg, 1500);
+            if (wr == WAIT_OBJECT_0) {
+                FindNextChangeNotification(chg);
+                Sleep(35); // Let Mystify finish atomic rename/write
+            }
+        } else {
+            Sleep(500);
+        }
+        if (g_shutdown.load(std::memory_order_acquire)) break;
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (GetFileAttributesExW(jsonPath.c_str(), GetFileExInfoStandard, &attr)) {
+            if (CompareFileTime(&attr.ftLastWriteTime, &lastWrite) != 0) {
+                if (ReadFileToString(jsonPath, raw)) {
+                    lastWrite = attr.ftLastWriteTime;
+                    taurus::ProcessMystifyBridgeJson(&g_audioConfig, raw, false);
+                }
+            }
+        }
+    }
+    if (chg != INVALID_HANDLE_VALUE) FindCloseChangeNotification(chg);
+}
+
 bool DetectSafeBoot() {
     // Only explicit safe_mode.flag triggers Safe Boot (avoids accidental Shift while typing in another app!)
     std::wstring flagPath = taurus::GetConfigDirectory() + L"\\safe_mode.flag";
@@ -218,8 +350,8 @@ bool DetectSafeBoot() {
 DWORD WINAPI InitWorkerProc(LPVOID) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     taurus::LogInit(g_isMainSpotify);
-    taurus::LogPrintf("TaurusSuite v4.1 attached (main=%d audioUtil=%d)",
-                      g_isMainSpotify ? 1 : 0, g_isAudioUtility ? 1 : 0);
+    taurus::LogPrintf("TaurusSuite v4.1.2 attached (main=%d audioUtil=%d mystify=%d)",
+                      g_isMainSpotify ? 1 : 0, g_isAudioUtility ? 1 : 0, g_isMystify ? 1 : 0);
 
     taurus::LoadConfigFromDisk(&g_audioConfig);
     taurus::GetLosslessDirectory();
@@ -279,6 +411,8 @@ DWORD WINAPI InitWorkerProc(LPVOID) {
             }
         }
         if (chg != INVALID_HANDLE_VALUE) FindCloseChangeNotification(chg);
+    } else if (g_isMystify) {
+        RunMystifyBridgeWatcher();
     } else {
         // Main process init is done: close thread handle cleanly so it never leaks for process lifetime.
         HANDLE h = g_initThread.exchange(nullptr, std::memory_order_acq_rel);
@@ -292,7 +426,7 @@ DWORD WINAPI InitWorkerProc(LPVOID) {
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
-        if (!LoadRealVersionDll()) return FALSE;
+        if (!LoadRealProxyDll()) return FALSE;
         ClassifyCurrentProcess();
         if (g_isMainSpotify || g_isAudioUtility) {
             HANDLE h = CreateThread(nullptr, 0, InitWorkerProc, nullptr, 0, nullptr);

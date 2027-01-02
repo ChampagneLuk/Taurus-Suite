@@ -5,6 +5,7 @@
 #include "reverb_dsp.h"
 #include "system_features.h"
 #include "wasapi_hook.h"
+#include "web_console.h"
 #include "web_jam.h"
 
 #ifndef NOMINMAX
@@ -17,6 +18,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +31,7 @@
 #include <cstring>
 #include <locale>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -1214,6 +1218,8 @@ bool ProcessClientBuffer(ClientSlot& slot) {
         } else if (method == "POST" && path == "/api/playlog") {
             bool ok = AppendPlayLogLine(body);
             resp = BuildHttpResponse(ok ? 200 : 400, ok ? "OK" : "Bad Request", "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}", wantKeepAlive, allowedOrigin);
+        } else if (method == "GET" && (path == "/ui" || path == "/ui/")) {
+            resp = BuildHttpResponse(200, "OK", "text/html; charset=utf-8", BuildWebAudioConsoleHtml(), wantKeepAlive, allowedOrigin);
         } else if (method == "GET" && (path == "/obs" || path == "/obs/")) {
             resp = BuildHttpResponse(200, "OK", "text/html; charset=utf-8", BuildObsWidgetHtml(), wantKeepAlive, allowedOrigin);
         } else if (method == "GET" && path == "/obs/data") {
@@ -1413,6 +1419,295 @@ void StopControlServer() {
         g_serverThread = nullptr;
     }
     SetWebJamRunning(false);
+}
+
+namespace {
+
+std::mutex g_mystifyBridgeLock;
+double g_mystifyPatchVer = -1.0;
+double g_mystifyAutoMixVer = -1.0;
+double g_mystifyCmdSeq = -1.0;
+double g_mystifyTrackTs = -1.0;
+std::string g_mystifyTrackUri;
+std::string g_mystifyTrackTitle;
+std::string g_mystifyTrackArtist;
+std::string g_mystifyTrackAlbum;
+double g_mystifyTrackDurSec = 0.0;
+double g_mystifyTrackPosSec = 0.0;
+bool g_mystifyAutoLossless = true;
+
+std::string NormalizeMatchTokens(const std::string& s, std::vector<std::string>& outTokens) {
+    outTokens.clear();
+    std::string cur;
+    int parenDepth = 0, bracketDepth = 0;
+    for (unsigned char ch : s) {
+        if (ch == '(') { ++parenDepth; continue; }
+        if (ch == ')') { if (parenDepth > 0) --parenDepth; continue; }
+        if (ch == '[') { ++bracketDepth; continue; }
+        if (ch == ']') { if (bracketDepth > 0) --bracketDepth; continue; }
+        if (parenDepth > 0 || bracketDepth > 0) continue;
+        bool keep = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch >= 0x80;
+        if (keep) {
+            cur.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
+        } else if (!cur.empty()) {
+            if (cur.size() >= 2 && cur != "feat" && cur != "ft" && cur != "the" && cur != "and" && cur != "flac" && cur != "wav") {
+                outTokens.push_back(cur);
+            }
+            cur.clear();
+        }
+    }
+    if (!cur.empty() && cur.size() >= 2 && cur != "feat" && cur != "ft" && cur != "the" && cur != "and" && cur != "flac" && cur != "wav") {
+        outTokens.push_back(cur);
+    }
+    std::string joined;
+    for (const auto& t : outTokens) {
+        if (!joined.empty()) joined.push_back(' ');
+        joined += t;
+    }
+    return joined;
+}
+
+std::string MatchLocalLosslessFile(const std::string& artist, const std::string& title, double durationSec) {
+    if (title.empty()) return "";
+    std::vector<std::string> titleToks, artistToks;
+    NormalizeMatchTokens(title, titleToks);
+    std::string leadArtist = artist;
+    size_t comma = leadArtist.find(',');
+    if (comma != std::string::npos) leadArtist.resize(comma);
+    NormalizeMatchTokens(leadArtist, artistToks);
+    if (titleToks.empty()) return "";
+
+    auto files = ListLosslessFiles();
+    std::string bestName;
+    int bestScore = 0;
+    for (const auto& f : files) {
+        if (durationSec > 10.0 && f.durationSec > 10.0 && std::fabs(f.durationSec - durationSec) > 15.0) continue;
+        std::string low;
+        low.reserve(f.name.size());
+        for (unsigned char ch : f.name) {
+            low.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
+        }
+        int tHits = 0;
+        for (const auto& t : titleToks) {
+            if (low.find(t) != std::string::npos) ++tHits;
+        }
+        if (tHits * 2 < static_cast<int>(titleToks.size())) continue;
+        int aHits = 0;
+        for (const auto& a : artistToks) {
+            if (low.find(a) != std::string::npos) ++aHits;
+        }
+        if (!artistToks.empty() && aHits == 0) continue;
+        int score = tHits * 10 + aHits * 6;
+        if (durationSec > 10.0 && f.durationSec > 10.0 && std::fabs(f.durationSec - durationSec) < 4.0) score += 5;
+        if (score > bestScore) {
+            bestScore = score;
+            bestName = f.name;
+        }
+    }
+    return bestName;
+}
+
+struct HelperPostTask {
+    std::wstring path;
+    std::string body;
+};
+
+DWORD WINAPI HelperPostThreadProc(LPVOID lp) {
+    std::unique_ptr<HelperPostTask> task(static_cast<HelperPostTask*>(lp));
+    HINTERNET hSess = WinHttpOpen(L"TaurusSuite-Mystify/4.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSess) return 0;
+    HINTERNET hConn = WinHttpConnect(hSess, L"127.0.0.1", 49733, 0);
+    if (hConn) {
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"POST", task->path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+        if (hReq) {
+            WinHttpSetTimeouts(hReq, 2000, 2000, 3000, 5000);
+            const wchar_t* hdrs = L"Content-Type: application/json\r\nOrigin: http://127.0.0.1:49731\r\n";
+            if (WinHttpSendRequest(hReq, hdrs, static_cast<DWORD>(-1),
+                                   const_cast<char*>(task->body.data()), static_cast<DWORD>(task->body.size()),
+                                   static_cast<DWORD>(task->body.size()), 0)) {
+                WinHttpReceiveResponse(hReq, nullptr);
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSess);
+    return 0;
+}
+
+void PostToLocalHelperAsync(const wchar_t* path, const std::string& jsonBody) {
+    auto* task = new HelperPostTask{path, jsonBody};
+    HANDLE h = CreateThread(nullptr, 0, HelperPostThreadProc, task, 0, nullptr);
+    if (h) CloseHandle(h);
+    else delete task;
+}
+
+} // namespace
+
+void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storageJson, bool initialLoad) {
+    if (!cfg || storageJson.empty()) return;
+    JsonVal root;
+    if (!ParseJsonObject(storageJson, root)) return;
+
+    std::lock_guard<std::mutex> lk(g_mystifyBridgeLock);
+
+    // 1. DSP configuration patch
+    std::string patchStr;
+    if (GetStr(root, "taurus_dsp_patch", patchStr) && !patchStr.empty()) {
+        JsonVal pj;
+        if (ParseJsonObject(patchStr, pj)) {
+            double ver = 0.0;
+            GetNum(pj, "ver", ver);
+            bool autoLl = g_mystifyAutoLossless;
+            if (GetBool(pj, "autoLossless", autoLl)) g_mystifyAutoLossless = autoLl;
+            if (ver > 0.0 && ver != g_mystifyPatchVer) {
+                g_mystifyPatchVer = ver;
+                ApplyJsonPatch(patchStr, cfg, !initialLoad);
+                LogPrintf("Mystify bridge: applied DSP patch ver=%.0f (initial=%d)", ver, initialLoad ? 1 : 0);
+            }
+        }
+    }
+
+    // 2. Transient AutoMix bass-swap / filter sweep
+    std::string amStr;
+    if (GetStr(root, "taurus_automix", amStr) && !amStr.empty()) {
+        JsonVal aj;
+        if (ParseJsonObject(amStr, aj)) {
+            double ver = 0.0;
+            GetNum(aj, "ver", ver);
+            if (ver > 0.0 && ver != g_mystifyAutoMixVer) {
+                g_mystifyAutoMixVer = ver;
+                double f = 0.0, g = 1.0, bs = 0.0;
+                GetNum(aj, "filter", f);
+                GetNum(aj, "gain", g);
+                GetNum(aj, "bassSwap", bs);
+                SetAutoMixTransient(static_cast<float>(f), static_cast<float>(g), static_cast<float>(bs));
+            }
+        }
+    }
+
+    // 3. Track metadata sync -> Web Jam, Mini-HUD, OBS & Auto-Lossless FLAC anchor
+    std::string trackStr;
+    if (GetStr(root, "taurus_track", trackStr) && !trackStr.empty()) {
+        JsonVal tj;
+        if (ParseJsonObject(trackStr, tj)) {
+            double ts = 0.0;
+            GetNum(tj, "ts", ts);
+            if (ts > 0.0 && ts != g_mystifyTrackTs) {
+                g_mystifyTrackTs = ts;
+                UpdateWebJamTrackState(trackStr);
+
+                std::string uri, title, artist, album, cover, dspBadge;
+                bool isPlaying = false;
+                double posMs = 0.0, durMs = 0.0;
+                GetStr(tj, "uri", uri);
+                GetStr(tj, "title", title);
+                GetStr(tj, "artist", artist);
+                GetStr(tj, "album", album);
+                GetStr(tj, "cover", cover);
+                GetStr(tj, "dspBadge", dspBadge);
+                GetBool(tj, "isPlaying", isPlaying);
+                GetNum(tj, "positionMs", posMs);
+                GetNum(tj, "durationMs", durMs);
+
+                TrackMetadata m;
+                m.title = title;
+                m.artist = artist;
+                m.album = album;
+                m.cover = cover;
+                m.dspBadge = dspBadge;
+                m.isPlaying = isPlaying;
+                m.positionSec = posMs / 1000.0;
+                m.durationSec = durMs / 1000.0;
+                UpdateSystemTrackInfo(m);
+
+                const bool trackChanged = (!uri.empty() && uri != g_mystifyTrackUri);
+                g_mystifyTrackUri = uri;
+                g_mystifyTrackTitle = title;
+                g_mystifyTrackArtist = artist;
+                g_mystifyTrackAlbum = album;
+                g_mystifyTrackDurSec = durMs / 1000.0;
+                g_mystifyTrackPosSec = posMs / 1000.0;
+
+                if (trackChanged && !initialLoad) {
+                    StopLossless();
+                    if (g_mystifyAutoLossless && isPlaying && !title.empty()) {
+                        std::string matched = MatchLocalLosslessFile(artist, title, durMs / 1000.0);
+                        if (!matched.empty()) {
+                            LogPrintf("Mystify bridge: auto-anchoring local lossless '%s'", matched.c_str());
+                            StartLosslessAnchor(matched, posMs / 1000.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. One-shot commands (never replay stale commands from disk on initial startup load!)
+    std::string cmdStr;
+    if (GetStr(root, "taurus_cmd", cmdStr) && !cmdStr.empty()) {
+        JsonVal cj;
+        if (ParseJsonObject(cmdStr, cj)) {
+            double seq = 0.0;
+            GetNum(cj, "seq", seq);
+            if (initialLoad) {
+                if (seq > g_mystifyCmdSeq) g_mystifyCmdSeq = seq;
+            } else if (seq > g_mystifyCmdSeq) {
+                g_mystifyCmdSeq = seq;
+                std::string type;
+                GetStr(cj, "type", type);
+                LogPrintf("Mystify bridge: executing cmd='%s' seq=%.0f", type.c_str(), seq);
+                if (type == "open_console") {
+                    ShellExecuteW(nullptr, L"open", L"http://127.0.0.1:49731/ui", nullptr, nullptr, SW_SHOWNORMAL);
+                } else if (type == "record_toggle") {
+                    if (ReadSystemTelemetry().recording) StopAudioRecording();
+                    else {
+                        bool postDsp = true;
+                        GetBool(cj, "postDsp", postDsp);
+                        std::string name = g_mystifyTrackTitle.empty() ? "Mystify-Recording" : g_mystifyTrackTitle;
+                        StartAudioRecording(name, postDsp);
+                    }
+                } else if (type == "sample_capture") {
+                    double bars = 8.0, bpm = 120.0;
+                    GetNum(cj, "bars", bars);
+                    GetNum(cj, "bpm", bpm);
+                    std::string name = g_mystifyTrackTitle.empty() ? "Mystify-Loop" : g_mystifyTrackTitle;
+                    CaptureLoopSampleWav(static_cast<int>(std::lround(bars)), bpm, name);
+                } else if (type == "lossless_anchor") {
+                    std::string file;
+                    GetStr(cj, "file", file);
+                    if (file.empty()) file = MatchLocalLosslessFile(g_mystifyTrackArtist, g_mystifyTrackTitle, g_mystifyTrackDurSec);
+                    if (!file.empty()) StartLosslessAnchor(file, g_mystifyTrackPosSec);
+                } else if (type == "lossless_stop") {
+                    StopLossless();
+                } else if (type == "abx_cycle") {
+                    SetLosslessAbxMode((GetLosslessAbxMode() + 1) % 3);
+                } else if (type == "slsk_download") {
+                    std::string a = g_mystifyTrackArtist, t = g_mystifyTrackTitle, al = g_mystifyTrackAlbum;
+                    double dur = g_mystifyTrackDurSec;
+                    GetStr(cj, "artist", a);
+                    GetStr(cj, "title", t);
+                    GetStr(cj, "album", al);
+                    GetNum(cj, "durationSec", dur);
+                    if (!t.empty()) {
+                        std::ostringstream os;
+                        os.imbue(std::locale::classic());
+                        os << "{\"artist\":\"" << JsonEscape(a)
+                           << "\",\"title\":\"" << JsonEscape(t)
+                           << "\",\"album\":\"" << JsonEscape(al)
+                           << "\",\"durationSec\":" << static_cast<int>(std::lround(dur)) << "}";
+                        PostToLocalHelperAsync(L"/slsk/download", os.str());
+                    }
+                } else if (type == "reset_dsp") {
+                    TaurusAudioConfig fresh;
+                    fresh.masterEnabled = true;
+                    cfg->Update([&](TaurusAudioConfig& c) { c = fresh; });
+                    cfg->RequestReset();
+                    SaveConfigToDisk(fresh);
+                }
+            }
+        }
+    }
 }
 
 } // namespace taurus

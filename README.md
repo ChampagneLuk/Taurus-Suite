@@ -56,7 +56,19 @@ curl -fsSL https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-
   bash macos/build_macos.sh
   ```
 
-### Uninstall (Windows)
+### Mystify (Native Rust Spotify Client for Windows)
+Taurus Suite also supports [**Mystify**](https://github.com/Angelydapeely56/Mystify) natively with zero UI/theme modifications — attaching the full WASAPI DSP + Auto-Lossless FLAC engine via `avrt.dll` and a dedicated QuickJS extension (`mystify/taurus-audio.js`) plus an embedded Live Audio Console at `http://127.0.0.1:49731/ui`:
+
+```powershell
+# From source or extracted taurus-suite-win64.zip:
+powershell -ExecutionPolicy Bypass -File .\install-mystify.ps1
+```
+Then enable **Taurus Audio Engine** inside **Mystify → Settings → Extensions**, or press `Ctrl+Shift+T` to open the live EQ / AutoEQ / Meters / FLAC console. To remove:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall-mystify.ps1
+```
+
+### Uninstall (Windows — Classic Spotify)
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```

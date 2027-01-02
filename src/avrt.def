@@ -1,0 +1,22 @@
+LIBRARY avrt
+EXPORTS
+    AvCreateTaskIndex=Proxy_AvCreateTaskIndex                                   @1
+    AvQuerySystemResponsiveness=Proxy_AvQuerySystemResponsiveness               @2
+    AvQueryTaskIndexValue=Proxy_AvQueryTaskIndexValue                           @3
+    AvRevertMmThreadCharacteristics=Proxy_AvRevertMmThreadCharacteristics       @4
+    AvRtCreateThreadOrderingGroup=Proxy_AvRtCreateThreadOrderingGroup           @5
+    AvRtCreateThreadOrderingGroupExA=Proxy_AvRtCreateThreadOrderingGroupExA     @6
+    AvRtCreateThreadOrderingGroupExW=Proxy_AvRtCreateThreadOrderingGroupExW     @7
+    AvRtDeleteThreadOrderingGroup=Proxy_AvRtDeleteThreadOrderingGroup           @8
+    AvRtJoinThreadOrderingGroup=Proxy_AvRtJoinThreadOrderingGroup               @9
+    AvRtLeaveThreadOrderingGroup=Proxy_AvRtLeaveThreadOrderingGroup             @10
+    AvRtWaitOnThreadOrderingGroup=Proxy_AvRtWaitOnThreadOrderingGroup           @11
+    AvSetMmMaxThreadCharacteristicsA=Proxy_AvSetMmMaxThreadCharacteristicsA     @12
+    AvSetMmMaxThreadCharacteristicsW=Proxy_AvSetMmMaxThreadCharacteristicsW     @13
+    AvSetMmThreadCharacteristicsA=Proxy_AvSetMmThreadCharacteristicsA           @14
+    AvSetMmThreadCharacteristicsW=Proxy_AvSetMmThreadCharacteristicsW           @15
+    AvSetMmThreadPriority=Proxy_AvSetMmThreadPriority                           @16
+    AvSetMultimediaMode=Proxy_AvSetMultimediaMode                               @17
+    AvTaskIndexYield=Proxy_AvTaskIndexYield                                     @18
+    AvTaskIndexYieldCancel=Proxy_AvTaskIndexYieldCancel                         @19
+    AvThreadOpenTaskIndex=Proxy_AvThreadOpenTaskIndex                           @20

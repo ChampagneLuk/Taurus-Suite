@@ -563,7 +563,7 @@ void PollDeviceAndDucking(IMMDeviceEnumerator* enumerator, const TaurusAudioConf
                                     if (QueryFullProcessImageNameW(hp, 0, pname, &plen)) {
                                         const wchar_t* slash = wcsrchr(pname, L'\\');
                                         const wchar_t* base = slash ? (slash + 1) : pname;
-                                        if (_wcsicmp(base, L"Spotify.exe") == 0) isSpotify = true;
+                                        if (_wcsicmp(base, L"Spotify.exe") == 0 || _wcsicmp(base, L"Mystify.exe") == 0) isSpotify = true;
                                     }
                                     CloseHandle(hp);
                                 }
