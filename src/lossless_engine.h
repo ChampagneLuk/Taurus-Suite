@@ -71,4 +71,7 @@ LosslessStatus ReadLosslessStatus();
 // Lock-free fast check for audio thread (gates timeStretchPreservePitch).
 bool IsLosslessPlaying();
 
+// Lock-free active lossless bit depth (0 when inactive, paused, or ABX Force Original; else 16/24/32).
+uint32_t GetLosslessActiveBitDepth();
+
 } // namespace taurus

@@ -508,6 +508,7 @@ std::atomic<uint64_t> g_latestSourceFrame{0};
 std::atomic<uint64_t> g_latestSourceEpoch{0};
 std::atomic<uint32_t> g_losslessSpeedBits{0x3F800000u}; // 1.0f
 std::atomic<int> g_abxMode{0};
+std::atomic<uint32_t> g_playBitDepth{0};
 std::atomic<int> g_reanchorReason{0};      // 0=none, 1=paused_or_muted, 2=seek_desync
 std::atomic<bool> g_reanchorWaiting{false};
 std::atomic<uint64_t> g_audioActiveSeq{0};
@@ -1107,6 +1108,7 @@ void AnchorWorkerLoop(std::string filename, double hintSec, uint64_t gen) {
         g_status.gain = gainMatch;
         g_status.error.clear();
     }
+    g_playBitDepth.store(reader.bitDepth ? reader.bitDepth : 16u, std::memory_order_release);
     g_playing.store(true, std::memory_order_release);
 }
 
@@ -1415,6 +1417,13 @@ int GetLosslessAbxMode() {
 
 bool IsLosslessPlaying() {
     return g_playing.load(std::memory_order_acquire);
+}
+
+uint32_t GetLosslessActiveBitDepth() {
+    if (!g_playing.load(std::memory_order_acquire)) return 0;
+    if (g_abxMode.load(std::memory_order_acquire) == 1) return 0;
+    uint32_t bits = g_playBitDepth.load(std::memory_order_acquire);
+    return bits ? bits : 16u;
 }
 
 void NotifyLosslessSourceReset(uint64_t) {

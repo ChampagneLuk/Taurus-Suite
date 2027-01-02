@@ -2,6 +2,7 @@
 #include "audio_dsp.h"
 #include "log_util.h"
 #include "lossless_engine.h"
+#include "mystify_quality_hook.h"
 #include "reverb_dsp.h"
 #include "system_features.h"
 #include "wasapi_hook.h"
@@ -1142,6 +1143,8 @@ bool ProcessClientBuffer(ClientSlot& slot) {
             JsonVal j; double mode = 0.0;
             if (ParseJsonObject(body, j) && GetNum(j, "mode", mode)) {
                 SetLosslessAbxMode(static_cast<int>(std::lround(mode)));
+                uint32_t bits = GetLosslessActiveBitDepth();
+                SetMystifyQualityOverride((bits >= 24u) ? 22u : (bits > 0u ? 16u : 0u));
             }
             resp = BuildHttpResponse(200, "OK", "application/json", SerializeLosslessStatusJson(false), wantKeepAlive, allowedOrigin);
         } else if (method == "POST" && path == "/api/lossless/attach") {
@@ -1154,6 +1157,7 @@ bool ProcessClientBuffer(ClientSlot& slot) {
             resp = BuildHttpResponse(ok ? 200 : 400, ok ? "OK" : "Bad Request", "application/json", SerializeLosslessStatusJson(false), wantKeepAlive, allowedOrigin);
         } else if (method == "POST" && path == "/api/lossless/stop") {
             StopLossless();
+            SetMystifyQualityOverride(0);
             resp = BuildHttpResponse(200, "OK", "application/json", SerializeLosslessStatusJson(false), wantKeepAlive, allowedOrigin);
         } else if (method == "POST" && path == "/api/lossless/delete") {
             JsonVal j; std::string file;
@@ -1795,8 +1799,11 @@ void ProcessMystifyBridgeJson(AtomicAudioConfig* cfg, const std::string& storage
                     if (!file.empty()) StartLosslessAnchor(file, EstimateMystifyTrackPosSec());
                 } else if (type == "lossless_stop") {
                     StopLossless();
+                    SetMystifyQualityOverride(0);
                 } else if (type == "abx_cycle") {
                     SetLosslessAbxMode((GetLosslessAbxMode() + 1) % 3);
+                    uint32_t bits = GetLosslessActiveBitDepth();
+                    SetMystifyQualityOverride((bits >= 24u) ? 22u : (bits > 0u ? 16u : 0u));
                 } else if (type == "slsk_login") {
                     std::string u, p;
                     GetStr(cj, "username", u);

@@ -57,7 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/ChampagneLuk/Taurus-Suite/main/web-
   ```
 
 ### Mystify (Native Rust Spotify Client for Windows)
-Taurus Suite also supports [**Mystify**](https://github.com/Angelydapeely56/Mystify) natively with zero UI/theme modifications — attaching the full WASAPI DSP + Auto-Lossless FLAC + Soulseek (DPAPI login, auto-download missing FLAC, predictive next-2 queue pre-download) engine via `avrt.dll` and a dedicated QuickJS extension (`mystify/taurus-audio.js`) plus an embedded Live Audio Console at `http://127.0.0.1:49731/ui`:
+Taurus Suite also supports [**Mystify**](https://github.com/Angelydapeely56/Mystify) natively with zero UI/theme modifications — attaching the full WASAPI DSP + Auto-Lossless FLAC (including live playbar quality status `Lossless · 16-bit` / `Lossless · 24-bit` when anchored) + Soulseek (DPAPI login, auto-download missing FLAC, predictive next-2 queue pre-download) engine via `avrt.dll` and a dedicated QuickJS extension (`mystify/taurus-audio.js`) plus an embedded Live Audio Console at `http://127.0.0.1:49731/ui`:
 
 ```powershell
 # From source or extracted taurus-suite-win64.zip:

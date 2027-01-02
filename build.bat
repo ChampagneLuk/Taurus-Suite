@@ -25,7 +25,7 @@ if errorlevel 1 exit /b 1
 echo [3/6] Compiling and linking Taurus Suite v4.1.2 version.dll (Spotify Desktop)...
 cl /nologo /std:c++20 /MP /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /fp:contract /DNDEBUG /MT /EHsc /W4 /wd4324 /WX- /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN ^
     /Fo:build\dll\ /Fe:build\version.dll ^
-    src\dllmain.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp src\lossless_engine.cpp src\system_features.cpp src\wasapi_hook.cpp src\web_jam.cpp src\control_server.cpp ^
+    src\dllmain.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp src\lossless_engine.cpp src\mystify_quality_hook.cpp src\system_features.cpp src\wasapi_hook.cpp src\web_jam.cpp src\control_server.cpp ^
     build\dll\version_proxy.obj build\dll\bs2b.obj ^
     /link /DLL /LTCG /DEF:src\version.def /GUARD:CF /OPT:REF /OPT:ICF ^
     ole32.lib uuid.lib shell32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib gdiplus.lib winhttp.lib psapi.lib
@@ -38,7 +38,7 @@ if errorlevel 1 exit /b 1
 link /nologo /DLL /LTCG /DEF:src\avrt.def /GUARD:CF /OPT:REF /OPT:ICF /OUT:build\avrt.dll ^
     build\avrt\dllmain_avrt.obj build\avrt\avrt_proxy.obj build\dll\bs2b.obj ^
     build\dll\log_util.obj build\dll\dsp_config.obj build\dll\reverb_dsp.obj build\dll\audio_dsp.obj ^
-    build\dll\lossless_engine.obj build\dll\system_features.obj build\dll\wasapi_hook.obj build\dll\web_jam.obj build\dll\control_server.obj ^
+    build\dll\lossless_engine.obj build\dll\mystify_quality_hook.obj build\dll\system_features.obj build\dll\wasapi_hook.obj build\dll\web_jam.obj build\dll\control_server.obj ^
     ole32.lib uuid.lib shell32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib gdiplus.lib winhttp.lib psapi.lib
 if errorlevel 1 exit /b 1
 

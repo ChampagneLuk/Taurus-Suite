@@ -2,6 +2,7 @@
 #include "dsp_config.h"
 #include "log_util.h"
 #include "lossless_engine.h"
+#include "mystify_quality_hook.h"
 #include "system_features.h"
 #include "wasapi_hook.h"
 #include "web_jam.h"
@@ -412,6 +413,9 @@ DWORD WINAPI InitWorkerProc(LPVOID) {
         }
         if (chg != INVALID_HANDLE_VALUE) FindCloseChangeNotification(chg);
     } else if (g_isMystify) {
+        if (!safeBoot) {
+            taurus::InstallMystifyQualityHook();
+        }
         RunMystifyBridgeWatcher();
     } else {
         // Main process init is done: close thread handle cleanly so it never leaks for process lifetime.
@@ -439,6 +443,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         if (reserved == nullptr) {
             StopSoulseekHelper();
             taurus::StopLossless();
+            taurus::SetMystifyQualityOverride(0);
             HANDLE h = g_initThread.exchange(nullptr, std::memory_order_acq_rel);
             if (h) CloseHandle(h);
         }

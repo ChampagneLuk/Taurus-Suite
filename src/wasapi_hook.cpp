@@ -2,6 +2,7 @@
 #include "audio_dsp.h"
 #include "log_util.h"
 #include "lossless_engine.h"
+#include "mystify_quality_hook.h"
 #include "system_features.h"
 #include "web_jam.h"
 
@@ -117,7 +118,17 @@ std::atomic<uint64_t> g_framesProcessed{0};
 std::atomic<uint64_t> g_callbackCount{0};
 std::atomic<uint32_t> g_lastProcessUs{0};
 std::atomic<uint64_t> g_sourceEpoch{1};
+std::atomic<uint32_t> g_lastMystifyQualityCode{0};
 LARGE_INTEGER g_qpcFreq{};
+
+inline void SyncMystifyQualityBadgeFromLossless() {
+    uint32_t bits = GetLosslessActiveBitDepth();
+    uint32_t code = (bits >= 24u) ? 22u : (bits > 0u ? 16u : 0u);
+    if (g_lastMystifyQualityCode.load(std::memory_order_relaxed) != code) {
+        g_lastMystifyQualityCode.store(code, std::memory_order_relaxed);
+        SetMystifyQualityOverride(code);
+    }
+}
 
 struct HookGuard {
     HookGuard() { g_inFlightHooks.fetch_add(1, std::memory_order_acquire); }
@@ -525,6 +536,7 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
                     ProcessLosslessOnAudioThread(fbuf, safeFrames, ch, static_cast<double>(slot->fmt.sampleRate),
                                                  srcEpoch, srcFrame, isSilent);
                     SetLosslessPlayingForDsp(IsLosslessPlaying());
+                    SyncMystifyQualityBadgeFromLossless();
                     if (!isSilent) RecordAudioTap(fbuf, safeFrames, ch, slot->fmt.sampleRate, false);
                     tailAlive = slot->dsp->ProcessInterleaved(fbuf, safeFrames, ch, cfg, isSilent);
                     if (!isSilent || tailAlive) {
@@ -565,6 +577,7 @@ HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 nu
                         ProcessLosslessOnAudioThread(chunkF, n, ch, static_cast<double>(slot->fmt.sampleRate),
                                                      srcEpoch, srcFrame + off, isSilent);
                         SetLosslessPlayingForDsp(IsLosslessPlaying());
+                        SyncMystifyQualityBadgeFromLossless();
                         if (!isSilent) RecordAudioTap(chunkF, n, ch, slot->fmt.sampleRate, false);
                         bool chunkTail = slot->dsp->ProcessInterleaved(chunkF, n, ch, cfg, isSilent);
                         tailAlive = tailAlive || chunkTail;
