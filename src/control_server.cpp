@@ -530,7 +530,7 @@ std::string SerializeStateJson(const TaurusAudioConfig& c) {
     std::ostringstream os;
     os.imbue(std::locale::classic());
     os << "{";
-    os << "\"version\":\"4.1.2\",";
+    os << "\"version\":\"4.2.0\",";
     os << "\"config\":" << SerializeConfigJson(c) << ",";
     os << "\"telemetry\":{"
        << "\"hookInstalled\":" << (t.hookInstalled ? "true" : "false") << ","

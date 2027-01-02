@@ -44,7 +44,7 @@ if sys.stderr is None:
 if os.name == "nt":
     from ctypes import wintypes
 
-TAURUS_VERSION = "4.1.2"
+TAURUS_VERSION = "4.2.0"
 SLSK_HOST = "server.slsknet.org"
 SLSK_PORT = 2242
 CONTROL_PORT = 49731

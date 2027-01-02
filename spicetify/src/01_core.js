@@ -1,6 +1,6 @@
   const API = "http://127.0.0.1:49731";
   const SLSK_API = "http://127.0.0.1:49733";
-  const TAURUS_VER = "4.1.2";
+  const TAURUS_VER = "4.2.0";
   const LS_KEY = "taurus_pc_suite_local_v40";
   const PLAYLOG_KEY = "taurus_pc_suite_playlog_v30";
   const STYLE_ID = "taurus-suite-style";

@@ -351,7 +351,7 @@ bool DetectSafeBoot() {
 DWORD WINAPI InitWorkerProc(LPVOID) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     taurus::LogInit(g_isMainSpotify);
-    taurus::LogPrintf("TaurusSuite v4.1.2 attached (main=%d audioUtil=%d mystify=%d)",
+    taurus::LogPrintf("TaurusSuite v4.2.0 attached (main=%d audioUtil=%d mystify=%d)",
                       g_isMainSpotify ? 1 : 0, g_isAudioUtility ? 1 : 0, g_isMystify ? 1 : 0);
 
     taurus::LoadConfigFromDisk(&g_audioConfig);

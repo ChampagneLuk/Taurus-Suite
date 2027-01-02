@@ -22,7 +22,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /fp:contract /DNDEBUG /MT /guard:cf /c /Fo:build\dll\bs2b.obj vendor\libbs2b\bs2b.c
 if errorlevel 1 exit /b 1
 
-echo [3/6] Compiling and linking Taurus Suite v4.1.2 version.dll (Spotify Desktop)...
+echo [3/6] Compiling and linking Taurus Suite v4.2.0 version.dll (Spotify Desktop)...
 cl /nologo /std:c++20 /MP /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /fp:contract /DNDEBUG /MT /EHsc /W4 /wd4324 /WX- /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN ^
     /Fo:build\dll\ /Fe:build\version.dll ^
     src\dllmain.cpp src\log_util.cpp src\dsp_config.cpp src\reverb_dsp.cpp src\audio_dsp.cpp src\lossless_engine.cpp src\mystify_quality_hook.cpp src\system_features.cpp src\wasapi_hook.cpp src\web_jam.cpp src\control_server.cpp ^
@@ -31,7 +31,7 @@ cl /nologo /std:c++20 /MP /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /fp:contract /DNDEBUG /MT
     ole32.lib uuid.lib shell32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib gdiplus.lib winhttp.lib psapi.lib
 if errorlevel 1 exit /b 1
 
-echo [4/6] Compiling and linking Taurus Suite v4.1.2 avrt.dll (Mystify Native Rust Client)...
+echo [4/6] Compiling and linking Taurus Suite v4.2.0 avrt.dll (Mystify Native Rust Client)...
 cl /nologo /std:c++20 /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /fp:contract /DNDEBUG /MT /EHsc /W4 /wd4324 /WX- /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DTAURUS_PROXY_AVRT ^
     /c /Fo:build\avrt\dllmain_avrt.obj src\dllmain.cpp
 if errorlevel 1 exit /b 1
@@ -42,7 +42,7 @@ link /nologo /DLL /LTCG /DEF:src\avrt.def /GUARD:CF /OPT:REF /OPT:ICF /OUT:build
     ole32.lib uuid.lib shell32.lib ws2_32.lib iphlpapi.lib advapi32.lib user32.lib gdi32.lib gdiplus.lib winhttp.lib psapi.lib
 if errorlevel 1 exit /b 1
 
-echo [5/6] Building and running full Taurus Suite v4.1.2 DSP tests...
+echo [5/6] Building and running full Taurus Suite v4.2.0 DSP tests...
 cl /nologo /O2 /Ob3 /Oi /Ot /Gw /Gy /fp:contract /DNDEBUG /MT /c /Fo:build\test_dsp\bs2b.obj vendor\libbs2b\bs2b.c
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /MP /O2 /Ob3 /Oi /Ot /Gw /Gy /fp:contract /DNDEBUG /MT /EHsc /W4 /wd4324 /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN ^
@@ -64,5 +64,5 @@ if errorlevel 1 exit /b 1
 build\test_lossless.exe
 if errorlevel 1 exit /b 1
 
-echo Build and full v4.1.2 DSP + Lossless verification succeeded: build\version.dll + build\avrt.dll
+echo Build and full v4.2.0 DSP + Lossless verification succeeded: build\version.dll + build\avrt.dll
 endlocal

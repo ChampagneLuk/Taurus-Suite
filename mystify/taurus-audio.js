@@ -2,7 +2,7 @@
 // @description Native WASAPI DSP engine bridge for Mystify (Reverb, HRIR Spatial, BS2B, Karaoke, WSOLA Pitch, Lossless FLAC, WAV Recorder & Web Jam).
 // @about Connects Mystify natively to Taurus Suite's in-process WASAPI audio engine (avrt.dll) without altering Mystify's UI, themes, covers, or lyrics.
 // @about Control DSP directly in Settings -> Extensions -> Taurus Audio Engine, or open the Live Audio Console (Ctrl+Shift+T) for 60 FPS meters, 15-Band EQ, 10-Band Parametric EQ (AutoEQ/REW), and Lossless FLAC management.
-// @version 4.1.2
+// @version 4.2.0
 // @author Taurus Suite
 // @homepage https://github.com/ChampagneLuk/Taurus-Suite
 // @icon Sliders
